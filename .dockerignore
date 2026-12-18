@@ -1,0 +1,16 @@
+**/node_modules
+**/dist
+**/.turbo
+.git
+docs
+.claude
+**/.env
+**/.env.*
+**/.terraform
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+**/*.tfvars.json
+**/*.log
+**/.npmrc
+apps/web
