@@ -1,20 +1,24 @@
 # Rainy Day Insurance Platform
 
-A multi-tenant insurance platform, and the infrastructure that builds, deploys and runs it on AWS.
+A multi-tenant insurance platform on AWS.
 
-Status: early. Right now this is an empty Express API and an empty React app in one monorepo. Nothing is deployed yet.
+## Stack
+
+- API: Express 5, TypeScript
+- Web: React 19, Vite, Tailwind CSS v4
+- Monorepo: pnpm workspaces, Turborepo
 
 ## Layout
 
 ```
 apps/
-  api/   Express server (TypeScript)
-  web/   React app (Vite, TypeScript)
+  api/   Express server
+  web/   React app
 ```
 
-## Run it locally
+## Getting started
 
-Needs Node 22 and pnpm 12.
+Requires Node 22 and pnpm 12.
 
 ```
 pnpm install
