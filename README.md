@@ -28,6 +28,15 @@ pnpm dev
 - Web: http://localhost:5173
 - API: http://localhost:4000/health
 
+## Run the API in Docker
+
+```
+pnpm docker:build:api
+pnpm docker:run:api
+```
+
+The run command stays in the foreground; press Ctrl+C to stop it. It uses port 4000, so stop `pnpm dev` first.
+
 ## Checks
 
 ```
