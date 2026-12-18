@@ -6,7 +6,10 @@ dist
 !.env.example
 *.log
 .DS_Store
-.claude
+# Personal Claude Code overrides for one machine
+.claude/settings.local.json
+# Private plans, todos and notes, never committed
+/docs
 # Terraform
 .terraform
 *.tfstate
