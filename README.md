@@ -7,7 +7,7 @@ A multi-tenant insurance platform: a React web app and an Express API, running o
 The browser uses one address for everything. CloudFront serves the web app's files and passes API requests on, so the two share an origin and need no CORS.
 
 ```mermaid
-flowchart LR
+flowchart TB
   browser([Browser]) -->|HTTPS| cloudfront[CloudFront]
   cloudfront -->|pages and assets| s3[(Private S3 bucket)]
   cloudfront -->|"/api/* and /health"| alb[Application Load Balancer]
@@ -27,7 +27,7 @@ flowchart LR
 The API and the web app are released separately. Each release comes from a commit.
 
 ```mermaid
-flowchart LR
+flowchart TB
   commit([Git commit]) --> image[Docker image]
   image --> ecr[(ECR)]
   ecr --> ecs[ECS service]
