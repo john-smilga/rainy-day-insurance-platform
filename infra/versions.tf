@@ -22,12 +22,13 @@ provider "aws" {
 
   default_tags {
     tags = {
-      Project = "rainy-day-insurance-platform"
+      Project = local.project
     }
   }
 }
 
 locals {
+  project  = "rainy-day-insurance-platform"
   region   = "us-east-1"
   api_name = "rainy-day-api"
   api_port = 4000

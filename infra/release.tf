@@ -1,0 +1,141 @@
+# Lets the release workflow on GitHub sign in to AWS without a stored key.
+
+locals {
+  # GitHub's own ids stand next to the names, so a new repository with the same name is not trusted.
+  github_repository = "john-smilga@42133389/rainy-day-insurance-platform@1502649035"
+  github_claims     = "token.actions.githubusercontent.com"
+
+  ecs_arn    = "arn:aws:ecs:${local.region}:${data.aws_caller_identity.current.account_id}"
+  api_family = "${local.ecs_arn}:task-definition/${local.api_name}:*"
+}
+
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://${local.github_claims}"
+  client_id_list = ["sts.amazonaws.com"]
+}
+
+resource "aws_iam_role" "release" {
+  name                 = "${local.api_name}-release"
+  description          = "Used by the GitHub workflow that releases the API"
+  max_session_duration = 3600
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Condition = {
+        StringEquals = {
+          "${local.github_claims}:aud"      = "sts.amazonaws.com"
+          "${local.github_claims}:sub"      = "repo:${local.github_repository}:ref:refs/heads/main"
+          "${local.github_claims}:workflow" = "Release the API"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "release" {
+  name = "release-the-api"
+  role = aws_iam_role.release.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # AWS does not allow a narrower resource for these two actions.
+        Sid       = "SignInToRegistryAndReadTaskDefinitions"
+        Effect    = "Allow"
+        Action    = ["ecr:GetAuthorizationToken", "ecs:DescribeTaskDefinition"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
+      },
+      {
+        Sid    = "UploadImage"
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchGetImage",
+          "ecr:CompleteLayerUpload",
+          "ecr:DescribeImages",
+          "ecr:DescribeRepositories",
+          "ecr:InitiateLayerUpload",
+          "ecr:PutImage",
+          "ecr:UploadLayerPart",
+        ]
+        Resource = aws_ecr_repository.api.arn
+      },
+      {
+        # Only with the settings and tags of the template.
+        Sid      = "RegisterVersion"
+        Effect   = "Allow"
+        Action   = "ecs:RegisterTaskDefinition"
+        Resource = local.api_family
+        Condition = {
+          "ForAllValues:StringEquals" = {
+            "ecs:compute-compatibility" = ["FARGATE"]
+            "aws:TagKeys"               = ["Project"]
+          }
+          Null          = { "ecs:compute-compatibility" = "false" }
+          StringEquals  = { "aws:RequestTag/Project" = local.project }
+          NumericEquals = { "ecs:task-cpu" = aws_ecs_task_definition.api.cpu, "ecs:task-memory" = aws_ecs_task_definition.api.memory }
+        }
+      },
+      {
+        Sid       = "TagVersionWhileRegistering"
+        Effect    = "Allow"
+        Action    = "ecs:TagResource"
+        Resource  = local.api_family
+        Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
+      },
+      {
+        Sid       = "HandOverExecutionRole"
+        Effect    = "Allow"
+        Action    = "iam:PassRole"
+        Resource  = aws_iam_role.execution.arn
+        Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
+      },
+      {
+        Sid      = "ReadService"
+        Effect   = "Allow"
+        Action   = "ecs:DescribeServices"
+        Resource = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
+      },
+      {
+        # "IfExists" lets an update through that does not mention the setting, as a release does.
+        Sid      = "RunVersion"
+        Effect   = "Allow"
+        Action   = "ecs:UpdateService"
+        Resource = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
+        Condition = {
+          ArnLike                     = { "ecs:task-definition" = local.api_family }
+          "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
+          Null                        = { "ecs:capacity-provider" = "true" }
+          BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
+          StringEqualsIfExists = {
+            "ecs:enable-ebs-volumes"     = "false"
+            "ecs:enable-execute-command" = "false"
+            "ecs:enable-service-connect" = "false"
+            "ecs:enable-vpc-lattice"     = "false"
+            "ecs:propagate-tags"         = "SERVICE"
+          }
+        }
+      },
+      {
+        # AWS has no narrower resource for this action on Fargate, so the cluster is a condition.
+        Sid       = "ListContainers"
+        Effect    = "Allow"
+        Action    = "ecs:ListTasks"
+        Resource  = "*"
+        Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
+      },
+      {
+        Sid      = "ReadContainers"
+        Effect   = "Allow"
+        Action   = "ecs:DescribeTasks"
+        Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
+      },
+    ]
+  })
+}
