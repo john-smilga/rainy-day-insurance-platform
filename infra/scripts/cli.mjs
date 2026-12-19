@@ -29,6 +29,7 @@ const io = {
   run,
   fetch,
   onGitHub,
+  webBucket: process.env.WEB_BUCKET,
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   log: (line) => console.log(line),
@@ -36,7 +37,7 @@ const io = {
     readdirSync(folder, { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile())
       .map((entry) => relative(folder, join(entry.parentPath, entry.name)).replaceAll("\\", "/")),
-  readText: (path) => readFileSync(path, "utf8"),
+  readBytes: (path) => readFileSync(path),
 };
 
 function readArguments() {

@@ -35,12 +35,12 @@ flowchart TB
 
 ## How a release works
 
-The API and the web app are released separately. Each release comes from a commit. GitHub Actions releases the API when a change to it reaches `main`.
+The API and the web app are released separately. Each release comes from a commit. GitHub Actions releases each of them when a change to it reaches `main`.
 
 ```mermaid
 flowchart TB
   commit([Git commit]) -->|merged to main| actions[GitHub Actions]
-  actions -->|signed token| role[AWS role, short-lived access]
+  actions -->|signed token| role[API role, short-lived access]
   role --> image[Docker image]
   image --> ecr[(ECR)]
   template["Template from Terraform"] --> version[New task definition]
@@ -50,16 +50,17 @@ flowchart TB
   check -->|yes| live[New version takes over]
   check -->|no| back[Previous version stays]
 
-  commit --> build[Vite build]
+  actions -->|signed token| webrole[Web app role, short-lived access]
+  webrole --> build[Vite build]
   build --> assets[Hashed assets]
   assets --> page["index.html, last"]
   page --> verify[Compared with the build through CloudFront]
 ```
 
-- No AWS key is stored on GitHub. Each run gets a token signed by GitHub, and AWS exchanges it for access that ends within an hour. The role accepts only the release workflow of this repository on `main`, and can do nothing but release the API.
+- No AWS key is stored on GitHub. Each run gets a token signed by GitHub, and AWS exchanges it for access that ends within an hour. The API and the web app each have their own role. It accepts only its own workflow of this repository on `main`, and can do nothing but that release.
 - Terraform keeps a template of the container's settings. A release copies it and fills in the image, so Terraform and the releases never compete over which version runs.
 - API images are tagged with the commit and cannot be overwritten. ECS replaces the running version only once the new one is healthy, and goes back by itself if it is not.
-- Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets.
+- Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets. A release can add assets but never replace one.
 
 ## What a pull request goes through
 
@@ -87,7 +88,7 @@ flowchart TB
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
 - Linting: ESLint with typescript-eslint and the React hooks rules
-- Checks and API releases: GitHub Actions, signed in to AWS with OpenID Connect
+- Checks and releases: GitHub Actions, signed in to AWS with OpenID Connect
 - Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
 - Monorepo: pnpm workspaces, Turborepo
 
@@ -99,7 +100,7 @@ apps/
   web/            React app
 packages/
   eslint-config/  Lint rules for the whole repository
-infra/            Terraform: network, API, load balancer, web app, DNS, release role
+infra/            Terraform: network, API, load balancer, web app, DNS, release roles
   scripts/        Release scripts
   state/          Terraform: the bucket that holds the state
 ```

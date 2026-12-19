@@ -1,4 +1,4 @@
-# Lets the release workflow on GitHub sign in to AWS without a stored key.
+# Lets the release workflows on GitHub sign in to AWS without a stored key.
 
 locals {
   # GitHub's own ids stand next to the names, so a new repository with the same name is not trusted.
@@ -135,6 +135,53 @@ resource "aws_iam_role_policy" "release" {
         Effect   = "Allow"
         Action   = "ecs:DescribeTasks"
         Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role" "release_web" {
+  name                 = "rainy-day-web-release"
+  description          = "Used by the GitHub workflow that releases the web app"
+  max_session_duration = 3600
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Condition = {
+        StringEquals = {
+          "${local.github_claims}:aud"      = "sts.amazonaws.com"
+          "${local.github_claims}:sub"      = "repo:${local.github_repository}:ref:refs/heads/main"
+          "${local.github_claims}:workflow" = "Release the web app"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "release_web" {
+  name = "release-the-web-app"
+  role = aws_iam_role.release_web.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "UploadFiles"
+        Effect   = "Allow"
+        Action   = "s3:PutObject"
+        Resource = "${aws_s3_bucket.web.arn}/*"
+      },
+      {
+        # Pages that are already open use the older assets, so an upload must ask S3 not to replace one.
+        Sid       = "NeverReplaceAnAsset"
+        Effect    = "Deny"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.web.arn}/assets/*"
+        Condition = { Null = { "s3:if-none-match" = "true" } }
       },
     ]
   })
