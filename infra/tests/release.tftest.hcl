@@ -31,6 +31,11 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_s3_bucket.web
+    values          = { arn = "arn:aws:s3:::made-up-bucket" }
+    override_during = plan
+  }
+  override_resource {
     target          = aws_subnet.private
     values          = { id = "subnet-private-a" }
     override_during = plan
@@ -130,5 +135,44 @@ run "the_release_role_can_only_release_the_api" {
       ReadContainers = "null"
     }
     error_message = "Each right must keep its limits."
+  }
+}
+
+run "only_the_web_workflow_on_main_uploads_the_web_app" {
+  command = plan
+
+  assert {
+    condition = jsondecode(aws_iam_role.release_web.assume_role_policy).Statement == [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:workflow" = "Release the web app"
+        }
+      }
+    }]
+    error_message = "Only the web app's workflow of this repository, on main, may use the role."
+  }
+
+  assert {
+    condition     = aws_iam_role.release_web.max_session_duration == 3600
+    error_message = "The access must end after an hour."
+  }
+
+  assert {
+    condition = jsonencode(jsondecode(aws_iam_role_policy.release_web.policy).Statement) == jsonencode([
+      { Sid = "UploadFiles", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::made-up-bucket/*" },
+      {
+        Sid       = "NeverReplaceAnAsset"
+        Effect    = "Deny"
+        Action    = "s3:PutObject"
+        Resource  = "arn:aws:s3:::made-up-bucket/assets/*"
+        Condition = { Null = { "s3:if-none-match" = "true" } }
+      },
+    ])
+    error_message = "The role may only write files to the web app's bucket, and never replace an asset."
   }
 }

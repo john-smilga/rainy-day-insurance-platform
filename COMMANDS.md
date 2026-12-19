@@ -113,11 +113,13 @@ terraform -chdir=infra apply -var api_task_definition=rainy-day-api:1
 pnpm web:deploy
 ```
 
-Then let GitHub release the API. It needs the number of the AWS account to find its role. The number gives no access, but it stays out of the public logs this way:
+Then let GitHub release both. It needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way. It also needs the name of the web app's bucket, which is not a secret:
 
 ```
 aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
+terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET
 gh workflow run release-api.yml --ref main
+gh workflow run release-web.yml --ref main
 ```
 
 If the very first deployment fails, there is no earlier version to go back to. Wait until ECS has no deployment in progress, fix the cause and commit. If the fix changes the template in `infra/ecs.tf`, put the new template on AWS first, because the next command copies it from there:
@@ -165,10 +167,18 @@ terraform -chdir=infra plan -var api_task_definition=rainy-day-api:12
 
 ## Release the web app
 
-Commit first, then:
+Merging a pull request that changes the web app releases it. The run is on the Actions page under "Release the web app". To release the newest `main` by hand:
 
 ```
-pnpm web:deploy
+gh workflow run release-web.yml --ref main
 ```
 
-It builds the web app, uploads it and checks that the public address returns the new build.
+When GitHub is down, `pnpm web:deploy` does the same from a computer with the newest `main`. Never run it while GitHub is releasing the web app.
+
+It builds the web app, uploads it and checks that the public address returns the new build. A failed run says which version visitors get. To go back to an earlier version, revert the change in a pull request.
+
+When Terraform has replaced the bucket, tell GitHub its new name before the next release:
+
+```
+terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET
+```

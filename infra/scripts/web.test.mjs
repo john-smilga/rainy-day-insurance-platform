@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deployWeb } from "./web.mjs";
 
-const SITE = "https://example.com";
-const OUTPUTS = { web_bucket: "made-up-bucket", web_url: SITE };
+const SITE = "https://rainydayplatform.com";
+const COMMIT = "bbbbbbbbbbbb";
+const GITHUB_BUCKET = `rainy-day-insurance-platform-web-${"0".repeat(26)}`;
 const BUILD = {
   "index.html": "<p>new</p>",
   "logo.svg": "<svg/>",
@@ -11,25 +12,29 @@ const BUILD = {
   "assets/runtime-bbb.js": "runtime()",
   "assets/index-ccc.css": "p{}",
 };
-const TYPES = { html: "text/html", svg: "image/svg+xml", js: "text/javascript", css: "text/css" };
+const TYPES = { png: "image/png", html: "text/html", svg: "image/svg+xml", js: "text/javascript", css: "text/css" };
 
 /** Fake programs and a fake site that serves what was uploaded. */
-function fakeIo({ build = BUILD, status = "", failOn = () => false, respond = () => undefined } = {}) {
+function fakeIo({ build = BUILD, status = "", existing = [], failOn = () => false, respond = () => undefined } = {}) {
   let clock = 0;
   const io = {
     calls: [],
     lines: [],
+    onGitHub: false,
     run(program, args) {
       io.calls.push([program, ...args]);
       if (failOn(program, args)) throw new Error("made-up failure");
-      if (program === "git") return status;
-      if (program === "terraform") return OUTPUTS[args.at(-1)];
+      if (program === "git") return args[0] === "status" ? status : COMMIT;
+      if (program === "terraform") return "made-up-bucket";
+      if (args.includes("--if-none-match") && existing.includes(args[args.indexOf("--key") + 1])) {
+        throw new Error("An error occurred (PreconditionFailed) when calling the PutObject operation");
+      }
       return "";
     },
     listFiles: () => Object.keys(build),
-    readText: (path) => build[path.replace("apps/web/dist/", "")],
+    readBytes: (path) => Buffer.from(build[path.replace("apps/web/dist/", "")]),
     async fetch(url) {
-      const file = url.slice(SITE.length + 1) || "index.html";
+      const file = decodeURIComponent(new URL(url).pathname.slice(1)) || "index.html";
       const answer = { status: 200, type: TYPES[file.split(".").at(-1)], body: build[file], ...respond(file, clock) };
       return new Response(answer.body, { status: answer.status, headers: { "content-type": answer.type } });
     },
@@ -56,7 +61,7 @@ test("uploads assets first and the page last, then checks the site", async () =>
     "logo.svg",
     "index.html",
   ]);
-  assert.equal(io.lines.at(-1), `The web app is live: ${SITE}`);
+  assert.equal(io.lines.at(-1), `The web app is live: ${SITE} with commit ${COMMIT}.`);
 });
 
 test("keeps assets for a year and asks for everything else every time", async () => {
@@ -82,6 +87,89 @@ test("stops when there are uncommitted changes", async () => {
   const io = fakeIo({ status: " M apps/web/src/App.tsx" });
   await assert.rejects(deployWeb(io), /uncommitted changes/);
   assert.equal(io.calls.length, 1);
+});
+
+test("never replaces an asset, and replaces everything else", async () => {
+  const io = fakeIo();
+  await deployWeb(io);
+  for (const call of uploads(io)) {
+    const asset = option(call, "--key").startsWith("assets/");
+    assert.equal(call.includes("--if-none-match"), asset);
+    if (asset) assert.equal(option(call, "--if-none-match"), "*");
+  }
+});
+
+test("goes on when an asset exists with the same content", async () => {
+  const io = fakeIo({ existing: ["assets/index-aaa.js"] });
+  await deployWeb(io);
+  assert.equal(uploaded(io).at(-1), "index.html");
+});
+
+test("leaves the page alone when an asset exists with other content", async () => {
+  const io = fakeIo({
+    existing: ["assets/index-aaa.js"],
+    respond: (file) => (file === "assets/index-aaa.js" ? { body: "other()" } : {}),
+  });
+  await assert.rejects(deployWeb(io), /exists already/);
+  assert.ok(!uploaded(io).includes("index.html"));
+  assert.match(io.lines.at(-1), /version from before/);
+});
+
+test("compares an existing asset byte by byte, not as text", async () => {
+  // Read as text, both first bytes become the same replacement character.
+  const build = { ...BUILD, "assets/photo-ddd.png": Buffer.from([0xff, 1]) };
+  const served = (body) => (file) => (file === "assets/photo-ddd.png" ? { body } : {});
+  const existing = ["assets/photo-ddd.png"];
+
+  const other = fakeIo({ build, existing, respond: served(Buffer.from([0xfe, 1])) });
+  await assert.rejects(deployWeb(other), /exists already/);
+  assert.ok(!uploaded(other).includes("index.html"));
+
+  await deployWeb(fakeIo({ build, existing }));
+});
+
+test("finds an existing asset whose name holds special characters", async () => {
+  const build = { ...BUILD, "assets/plan#1 50%-fff.png": "picture" };
+  await deployWeb(fakeIo({ build, existing: ["assets/plan#1 50%-fff.png"] }));
+});
+
+test("an existing file that starts with a byte-order mark matches itself", async () => {
+  const build = { ...BUILD, "assets/icon-eee.svg": "\uFEFF<svg/>" };
+  await deployWeb(fakeIo({ build, existing: ["assets/icon-eee.svg"] }));
+});
+
+test("on GitHub the bucket comes from the setting, and Terraform is not asked", async () => {
+  const io = fakeIo();
+  io.onGitHub = true;
+  io.webBucket = GITHUB_BUCKET;
+  await deployWeb(io);
+  assert.ok(uploads(io).every((call) => option(call, "--bucket") === GITHUB_BUCKET));
+  assert.ok(io.calls.every(([program]) => program !== "terraform"));
+});
+
+test("on GitHub a missing or wrong bucket name stops before the build", async () => {
+  for (const name of [undefined, "", "made-up-bucket", `${GITHUB_BUCKET}\n`, `x${GITHUB_BUCKET}`]) {
+    const io = fakeIo();
+    io.onGitHub = true;
+    io.webBucket = name;
+    await assert.rejects(deployWeb(io), /WEB_BUCKET/);
+    assert.ok(io.calls.every(([program]) => program === "git"));
+    assert.match(io.lines.at(-1), /version from before/);
+  }
+});
+
+test("a failure says which version visitors get", async () => {
+  const page = (_program, args) => args.includes("index.html");
+  for (const [options, message] of [
+    [{ failOn: (program) => program === "pnpm" }, /version from before/],
+    [{ failOn: (_program, args) => args.includes("logo.svg") }, /version from before/],
+    [{ failOn: page }, /unknown whether the page was uploaded/],
+    [{ respond: () => ({ status: 503 }) }, /may already get the new version/],
+  ]) {
+    const io = fakeIo(options);
+    await assert.rejects(deployWeb(io));
+    assert.match(io.lines.at(-1), message);
+  }
 });
 
 test("uploads nothing when the build fails", async () => {
@@ -128,11 +216,9 @@ for (const [name, file, answer] of [
   });
 }
 
-for (const output of ["web_bucket", "web_url"]) {
-  test(`builds nothing when Terraform cannot read ${output}`, async () => {
-    const io = fakeIo({ failOn: (program, args) => program === "terraform" && args.at(-1) === output });
-    await assert.rejects(deployWeb(io), new RegExp(`${output}[\\s\\S]*AWS sign-in`));
-    assert.ok(io.calls.every(([program]) => program !== "pnpm"));
-    assert.deepEqual(uploaded(io), []);
-  });
-}
+test("builds nothing when Terraform cannot read the bucket name", async () => {
+  const io = fakeIo({ failOn: (program) => program === "terraform" });
+  await assert.rejects(deployWeb(io), /web_bucket[\s\S]*AWS sign-in/);
+  assert.ok(io.calls.every(([program]) => program !== "pnpm"));
+  assert.deepEqual(uploaded(io), []);
+});

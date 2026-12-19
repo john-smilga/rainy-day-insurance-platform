@@ -3,35 +3,79 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-const workflow = read(".github/workflows/release-api.yml");
-const role = read("infra/release.tf");
+const terraform = read("infra/release.tf");
+const pathsOf = (workflow) => [...workflow.matchAll(/^ {6}- ([^\s:]+)$/gm)].map(([, path]) => path);
 
-test("the role trusts the workflow by its real name", () => {
-  const [, name] = /^name: (.+)$/m.exec(workflow);
-  assert.ok(role.includes(`"\${local.github_claims}:workflow" = "${name}"`));
-});
+const SHARED = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json"];
+const SCRIPTS = ["infra/scripts/cli.mjs", "infra/scripts/common.mjs"];
 
-test("it runs only for main and always releases the newest main", () => {
-  assert.match(workflow, /^ {2}push:\n {4}branches: \[main\]$/m);
-  assert.match(workflow, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
-  assert.match(workflow, /^ {10}ref: main$/m);
-  assert.doesNotMatch(workflow, /pull_request/);
-});
+const RELEASES = [
+  {
+    key: "api",
+    name: "Release the API",
+    resource: "release",
+    roleName: '"${local.api_name}-release"',
+    role: "rainy-day-api-release",
+    command: "release",
+    paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs"],
+  },
+  {
+    key: "web",
+    name: "Release the web app",
+    resource: "release_web",
+    roleName: '"rainy-day-web-release"',
+    role: "rainy-day-web-release",
+    command: "web",
+    paths: [...SHARED, ...SCRIPTS, "apps/web/**", ".nvmrc", "infra/scripts/web.mjs"],
+  },
+];
 
-test("it may read the code and ask for a sign-in token, nothing else", () => {
-  assert.equal(workflow.match(/permissions:/g).length, 1);
-  assert.match(workflow, /^permissions:\n {2}contents: read\n {2}id-token: write\n\n/m);
-  assert.match(workflow, /persist-credentials: false/);
-  assert.match(workflow, /mask-aws-account-id: true/);
-});
+for (const { key, name, resource, roleName, role, command, paths } of RELEASES) {
+  const workflow = read(`.github/workflows/release-${key}.yml`);
 
-test("a running release is never cancelled, and other branches have their own queue", () => {
-  assert.match(workflow, /^concurrency:\n {2}group: release-api-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: false$/m);
+  test(`${key}: its own role trusts it by its real name`, () => {
+    const [block] = new RegExp(`^resource "aws_iam_role" "${resource}" \\{[\\s\\S]*?^\\}`, "m").exec(terraform);
+    assert.ok(workflow.includes(`\nname: ${name}\n`));
+    assert.ok(block.includes(`:workflow" = "${name}"`));
+    assert.match(block, /^ {2}name +=/m);
+    assert.ok(block.includes(`= ${roleName}`));
+    assert.match(workflow, new RegExp(`:role/${role}$`, "m"));
+    assert.match(workflow, new RegExp(`- run: node infra/scripts/cli\\.mjs ${command}$`, "m"));
+  });
+
+  test(`${key}: it runs only for main and always releases the newest main`, () => {
+    assert.match(workflow, /^ {2}push:\n {4}branches: \[main\]$/m);
+    assert.match(workflow, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
+    assert.match(workflow, /^ {10}ref: main$/m);
+    assert.doesNotMatch(workflow, /pull_request/);
+  });
+
+  test(`${key}: it starts for exactly the files it is made of`, () => {
+    assert.deepEqual(pathsOf(workflow).sort(), [...paths, `.github/workflows/release-${key}.yml`].sort());
+  });
+
+  test(`${key}: it may read the code and ask for a sign-in token, nothing else`, () => {
+    assert.equal(workflow.match(/permissions:/g).length, 1);
+    assert.match(workflow, /^permissions:\n {2}contents: read\n {2}id-token: write\n\n/m);
+    assert.match(workflow, /persist-credentials: false/);
+    assert.match(workflow, /mask-aws-account-id: true/);
+  });
+
+  test(`${key}: a running release is never cancelled, and the queue is its own`, () => {
+    const queue = `concurrency:\n  group: release-${key}-\${{ github.ref }}\n  cancel-in-progress: false\n`;
+    assert.ok(workflow.includes(`\n${queue}`));
+  });
+}
+
+test("the web app's packages are installed before the sign-in", () => {
+  const workflow = read(".github/workflows/release-web.yml");
+  const install = workflow.indexOf("pnpm install --frozen-lockfile");
+  assert.ok(install > 0 && install < workflow.indexOf("configure-aws-credentials"));
 });
 
 test("every action in every workflow is pinned to a full commit", () => {
-  for (const text of [workflow, read(".github/workflows/checks.yml")]) {
-    const actions = text.match(/uses: .+/g);
+  for (const file of ["checks", "release-api", "release-web"]) {
+    const actions = read(`.github/workflows/${file}.yml`).match(/uses: .+/g);
     assert.ok(actions.length > 0);
     for (const action of actions) assert.match(action, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
   }
@@ -39,7 +83,7 @@ test("every action in every workflow is pinned to a full commit", () => {
 
 test("everything the image is built from starts a release", () => {
   const copied = [...read("apps/api/Dockerfile").matchAll(/^COPY (?!--from)(.+) \S+$/gm)].flatMap(([, files]) => files.split(" "));
-  const paths = [...workflow.matchAll(/^ {6}- ([^\s:]+)$/gm)].map(([, path]) => path);
+  const paths = pathsOf(read(".github/workflows/release-api.yml"));
   assert.ok(copied.length > 0);
   for (const file of copied) {
     assert.ok(paths.some((path) => path === file || (path.endsWith("/**") && file.startsWith(path.slice(0, -2)))), file);

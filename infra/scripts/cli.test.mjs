@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
@@ -88,10 +88,26 @@ before(() => {
     "  console.log(JSON.stringify(answers[args[1]]));",
     "}",
   ]);
-  // Answers the public health checks, so the test never uses the network.
+  standIn("pnpm", [
+    `console.log(${JSON.stringify(NOISE)}); console.error(${JSON.stringify(NOISE)});`,
+    'if (process.env.FAILING === "pnpm") process.exitCode = 1;',
+  ]);
+  mkdirSync(join(folder, "apps/web/dist/assets"), { recursive: true });
+  writeFileSync(join(folder, "apps/web/dist/index.html"), "<p>new</p>");
+  writeFileSync(join(folder, "apps/web/dist/assets/index-aaa.js"), "start()");
+  // Stands in for the public site, so the test never uses the network.
   writeFileSync(
     join(folder, "fetch.mjs"),
-    'globalThis.fetch = async () => new Response(JSON.stringify({ status: "ok", service: "api" }));',
+    [
+      'import { readFileSync } from "node:fs";',
+      "globalThis.fetch = async (url) => {",
+      "  const path = new URL(url).pathname;",
+      '  if (path === "/health") return new Response(JSON.stringify({ status: "ok", service: "api" }));',
+      '  const type = path.endsWith(".js") ? "text/javascript" : "text/html";',
+      '  const body = readFileSync("apps/web/dist" + (path === "/" ? "/index.html" : path), "utf8");',
+      '  return new Response(body, { headers: { "content-type": type } });',
+      "};",
+    ].join("\n"),
   );
 });
 
@@ -100,6 +116,7 @@ after(() => rmSync(folder, { recursive: true, force: true }));
 function cli(args, env = {}) {
   const { GITHUB_ACTIONS: _ignored, ...rest } = process.env;
   const result = spawnSync(process.execPath, [CLI, ...args], {
+    cwd: folder,
     encoding: "utf8",
     env: { ...rest, PATH: `${folder}${delimiter}${process.env.PATH}`, ...env },
   });
@@ -129,6 +146,24 @@ test("on GitHub a whole release prints nothing private", () => {
   assert.match(text, /The API is live: rainy-day-api:6 with image bbbbbbbbbbbb/);
   for (const value of PRIVATE) assert.ok(!text.includes(value), `${value} was printed`);
 });
+
+for (const [failing, status, message] of [
+  ["nothing", 0, /The web app is live: \S+ with commit bbbbbbbbbbbb/],
+  ["pnpm", 1, /version from before[\s\S]*pnpm --filter failed\./],
+  ["put-object", 1, /version from before[\s\S]*aws s3api put-object failed \(AccessDeniedException\)\./],
+]) {
+  test(`on GitHub a web release where ${failing} fails prints nothing private`, () => {
+    const result = cli(["web"], {
+      GITHUB_ACTIONS: "true",
+      FAILING: failing,
+      WEB_BUCKET: `rainy-day-insurance-platform-web-${"0".repeat(26)}`,
+      NODE_OPTIONS: `--import=${pathToFileURL(join(folder, "fetch.mjs"))}`,
+    });
+    assert.equal(result.status, status, result.text);
+    assert.match(result.text, message);
+    for (const value of PRIVATE) assert.ok(!result.text.includes(value), `${value} was printed`);
+  });
+}
 
 test("on GitHub an unexpected error gives no reason", () => {
   standIn("git", ["process.exitCode = 0;"]);
