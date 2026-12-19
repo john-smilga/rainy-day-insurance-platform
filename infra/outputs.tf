@@ -17,3 +17,8 @@ output "web_url" {
   description = "The web app's address."
   value       = "https://${local.domain}"
 }
+
+output "image_tag" {
+  description = "The API version Terraform released last."
+  value       = var.image_tag
+}

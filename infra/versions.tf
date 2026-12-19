@@ -1,6 +1,14 @@
 terraform {
   required_version = "~> 1.17"
 
+  # The bucket comes from infra/state.
+  backend "s3" {
+    bucket       = "rainy-day-insurance-platform-terraform-state"
+    key          = "main/terraform.tfstate"
+    region       = "us-east-1"
+    use_lockfile = true
+  }
+
   required_providers {
     aws = {
       source  = "hashicorp/aws"

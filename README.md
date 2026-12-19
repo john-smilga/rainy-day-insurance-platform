@@ -21,6 +21,7 @@ flowchart TB
 - The container accepts traffic from the load balancer's security group and from nothing else.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
 - HTTPS certificates come from AWS Certificate Manager, and Route 53 holds the domain's records.
+- The Terraform state is in a private, versioned S3 bucket with locking, so two runs cannot change AWS at the same time.
 
 ## How a release works
 
@@ -61,4 +62,5 @@ apps/
   web/            React app
 infra/            Terraform: network, API, load balancer, web app, DNS
   scripts/        Release scripts
+  state/          Terraform: the bucket that holds the state
 ```

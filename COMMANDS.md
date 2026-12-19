@@ -23,7 +23,11 @@ pnpm build
 terraform fmt -check -recursive infra
 terraform -chdir=infra validate
 terraform -chdir=infra test
+terraform -chdir=infra/state validate
+terraform -chdir=infra/state test
 ```
+
+The Terraform checks need no AWS sign-in. In a fresh copy without one, run `terraform -chdir=infra init -backend=false` and `terraform -chdir=infra/state init -backend=false` first.
 
 ## The API in Docker
 
@@ -34,7 +38,27 @@ pnpm docker:run:api
 
 It uses port 4000, so stop `pnpm dev` first. Ctrl+C stops it.
 
+## A new computer
+
+Requires Terraform 1.17, Docker and an AWS CLI that is signed in to the same account. The Terraform state is in S3, so nothing has to be created again:
+
+```
+terraform -chdir=infra init
+terraform -chdir=infra/state init
+terraform -chdir=infra output -raw image_tag
+```
+
+Create `infra/terraform.tfvars`, which git ignores, with the tag the last command printed:
+
+```
+image_tag = "0123456789ab"
+```
+
+`terraform -chdir=infra plan` then shows no changes. Refresh this tag the same way whenever the last release was made on another computer, and leave other lines in the file alone. Outside a release or a roll back, do not apply a plan that changes the task definition.
+
 ## First setup on AWS
+
+Only for an empty AWS account.
 
 Requires Terraform 1.17, Docker and an AWS CLI that is signed in.
 
@@ -44,7 +68,20 @@ Create `infra/terraform.tfvars`, which git ignores. `image_tag` is what `git rev
 image_tag = "0123456789ab"
 ```
 
-The domain and the image store come first. AWS issues certificates only for a domain it can check, and the API starts only when its image exists:
+The bucket for the state comes first. It cannot hold its own state before it exists, so move `infra/state/backend.tf` out of the folder, then:
+
+```
+terraform -chdir=infra/state init
+terraform -chdir=infra/state apply
+```
+
+Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
+
+```
+terraform -chdir=infra/state init -migrate-state
+```
+
+The domain and the image store come next. AWS issues certificates only for a domain it can check, and the API starts only when its image exists:
 
 ```
 terraform -chdir=infra init

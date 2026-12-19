@@ -127,3 +127,12 @@ for (const [name, file, answer] of [
     await assert.rejects(deployWeb(io), /does not return the new build/);
   });
 }
+
+for (const output of ["web_bucket", "web_url"]) {
+  test(`builds nothing when Terraform cannot read ${output}`, async () => {
+    const io = fakeIo({ failOn: (program, args) => program === "terraform" && args.at(-1) === output });
+    await assert.rejects(deployWeb(io), new RegExp(`${output}[\\s\\S]*AWS sign-in`));
+    assert.ok(io.calls.every(([program]) => program !== "pnpm"));
+    assert.deepEqual(uploaded(io), []);
+  });
+}

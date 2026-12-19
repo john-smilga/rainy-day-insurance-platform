@@ -170,3 +170,17 @@ test("a push during an unfinished deployment names no rollback tag and still upl
 test("the image tag is added when the variable file has none", () => {
   assert.equal(withImageTag('other = "x"', NEW), `other = "x"\nimage_tag = "${NEW}"\n`);
 });
+
+for (const [name, answer] of [
+  ["a missing output", fails('terraform output failed. Output "repository_url" not found')],
+  ["an empty answer", ""],
+  ["a failed sign-in", fails("terraform output failed. No valid credential sources found")],
+  ["a missing terraform init", fails("terraform output failed. Backend initialization required")],
+]) {
+  test(`push builds nothing after ${name}`, async () => {
+    const io = fakeIo({ "terraform output": answer });
+    await assert.rejects(push(io), /repository_url[\s\S]*AWS sign-in[\s\S]*init/);
+    assert.equal(ran(io, "docker", "build").length, 0);
+    assert.equal(io.variables, VARIABLES);
+  });
+}
