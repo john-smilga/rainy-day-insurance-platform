@@ -38,6 +38,14 @@ locals {
       }
     },
     {
+      # ECS asks for this whenever a version is started, also an earlier one.
+      Sid       = "HandOverExecutionRole"
+      Effect    = "Allow"
+      Action    = "iam:PassRole"
+      Resource  = aws_iam_role.execution.arn
+      Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
+    },
+    {
       # AWS has no narrower resource for this action on Fargate, so the cluster is a condition.
       Sid       = "ListContainers"
       Effect    = "Allow"
@@ -151,13 +159,6 @@ resource "aws_iam_role_policy" "release" {
         Action    = "ecs:TagResource"
         Resource  = local.api_family
         Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
-      },
-      {
-        Sid       = "HandOverExecutionRole"
-        Effect    = "Allow"
-        Action    = "iam:PassRole"
-        Resource  = aws_iam_role.execution.arn
-        Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
       },
     ])
   })

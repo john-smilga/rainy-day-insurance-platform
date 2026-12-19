@@ -211,13 +211,14 @@ run "only_the_rollback_workflow_on_main_goes_back" {
 
   assert {
     condition = { for s in jsondecode(aws_iam_role_policy.rollback.policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
-      ReadTaskDefinitions = ["Allow", "ecs:DescribeTaskDefinition", "*"]
-      ReadImages          = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
-      ReadService         = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
-      RunVersion          = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
-      ListContainers      = ["Allow", "ecs:ListTasks", "*"]
-      ReadContainers      = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
-      ListDeployments     = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ReadTaskDefinitions   = ["Allow", "ecs:DescribeTaskDefinition", "*"]
+      ReadImages            = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      ReadService           = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      RunVersion            = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      HandOverExecutionRole = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/execution"]
+      ListContainers        = ["Allow", "ecs:ListTasks", "*"]
+      ReadContainers        = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      ListDeployments       = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       ReadDeployments = ["Allow", ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"], [
         "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api",
         "arn:aws:ecs:us-east-1:000000000000:service-deployment/rainy-day/rainy-day-api/*",
@@ -245,10 +246,11 @@ run "only_the_rollback_workflow_on_main_goes_back" {
           "ecs:propagate-tags"         = "SERVICE"
         }
       })
-      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
-      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
-      ListDeployments = "null"
-      ReadDeployments = "null"
+      HandOverExecutionRole = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ListContainers        = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers        = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      ListDeployments       = "null"
+      ReadDeployments       = "null"
     }
     error_message = "Each right must keep its limits."
   }
