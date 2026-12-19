@@ -30,6 +30,13 @@ terraform -chdir=infra/state test
 
 The Terraform checks need no AWS sign-in. In a fresh copy without one, run `terraform -chdir=infra init -backend=false` and `terraform -chdir=infra/state init -backend=false` first.
 
+After a change of the AWS provider's version, record it for macOS and for the Linux machines on GitHub:
+
+```
+terraform -chdir=infra providers lock -platform=darwin_arm64 -platform=linux_amd64
+terraform -chdir=infra/state providers lock -platform=darwin_arm64 -platform=linux_amd64
+```
+
 GitHub runs the same checks on every pull request, and also builds and starts the API image. Before approving a run for a pull request from someone else, or merging one, read its changes to the workflow, the package scripts and the lint rules: they decide what the checks do.
 
 ## The rules for main
