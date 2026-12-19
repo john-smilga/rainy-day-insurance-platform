@@ -25,6 +25,15 @@ resource "aws_subnet" "public" {
   tags = { Name = "rainy-day-public" }
 }
 
+# A load balancer needs subnets in two zones.
+resource "aws_subnet" "public_b" {
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.1.0/24"
+  availability_zone = data.aws_availability_zones.available.names[1]
+
+  tags = { Name = "rainy-day-public-b" }
+}
+
 resource "aws_internet_gateway" "main" {
   vpc_id = aws_vpc.main.id
 
@@ -48,6 +57,11 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
+resource "aws_route_table_association" "public_b" {
+  subnet_id      = aws_subnet.public_b.id
+  route_table_id = aws_route_table.public.id
+}
+
 resource "aws_security_group" "api" {
   name        = local.api_name
   description = "API container"
@@ -57,12 +71,12 @@ resource "aws_security_group" "api" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "api" {
-  security_group_id = aws_security_group.api.id
-  description       = "API port, from one address"
-  cidr_ipv4         = var.allowed_cidr
-  ip_protocol       = "tcp"
-  from_port         = local.api_port
-  to_port           = local.api_port
+  security_group_id            = aws_security_group.api.id
+  description                  = "API port, from the load balancer only"
+  referenced_security_group_id = aws_security_group.load_balancer.id
+  ip_protocol                  = "tcp"
+  from_port                    = local.api_port
+  to_port                      = local.api_port
 }
 
 resource "aws_vpc_security_group_egress_rule" "https" {
@@ -72,4 +86,32 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
+}
+
+resource "aws_security_group" "load_balancer" {
+  name        = "${local.api_name}-load-balancer"
+  description = "Load balancer in front of the API"
+  vpc_id      = aws_vpc.main.id
+
+  tags = { Name = "${local.api_name}-load-balancer" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "load_balancer" {
+  for_each = { http = 80, https = 443 }
+
+  security_group_id = aws_security_group.load_balancer.id
+  description       = "${upper(each.key)} from everyone"
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = each.value
+  to_port           = each.value
+}
+
+resource "aws_vpc_security_group_egress_rule" "load_balancer" {
+  security_group_id            = aws_security_group.load_balancer.id
+  description                  = "To the API container only"
+  referenced_security_group_id = aws_security_group.api.id
+  ip_protocol                  = "tcp"
+  from_port                    = local.api_port
+  to_port                      = local.api_port
 }

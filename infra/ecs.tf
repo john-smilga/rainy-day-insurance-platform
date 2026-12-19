@@ -109,6 +109,25 @@ resource "aws_ecs_task_definition" "api" {
   }])
 }
 
+# Where the load balancer sends requests. ECS adds and removes the container's address itself.
+resource "aws_lb_target_group" "api" {
+  name                 = local.api_name
+  target_type          = "ip"
+  protocol             = "HTTP"
+  port                 = local.api_port
+  vpc_id               = aws_vpc.main.id
+  deregistration_delay = 30
+
+  health_check {
+    path                = "/health"
+    matcher             = "200"
+    interval            = 15
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+}
+
 resource "aws_ecs_service" "api" {
   name             = local.api_name
   cluster          = aws_ecs_cluster.main.id
@@ -129,9 +148,9 @@ resource "aws_ecs_service" "api" {
     rollback = true
   }
 
-  # The count belongs to `pnpm api:on` and `pnpm api:off`.
+  # These belong to `pnpm api:on` and `pnpm api:off`.
   lifecycle {
-    ignore_changes = [desired_count]
+    ignore_changes = [desired_count, load_balancer, health_check_grace_period_seconds]
   }
 
   depends_on = [

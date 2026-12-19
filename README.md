@@ -43,17 +43,24 @@ The run command stays in the foreground; press Ctrl+C to stop it. It uses port 4
 
 Terraform creates everything in `us-east-1`. Requires Terraform 1.17, Docker and an AWS CLI that is signed in. Every command runs from the repository root.
 
-Create `infra/terraform.tfvars`, which git ignores. `image_tag` is what `git rev-parse --short=12 HEAD` prints, and `allowed_cidr` is the one public IPv4 address that may reach the API:
+Create `infra/terraform.tfvars`, which git ignores. `image_tag` is what `git rev-parse --short=12 HEAD` prints:
 
 ```
-image_tag    = "0123456789ab"
-allowed_cidr = "203.0.113.10/32"
+image_tag = "0123456789ab"
 ```
 
-First time:
+The domain comes first, because AWS issues the HTTPS certificate only for a domain it can check. The domain is set in `infra/versions.tf`:
 
 ```
 terraform -chdir=infra init
+terraform -chdir=infra/load-balancer init
+terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_route53_record.api_off
+terraform -chdir=infra output name_servers
+```
+
+Set those four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest:
+
+```
 terraform -chdir=infra plan
 terraform -chdir=infra apply
 pnpm api:push
@@ -62,7 +69,7 @@ pnpm api:on
 
 If `pnpm api:push` names another tag than the one you applied, plan and apply again before `pnpm api:on`.
 
-The API is created turned off. `pnpm api:on` starts it, waits until it is healthy and prints its address. The address changes when the API restarts; run the command again to see the current one. `pnpm api:off` stops it.
+`pnpm api:on` prints the address once the API answers: https://api.rainydayplatform.com/health
 
 To release a new version, commit it, then:
 
@@ -75,23 +82,17 @@ pnpm api:on
 
 `pnpm api:push` uploads the image, writes its tag to `infra/terraform.tfvars` and prints the tag to go back to. To roll back, put that tag in `image_tag`, then plan and apply.
 
-To remove everything, stored images and logs included:
-
-```
-pnpm api:off
-terraform -chdir=infra destroy
-```
-
-Two free leftovers stay in the account: task definition versions and the standard role AWS makes for ECS.
-
 What it creates, with rough monthly costs:
 
-- ECS cluster and service: keep the API container running. Free.
-- Fargate container, 0.25 vCPU and 0.5 GB on ARM: runs the API. About $7 when always on.
-- Public IPv4 address: how the API is reached. About $4 when always on.
+- Load balancer and its two public IPv4 addresses: takes requests over HTTPS and passes them to the container. About $24.
+- Fargate container, 0.25 vCPU and 0.5 GB on ARM: runs the API. About $7.
+- Public IPv4 address for the container: used to download the image and send logs. About $4.
+- Route 53 hosted zone: the domain's settings. $0.50.
 - ECR repository: stores the API images. Under $0.01 per image.
 - CloudWatch log group: keeps the API logs for 7 days. A few cents at most.
-- VPC, subnet, internet gateway, route table and security group: the network and its firewall. Free.
+- HTTPS certificate and target group: used by the load balancer. Free.
+- ECS cluster and service: keep the API container running. Free.
+- VPC, subnets, internet gateway, route table and security groups: the network and its firewalls. Free.
 - IAM role: lets ECS download the image and write logs. Free.
 
 ## Checks
@@ -103,4 +104,6 @@ pnpm build
 terraform fmt -check -recursive infra
 terraform -chdir=infra validate
 terraform -chdir=infra test
+terraform -chdir=infra/load-balancer validate
+terraform -chdir=infra/load-balancer test
 ```
