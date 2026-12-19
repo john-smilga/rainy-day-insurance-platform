@@ -4,7 +4,7 @@ A multi-tenant insurance platform and the AWS infrastructure that builds, deploy
 
 Everything in this repository is public, including this file, `AGENTS.md` and the `.claude` folder. The `docs` folder is private and ignored by git.
 
-The README describes the project: what it is, how it works, with diagrams, and the tech behind it. No commands, setup or release steps there; those are in `docs/commands.md`. No prices, status notes, goals, roadmaps or "not built yet" lines in the README, in code comments or anywhere else that is committed. Those belong in `docs`.
+The README describes the project: what it is, how it works, with diagrams, and the tech behind it. No commands, setup or release steps there; those are in `COMMANDS.md`. No prices, status notes, goals, roadmaps or "not built yet" lines in the README, in code comments or anywhere else that is committed. Those belong in `docs`.
 
 ## What is in the repository
 
