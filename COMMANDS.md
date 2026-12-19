@@ -148,22 +148,137 @@ aws ecs describe-services --region us-east-1 --cluster rainy-day --services rain
   --query 'services[0].deployments[].[status, rolloutState, taskDefinition]' --output text
 ```
 
-To go back to an earlier version, revert the change in a pull request. If the change was to the template in `infra/ecs.tf`, merging the revert is not enough, because releases copy the template that is on AWS. Wait until no release is running, plan and apply the reverted Terraform code from `main`, then start a release by hand with the first command in this section.
+## Go back to an earlier API version
 
-Terraform never changes the version of a service that exists. When a plan has to create or replace the service, it stops and asks for a version. Give it the last healthy one. While the service exists, the command above shows it. When the service is gone, take it from the last successful run of "Release the API", which ends with "The API is live" and names the version and the image. Do not take the newest version on AWS, because it may belong to a failed release. Check that the version is active and that its image still exists:
+Use this when the live version works badly and a fix takes too long. Nothing is built: ECS starts an image that is already on AWS.
+
+1. Look at all API and web releases that run or wait:
+
+   ```
+   for run_status in in_progress queued pending waiting requested; do
+     gh run list --workflow release-api.yml --status $run_status
+     gh run list --workflow release-web.yml --status $run_status
+   done
+   ```
+
+   Cancel a waiting API release that a person started (`gh run cancel <id>`), because it would release the bad change again. Wait for one that a person started and that runs. One that a merge started and that is still building stops by itself.
+
+2. See what runs and where you can go. This changes nothing:
+
+   ```
+   pnpm api:rollback
+   ```
+
+3. Check that the live web app works with that older API. First find the web app's commit that is live. A failed web release counts too when it had already uploaded the page. This suggests a commit, from the newest run whose log shows an upload:
+
+   ```
+   for web_run in $(gh run list --workflow release-web.yml --json databaseId,startedAt --jq 'sort_by(.startedAt) | reverse | .[].databaseId'); do
+     gh run view $web_run --log | grep -E "Uploaded the build of|unknown whether the page was uploaded" && break
+   done
+   ```
+
+   The log is only a hint: it shows the last attempt of a run, and nothing about releases from a computer. So build that commit in a folder of its own and compare it with the live page:
+
+   ```
+   git fetch origin
+   web_check=$(mktemp -d) &&
+     git worktree add --detach "$web_check" ba9876543210 &&
+     pnpm --dir "$web_check" install --frozen-lockfile &&
+     pnpm --dir "$web_check" --filter @rainy-day/web build &&
+     curl -fsS https://rainydayplatform.com/ | cmp - "$web_check/apps/web/dist/index.html" &&
+     echo "This commit is live"
+   git worktree remove "$web_check"
+   ```
+
+   If it is not live, try the commits of other web releases. Do not go back until one matches.
+
+   Then list what differs in the web app between the older API's commit, which is its image's name, and the live one:
+
+   ```
+   git diff 0123456789ab ba9876543210 -- apps/web
+   ```
+
+   The web releases from step 1 are about to go live too. Wait for a running one and compare again. Cancel a waiting one that needs the newer API. From now until ECS has finished, do not merge or release a web app change that needs the newer API. Compare again when the live web app changes.
+
+4. Go back, with the version that runs and the one to go to. If something else runs by now, it stops: start again at 2.
+
+   ```
+   pnpm api:rollback --from 8 --to 7
+   ```
+
+The same works on GitHub, on the Actions page under "Roll back the API", or with:
 
 ```
-aws ecs describe-task-definition --region us-east-1 --task-definition rainy-day-api:12 \
-  --query 'taskDefinition.status' --output text
-aws ecr describe-images --region us-east-1 --repository-name rainy-day-api \
-  --image-ids imageTag=0123456789ab --query 'imageDetails[0].imageTags' --output text
+gh workflow run rollback-api.yml --ref main -f from=8 -f to=7
 ```
 
-Then plan with it, and apply with the same option:
+With both fields empty it only shows the choices.
+
+Never run a release, a rollback or a Terraform apply on a computer while another one is running anywhere.
+
+### After a failed rollback
+
+Wait until ECS has finished and look at what runs, with step 2. If the older version runs, the switch happened: find out why the check failed, and do not go back further because of it. If the version from before still runs, start again at 2. If another one runs, it is a new decision.
+
+### The pause
+
+After going back, merges no longer release the API. Their runs fail and say why. The web app is still released, so check every change to it against the API that runs.
+
+To go on, get the fix into `main`. If it changes the template in `infra/ecs.tf`, wait until no release is running, then plan and apply it, because releases copy the template that is on AWS. Then start one release by hand:
 
 ```
-terraform -chdir=infra plan -var api_task_definition=rainy-day-api:12
+gh workflow run release-api.yml --ref main
 ```
+
+From then on merges release again.
+
+## Create the API's service again
+
+Terraform never changes the version of a service that exists. When a plan has to create or replace the service, it stops and asks for a version.
+
+AWS deletes the history of the deployments together with the service, and with it the pause. So:
+
+1. Switch both API workflows off. Runs that exist go on: cancel the waiting ones, and wait for the running ones and for ECS.
+
+   ```
+   gh workflow disable release-api.yml
+   gh workflow disable rollback-api.yml
+   ```
+
+2. Find the last version that ran healthy. While the service exists, the version, image and health of its containers must fit the completed deployment:
+
+   ```
+   aws ecs describe-services --region us-east-1 --cluster rainy-day --services rainy-day-api \
+     --query 'services[0].deployments[].[status, rolloutState, taskDefinition]' --output text
+   aws ecs describe-tasks --region us-east-1 --cluster rainy-day --output text \
+     --tasks $(aws ecs list-tasks --region us-east-1 --cluster rainy-day --service-name rainy-day-api --query 'taskArns[0]' --output text) \
+     --query 'tasks[].[taskDefinitionArn, healthStatus, containers[0].image]'
+   ```
+
+   When the service is gone, look at the runs of both "Release the API" and "Roll back the API", and at your notes about runs on a computer. Take the version that was last seen running and healthy. That is not always the last run that passed: a run can fail after the switch, and then its end says what runs. A "Roll back the API" run that only showed the choices changed nothing. Do not take the newest version on AWS, because it may belong to a failed release. Stop if it is not certain.
+
+3. Check that the version is active and that its image still exists:
+
+   ```
+   aws ecs describe-task-definition --region us-east-1 --task-definition rainy-day-api:12 \
+     --query 'taskDefinition.status' --output text
+   aws ecr describe-images --region us-east-1 --repository-name rainy-day-api \
+     --image-ids imageTag=0123456789ab --query 'imageDetails[0].imageTags' --output text
+   ```
+
+4. Plan with it, and apply with the same option:
+
+   ```
+   terraform -chdir=infra plan -var api_task_definition=rainy-day-api:12
+   ```
+
+5. Leave both workflows off until `main` and the template on AWS are safe to release. Until then, check every web app change against the API that runs. Then switch them on, start one release by hand and look at both health addresses:
+
+   ```
+   gh workflow enable release-api.yml
+   gh workflow enable rollback-api.yml
+   gh workflow run release-api.yml --ref main
+   ```
 
 ## Release the web app
 

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { release } from "./api.mjs";
+import { release, rollback } from "./api.mjs";
 import { CommandError, publicMessage } from "./common.mjs";
 import { deployWeb } from "./web.mjs";
 
@@ -29,6 +29,7 @@ const io = {
   run,
   fetch,
   onGitHub,
+  startedByMerge: onGitHub && process.env.GITHUB_EVENT_NAME === "push",
   webBucket: process.env.WEB_BUCKET,
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -40,17 +41,43 @@ const io = {
   readBytes: (path) => readFileSync(path),
 };
 
+/** Both versions, neither, or nothing when the input is wrong. */
+function readVersions(from, to) {
+  if (!from && !to) return {};
+  if (![from, to].every((value) => /^[1-9][0-9]{0,8}$/.test(value ?? ""))) return undefined;
+  return { from: Number(from), to: Number(to) };
+}
+
 function readArguments() {
   try {
-    const { positionals, values } = parseArgs({
+    const { positionals, values, tokens } = parseArgs({
+      tokens: true,
       allowPositionals: true,
-      options: { "first-setup": { type: "boolean" }, "empty-account": { type: "boolean" } },
+      options: {
+        "first-setup": { type: "boolean" },
+        "empty-account": { type: "boolean" },
+        from: { type: "string" },
+        to: { type: "string" },
+      },
     });
     const [command] = positionals;
-    const options = { firstSetup: values["first-setup"], emptyAccount: values["empty-account"] };
+    const given = Object.keys(values);
+    const only = (...names) => given.every((name) => names.includes(name));
     if (positionals.length !== 1) return undefined;
-    if (command === "release" && (options.firstSetup || !options.emptyAccount)) return () => release(io, options);
-    if (command === "web" && Object.keys(values).length === 0) return () => deployWeb(io);
+    // An option given twice would silently count with its last value.
+    if (tokens.filter((token) => token.kind === "option").length !== given.length) return undefined;
+    if (command === "release" && only("first-setup", "empty-account")) {
+      const options = { firstSetup: values["first-setup"], emptyAccount: values["empty-account"] };
+      if (options.firstSetup || !options.emptyAccount) return () => release(io, options);
+    }
+    if (command === "rollback" && only(...(onGitHub ? [] : ["from", "to"]))) {
+      // On GitHub the two fields of the workflow arrive in the environment, empty when not filled in.
+      const { ROLLBACK_FROM, ROLLBACK_TO } = process.env;
+      if (given.some((name) => values[name] === "")) return undefined;
+      const versions = onGitHub ? readVersions(ROLLBACK_FROM, ROLLBACK_TO) : readVersions(values.from, values.to);
+      return versions && (() => rollback(io, versions));
+    }
+    if (command === "web" && given.length === 0) return () => deployWeb(io);
   } catch {
     // An unknown option: the usage line says what is possible.
   }
@@ -59,7 +86,7 @@ function readArguments() {
 
 const command = readArguments();
 if (!command) {
-  console.error("Usage: node infra/scripts/cli.mjs release [--first-setup [--empty-account]] | web");
+  console.error("Usage: node infra/scripts/cli.mjs release [--first-setup [--empty-account]] | rollback [--from <number> --to <number>] | web");
   process.exit(1);
 }
 

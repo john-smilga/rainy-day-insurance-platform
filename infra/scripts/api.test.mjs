@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { release, versionFrom } from "./api.mjs";
+import { release, rollback, versionFrom } from "./api.mjs";
 
 const REPO = "registry.example.com/rainy-day-api";
 const NEW = "bbbbbbbbbbbb";
@@ -33,12 +33,19 @@ const container = (revision, tag, healthStatus = "HEALTHY") => ({
   containers: [{ name: "api", image: `${REPO}:${tag}`, healthStatus }],
 });
 
-const deployment = (revision, rolloutState = "COMPLETED", status = "PRIMARY") => ({
-  id: `deployment-${revision}`,
+const deployment = (revision, rolloutState = "COMPLETED", status = "PRIMARY", id = `deployment-${revision}`) => ({
+  id,
   status,
   taskDefinition: `${ARN}/rainy-day-api:${revision}`,
   rolloutState,
 });
+
+/** The last word after a flag, up to the next flag. */
+const wordsAfter = (args, flag) => {
+  const rest = args.slice(args.indexOf(flag) + 1);
+  const end = rest.findIndex((word) => word.startsWith("--"));
+  return end < 0 ? rest : rest.slice(0, end);
+};
 
 /** A made-up AWS with version 5 running the old image, and fake programs around it. */
 function fakeIo(answers = {}) {
@@ -53,10 +60,18 @@ function fakeIo(answers = {}) {
     versions: { 5: { ...versionFrom({ ...template(), tags: TAGS }, `${REPO}:${OLD}`), revision: 5, status: "ACTIVE" } },
     service: { status: "ACTIVE", taskDefinition: `${ARN}/rainy-day-api:5`, deployments: [deployment(5)] },
     tasks: [container(5, OLD)],
+    /** Every successful deployment, oldest first, with the number of containers that ran when it finished. */
+    history: [{ number: 5, containers: 1 }],
+    pageSize: 100,
     /** What ECS does after an update. By default the new version takes over at once. */
     onUpdate(revision) {
-      io.service = { ...io.service, taskDefinition: `${ARN}/rainy-day-api:${revision}`, deployments: [deployment(revision)] };
-      io.tasks = [container(revision, NEW)];
+      // Every deployment has its own id, also when a version comes back.
+      const primary = deployment(revision, "COMPLETED", "PRIMARY", `deployment-${revision}-${io.history.length}`);
+      io.latest = primary;
+      io.service = { ...io.service, taskDefinition: primary.taskDefinition, deployments: [primary] };
+      const image = io.versions[revision]?.containerDefinitions[0].image ?? NEW;
+      io.tasks = [container(revision, image.split(":").at(-1))];
+      io.history.push({ number: Number(revision), containers: 1 });
     },
     run(program, args, options = {}) {
       io.calls.push({ program, args, options });
@@ -75,14 +90,19 @@ function fakeIo(answers = {}) {
         "ecr describe-repositories": () => ({ repositories: [{ repositoryUri: REPO }] }),
         "ecr describe-images": () => {
           if (!io.images.has(after("--image-ids").slice("imageTag=".length))) throw new Error("ImageNotFoundException");
-          return {};
+          return { imageDetails: [{ imageTags: ["other", after("--image-ids").slice("imageTag=".length)] }] };
         },
         "ecs describe-services": () => (io.service ? { services: [io.service] } : { failures: [{ reason: "MISSING" }] }),
         "ecs describe-task-definition": () => {
           const name = after("--task-definition");
           // AWS gives the tags only when asked.
           const tags = args.includes("TAGS") ? { tags: io.tags } : {};
-          return { taskDefinition: name === io.template.family ? io.template : io.versions[name.split(":").at(-1)], ...tags };
+          if (name === io.template.family) return { taskDefinition: io.template, ...tags };
+          const version = io.versions[name.split(":").at(-1)];
+          if (!version) {
+            throw new Error("An error occurred (ClientException) when calling it: Unable to describe task definition.");
+          }
+          return { taskDefinition: { status: "ACTIVE", ...version }, ...tags };
         },
         "ecs register-task-definition": () => {
           const revision = Math.max(...Object.keys(io.versions).map(Number)) + 1;
@@ -92,7 +112,43 @@ function fakeIo(answers = {}) {
         "ecs update-service": () => {
           const revision = after("--task-definition").split(":").at(-1);
           io.onUpdate(revision);
-          return { service: { deployments: [deployment(revision, "IN_PROGRESS")] } };
+          // The answer names the new deployment at once, even when the service does not show it yet.
+          const id = io.latest?.taskDefinition.endsWith(`:${revision}`) ? io.latest.id : undefined;
+          return { service: { deployments: [deployment(revision, "IN_PROGRESS", "PRIMARY", id)] } };
+        },
+        "ecs list-service-deployments": () => {
+          assert.equal(after("--status"), "SUCCESSFUL");
+          const start = args.includes("--next-token") ? Number(after("--next-token")) : 0;
+          const end = start + io.pageSize;
+          return {
+            serviceDeployments: io.history.slice(start, end).map((_item, index) => ({ serviceDeploymentArn: `d-${start + index}` })),
+            ...(end < io.history.length ? { nextToken: String(end) } : {}),
+          };
+        },
+        // Both answers come in another order than the question.
+        "ecs describe-service-deployments": () => {
+          const arns = wordsAfter(args, "--service-deployment-arns");
+          assert.ok(arns.length <= 20);
+          return {
+            serviceDeployments: arns.reverse().map((arn) => {
+              const index = Number(arn.slice(2));
+              const { number, containers } = io.history[index];
+              return {
+                serviceDeploymentArn: arn,
+                createdAt: new Date(index * 60_000).toISOString(),
+                targetServiceRevision: { arn: `r-${number}`, runningTaskCount: containers },
+              };
+            }),
+          };
+        },
+        "ecs describe-service-revisions": () => {
+          const arns = wordsAfter(args, "--service-revision-arns");
+          assert.ok(arns.length <= 20 && new Set(arns).size === arns.length);
+          return {
+            serviceRevisions: arns
+              .reverse()
+              .map((arn) => ({ serviceRevisionArn: arn, taskDefinition: `${ARN}/rainy-day-api:${arn.slice(2)}` })),
+          };
         },
         "ecs list-tasks": () => ({ taskArns: io.tasks.map((task) => task.taskArn) }),
         "ecs describe-tasks": () => ({ tasks: io.tasks }),
@@ -443,4 +499,361 @@ test("the first setup is refused for a service that works, one that deploys, and
   github.service = undefined;
   await assert.rejects(release(github, { firstSetup: true, emptyAccount: true }), /person's computer/);
   changedNothing(github);
+});
+
+const tagFor = (number) => `c0ffee${String(number).padStart(6, "0")}`;
+
+/** An AWS on which these versions were released one after another, each with its own image. */
+function withVersions(numbers, answers = {}) {
+  const io = fakeIo(answers);
+  const add = (number) => {
+    io.images.add(tagFor(number));
+    io.versions[number] = {
+      ...versionFrom({ ...template(), tags: TAGS }, `${REPO}:${tagFor(number)}`),
+      revision: number,
+      status: "ACTIVE",
+    };
+  };
+  io.versions = {};
+  io.history = [];
+  for (const number of numbers) {
+    add(number);
+    io.onUpdate(number);
+  }
+  return io;
+}
+
+/** Releases the next commit, the way a merge or a person does. */
+async function releaseNext(io, { byMerge }) {
+  io.startedByMerge = byMerge;
+  await release(io);
+}
+
+const runs = (io) => Number(io.tasks[0].taskDefinitionArn.split(":").at(-1));
+
+test("without versions a rollback shows the choices and changes nothing", async () => {
+  const io = withVersions([6, 7, 8]);
+  await rollback(io);
+  changedNothing(io);
+  assert.match(output(io), /Running: rainy-day-api:8 \(image c0ffee000008\)/);
+  assert.match(output(io), /worked before it: rainy-day-api:7 \(image c0ffee000007\)/);
+  assert.match(output(io), /pnpm api:rollback --from 8 --to 7/);
+  assert.match(output(io), /Also there: rainy-day-api:6 \(image c0ffee000006\)/);
+  assert.doesNotMatch(output(io), /paused|Write down/);
+});
+
+test("a rollback starts exactly the named version, checks it and builds nothing", async () => {
+  for (const to of [7, 6]) {
+    const io = withVersions([6, 7, 8]);
+    await rollback(io, { from: 8, to });
+    const updates = ran(io, "aws", "update-service");
+    assert.equal(updates.length, 1);
+    assert.ok(updates[0].args.includes(`${ARN}/rainy-day-api:${to}`));
+    assert.equal(runs(io), to);
+    assert.equal(ran(io, "aws", "register-task-definition").length, 0);
+    assert.ok(io.calls.every((call) => call.program === "aws"));
+    assert.match(output(io), new RegExp(`back on rainy-day-api:${to} with image ${tagFor(to)}.*paused.*release-api.yml`));
+  }
+});
+
+test("going back twice never returns to a bad version, and the pause holds until a release by hand", async () => {
+  const io = withVersions([6, 7, 8]);
+  const back = async (from, to) => {
+    io.lines = [];
+    await rollback(io);
+    assert.match(output(io), new RegExp(`--from ${from} --to ${to}`));
+    await rollback(io, { from, to });
+    await assert.rejects(releaseNext(io, { byMerge: true }), /paused/);
+    assert.equal(runs(io), to);
+  };
+  await back(8, 7);
+  await releaseNext(io, { byMerge: false });
+  assert.equal(runs(io), 9);
+  await back(9, 7);
+  await back(7, 6);
+  await releaseNext(io, { byMerge: false });
+  assert.equal(runs(io), 10);
+  io.versions[10].memory = "1";
+  await releaseNext(io, { byMerge: true });
+  assert.equal(runs(io), 11);
+});
+
+test("a paused merge builds and registers nothing", async () => {
+  const io = withVersions([7, 8, 7]);
+  io.startedByMerge = true;
+  await assert.rejects(release(io), /went back to rainy-day-api:7.*by hand/);
+  changedNothing(io);
+  assert.equal(ran(io, "docker", "build").length, 0);
+  assert.match(output(io), /Automatic releases of the API are paused/);
+});
+
+test("a release by hand ends the pause even when the same version already runs", async () => {
+  const io = withVersions([7, 8, 7], { "git rev-parse": () => tagFor(7) });
+  await releaseNext(io, { byMerge: false });
+  assert.equal(runs(io), 9);
+});
+
+test("a release by hand that ECS takes back leaves the pause", async () => {
+  const io = withVersions([7, 8, 7]);
+  io.onUpdate = () => {};
+  await assert.rejects(releaseNext(io, { byMerge: false }), /failed/);
+  assert.match(output(io), /are paused/);
+  await assert.rejects(releaseNext(io, { byMerge: true }), /went back/);
+});
+
+test("a release by hand that only fails its public check ends the pause", async () => {
+  const io = withVersions([7, 8, 7]);
+  io.fetch = async () => new Response("", { status: 503 });
+  await assert.rejects(releaseNext(io, { byMerge: false }), /no healthy answer/);
+  assert.match(output(io), /Running now: rainy-day-api:9[\s\S]*are not paused/);
+});
+
+test("a version that ECS took back, or that never had a container, does not pause anything", async () => {
+  const io = withVersions([7]);
+  io.history.push({ number: 8, containers: 0 });
+  await releaseNext(io, { byMerge: true });
+  assert.match(output(io), /The API is live/);
+});
+
+test("a merge does not release when the newest deployment failed, a person can", async () => {
+  const io = withVersions([7, 8, 7]);
+  io.service.deployments = [deployment(9, "FAILED"), deployment(7, "COMPLETED", "ACTIVE")];
+  await assert.rejects(releaseNext(io, { byMerge: true }), /did not finish/);
+  changedNothing(io);
+  assert.match(output(io), /unknown whether automatic releases are paused/);
+  await releaseNext(io, { byMerge: false });
+  assert.match(output(io), /The API is live/);
+});
+
+test("a service that changes while a release registers is left alone", async () => {
+  const io = withVersions([7, 8]);
+  const run = io.run;
+  io.run = (program, args, options) => {
+    const answer = run(program, args, options);
+    if (args[1] === "register-task-definition") io.onUpdate(7);
+    return answer;
+  };
+  await assert.rejects(release(io), /was not started/);
+  assert.equal(ran(io, "aws", "update-service").length, 0);
+});
+
+test("a service that went away and came back during the build is noticed", async () => {
+  const io = withVersions([7, 8], {
+    "docker build": () => {
+      io.onUpdate(7);
+      io.onUpdate(8);
+      return "";
+    },
+  });
+  await assert.rejects(release(io), /someone else released/);
+  assert.equal(runs(io), 8);
+  assert.equal(ran(io, "aws", "register-task-definition").length, 0);
+});
+
+test("a version without a container in its history is no choice", async () => {
+  const io = withVersions([6, 7, 8]);
+  io.history[1].containers = 0;
+  await rollback(io);
+  assert.match(output(io), /--from 8 --to 6/);
+  assert.doesNotMatch(output(io), /rainy-day-api:7/);
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /never worked/);
+  changedNothing(io);
+});
+
+for (const [name, change] of [
+  ["AWS no longer describes it", (io) => delete io.versions[7]],
+  ["it was switched off", (io) => (io.versions[7].status = "INACTIVE")],
+  ["its image is gone", (io) => io.images.delete(tagFor(7))],
+  ["its image is from elsewhere", (io) => (io.versions[7].containerDefinitions[0].image = `other.example.com/api:${tagFor(7)}`)],
+  ["its image is no commit", (io) => (io.versions[7].containerDefinitions[0].image = `${REPO}:made-up-private`)],
+  ["its image has the tag unknown", (io) => {
+    io.versions[7].containerDefinitions[0].image = `${REPO}:unknown`;
+    io.images.add("unknown");
+  }],
+  ["its container is another one", (io) => (io.versions[7].containerDefinitions[0].name = "other")],
+  ["its family is another one", (io) => (io.versions[7].family = "other")],
+]) {
+  test(`a version is marked and skipped when ${name}`, async () => {
+    const io = withVersions([6, 7, 8]);
+    change(io);
+    await rollback(io);
+    assert.match(output(io), /--from 8 --to 6/);
+    assert.match(output(io), /Also there: rainy-day-api:7 .*cannot be used/);
+    assert.doesNotMatch(output(io), /made-up-private|other\.example/);
+    await assert.rejects(rollback(io, { from: 8, to: 7 }), /no longer there/);
+    changedNothing(io);
+  });
+}
+
+test("an unusable highest version still pauses releases", async () => {
+  const io = withVersions([7, 8, 7]);
+  delete io.versions[8];
+  io.startedByMerge = true;
+  await assert.rejects(release(io), /paused/);
+});
+
+test("an image without the asked tag in the answer does not count", async () => {
+  for (const answer of [{}, { imageDetails: [] }, { imageDetails: [{ imageTags: ["other"] }] }]) {
+    const io = withVersions([7, 8], { "ecr describe-images": () => answer });
+    await assert.rejects(rollback(io, { from: 8, to: 7 }), /no longer there/);
+    changedNothing(io);
+  }
+});
+
+test("refuses the running version, the highest one, an unknown one and a wrong start", async () => {
+  const io = withVersions([6, 7, 8, 7]);
+  for (const to of [7, 8, 5]) await assert.rejects(rollback(io, { from: 7, to }), /not a version to go back to/);
+  await assert.rejects(rollback(io, { from: 8, to: 6 }), /8 does not run any more, rainy-day-api:7 does/);
+  changedNothing(io);
+});
+
+test("one version without the other changes nothing", async () => {
+  for (const versions of [{ to: 7 }, { from: 8 }]) {
+    const io = withVersions([7, 8]);
+    await assert.rejects(rollback(io, versions), /Name both versions/);
+    changedNothing(io);
+  }
+});
+
+test("a release that finished after the choices were shown stops the rollback", async () => {
+  const io = withVersions([7, 8]);
+  await rollback(io);
+  await releaseNext(io, { byMerge: true });
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /8 does not run any more/);
+  assert.equal(runs(io), 9);
+});
+
+test("never goes back to a version that would leave automatic releases on", async () => {
+  const io = withVersions([6, 7, 8]);
+  io.history[2].containers = 0;
+  await rollback(io);
+  assert.match(output(io), /--from 8 --to 6/);
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /not a version to go back to/);
+  changedNothing(io);
+  await rollback(io, { from: 8, to: 6 });
+  await assert.rejects(releaseNext(io, { byMerge: true }), /paused/);
+});
+
+test("says so when there is nothing to go back to", async () => {
+  const io = withVersions([7]);
+  await rollback(io);
+  assert.match(output(io), /no lower version/);
+});
+
+test("changes nothing when it is not certain what runs", async () => {
+  for (const change of [
+    (io) => (io.service = undefined),
+    (io) => (io.service.deployments = []),
+    (io) => (io.service.deployments = [deployment(9, "IN_PROGRESS"), deployment(8, "COMPLETED", "ACTIVE")]),
+    (io) => (io.service.deployments = [deployment(9, "FAILED"), deployment(8, "COMPLETED", "ACTIVE")]),
+    (io) => (io.tasks = []),
+    (io) => (io.tasks = [container(7, tagFor(7))]),
+  ]) {
+    for (const versions of [{}, { from: 8, to: 7 }]) {
+      const io = withVersions([7, 8]);
+      change(io);
+      await assert.rejects(rollback(io, versions));
+      changedNothing(io);
+    }
+  }
+});
+
+test("a service that changes during the checks of a rollback is left alone", async () => {
+  const io = withVersions([6, 7, 8]);
+  const run = io.run;
+  io.run = (program, args, options) => {
+    if (args[1] === "describe-images") io.onUpdate(6);
+    return run(program, args, options);
+  };
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /changed meanwhile/);
+  changedNothing(io);
+});
+
+test("reads a long history in pages and groups, each version once", async () => {
+  const io = withVersions([...Array.from({ length: 45 }, (_item, index) => index + 1), 44, 45]);
+  io.pageSize = 10;
+  await rollback(io);
+  assert.match(output(io), /--from 45 --to 44/);
+  assert.equal(output(io).match(/rainy-day-api:44 /g).length, 1);
+  assert.equal(output(io).match(/Also there/g).length, 43);
+});
+
+for (const [name, key, answer] of [
+  ["a missing deployment", "ecs describe-service-deployments", () => ({ serviceDeployments: [], failures: [{ reason: "MISSING" }] })],
+  ["a missing revision", "ecs describe-service-revisions", () => ({ serviceRevisions: [] })],
+  ["a missing list", "ecs list-service-deployments", () => ({})],
+  ["a refused question", "ecs list-service-deployments", fails("AccessDeniedException")],
+  [
+    "a missing count",
+    "ecs describe-service-deployments",
+    (args) => ({
+      serviceDeployments: wordsAfter(args, "--service-deployment-arns").map((arn) => ({
+        serviceDeploymentArn: arn,
+        createdAt: "2026-01-01T00:00:00Z",
+        targetServiceRevision: { arn: "r-7" },
+      })),
+    }),
+  ],
+]) {
+  test(`${name} in the history stops a rollback and a release, and still says what runs`, async () => {
+    for (const command of [(io) => rollback(io, { from: 8, to: 7 }), release]) {
+      const io = withVersions([7, 8], { [key]: answer });
+      await assert.rejects(command(io));
+      changedNothing(io);
+      assert.match(output(io), /Running now: rainy-day-api:8[\s\S]*unknown whether automatic releases are paused/);
+    }
+  });
+}
+
+for (const command of ["describe-service-deployments", "describe-service-revisions"]) {
+  test(`a failure that ${command} reports next to complete records stops a rollback and a release`, async () => {
+    for (const start of [(io) => rollback(io, { from: 8, to: 7 }), release]) {
+      const io = withVersions([7, 8]);
+      const run = io.run;
+      io.run = (program, args, options) => {
+        const answer = run(program, args, options);
+        if (args[1] !== command) return answer;
+        return JSON.stringify({ ...JSON.parse(answer), failures: [{ reason: "MISSING" }] });
+      };
+      await assert.rejects(start(io), /could not read all earlier deployments/);
+      changedNothing(io);
+    }
+  });
+}
+
+test("a refused question about a version stops instead of skipping it", async () => {
+  const io = withVersions([6, 7, 8], { "ecs describe-task-definition": fails("An error occurred (AccessDeniedException)") });
+  await assert.rejects(rollback(io), /AccessDenied/);
+});
+
+test("a rollback that ECS takes back says what runs", async () => {
+  const io = withVersions([7, 8]);
+  io.onUpdate = () => {};
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /deployment of rainy-day-api:7 failed/);
+  assert.match(output(io), /Running now: rainy-day-api:8[\s\S]*not paused/);
+});
+
+test("a rollback whose public check fails says that it is live and paused", async () => {
+  const io = withVersions([7, 8]);
+  io.fetch = async () => new Response("", { status: 503 });
+  await assert.rejects(rollback(io, { from: 8, to: 7 }), /no healthy answer/);
+  assert.match(output(io), /Running now: rainy-day-api:7[\s\S]*are paused/);
+});
+
+test("a run on a computer asks for a note, a run on GitHub does not", async () => {
+  for (const onGitHub of [false, true]) {
+    const io = withVersions([7, 8]);
+    io.onGitHub = onGitHub;
+    await rollback(io, { from: 8, to: 7 });
+    await releaseNext(io, { byMerge: false });
+    assert.equal((output(io).match(/Write down: \d{4}-.*Z, passed/g) ?? []).length, onGitHub ? 0 : 2);
+  }
+});
+
+test("an unexpected image address is never printed", async () => {
+  const io = withVersions([7, 8]);
+  io.tasks[0].containers[0].image = "private.example.com/made-up-private";
+  await assert.rejects(rollback(io, { from: 7, to: 6 }));
+  assert.match(output(io), /image unknown/);
+  assert.doesNotMatch(output(io), /private\.example|made-up-private/);
 });
