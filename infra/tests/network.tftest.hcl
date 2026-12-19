@@ -55,21 +55,6 @@ run "only_the_load_balancer_reaches_the_container" {
   }
 }
 
-run "the_name_has_an_answer_while_off" {
-  command = plan
-
-  assert {
-    condition = (
-      aws_route53_record.api_off.name == "api.rainydayplatform.com" &&
-      aws_route53_record.api_off.set_identifier == "off" &&
-      aws_route53_record.api_off.weighted_routing_policy[0].weight == 0 &&
-      aws_route53_record.api_off.records == toset(["192.0.2.1"]) &&
-      aws_route53_record.api_off.ttl == 60
-    )
-    error_message = "The fallback record must answer with the reserved address and weight 0."
-  }
-}
-
 run "the_domain_sends_no_mail" {
   command = plan
 

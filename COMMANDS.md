@@ -23,8 +23,6 @@ pnpm build
 terraform fmt -check -recursive infra
 terraform -chdir=infra validate
 terraform -chdir=infra test
-terraform -chdir=infra/load-balancer validate
-terraform -chdir=infra/load-balancer test
 ```
 
 ## The API in Docker
@@ -46,21 +44,24 @@ Create `infra/terraform.tfvars`, which git ignores. `image_tag` is what `git rev
 image_tag = "0123456789ab"
 ```
 
-The domain comes first, because AWS issues certificates only for a domain it can check:
+The domain and the image store come first. AWS issues certificates only for a domain it can check, and the API starts only when its image exists:
 
 ```
 terraform -chdir=infra init
-terraform -chdir=infra/load-balancer init
-terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_route53_record.api_off
+terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecr_repository.api
 terraform -chdir=infra output name_servers
+pnpm api:push
 ```
 
-Set those four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest:
+Set those four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest and upload the web app:
 
 ```
 terraform -chdir=infra plan
 terraform -chdir=infra apply
+pnpm web:deploy
 ```
+
+If the very first release fails, there is no earlier version to go back to: fix it, push again and apply again.
 
 ## Release the API
 
@@ -70,19 +71,22 @@ Commit first, then:
 pnpm api:push
 terraform -chdir=infra plan
 terraform -chdir=infra apply
-pnpm api:on
 ```
 
-`pnpm api:push` uploads the image, writes its tag to `infra/terraform.tfvars` and prints the tag to go back to. To roll back, put that tag in `image_tag`, then plan and apply.
+`pnpm api:push` uploads the image, writes its tag to `infra/terraform.tfvars` and prints the tag to go back to. The apply ends when the new version runs.
 
-## Start and stop the API
+A healthy answer can still come from the earlier version, so check which image runs. It must end with the new tag:
 
 ```
-pnpm api:on
-pnpm api:off
+aws ecs describe-tasks --region us-east-1 --cluster rainy-day \
+  --tasks $(aws ecs list-tasks --region us-east-1 --cluster rainy-day --query 'taskArns[]' --output text) \
+  --query 'tasks[].[lastStatus, healthStatus, containers[0].image]' --output text
+terraform -chdir=infra plan
 ```
 
-`api:on` creates the load balancer and starts the container. `api:off` stops the container and deletes the load balancer.
+The last plan shows no changes.
+
+When a release fails, ECS goes back to the earlier version by itself and the apply reports an error. Put the earlier tag back in `image_tag`, or push a fixed version, then plan and apply. A normal roll back works the same way.
 
 ## Release the web app
 

@@ -11,11 +11,6 @@ variables {
 
 run "accepts_a_sha" {
   command = plan
-
-  assert {
-    condition     = aws_ecs_service.api.desired_count == 0
-    error_message = "The service must be created turned off."
-  }
 }
 
 run "refuses_a_tag_that_is_not_a_sha" {
