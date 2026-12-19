@@ -1,1 +1,2 @@
-const leftover: any = 1;
+// A harmless change.
+export {};
