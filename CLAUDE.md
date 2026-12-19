@@ -4,7 +4,7 @@ A multi-tenant insurance platform and the AWS infrastructure that builds, deploy
 
 Everything in this repository is public, including this file, `AGENTS.md` and the `.claude` folder. The `docs` folder is private and ignored by git.
 
-Public files read like any normal project: what the code is and how to use it. No status notes, goals, roadmaps or "not built yet" lines in the README, in code comments or anywhere else that is committed. Those belong in `docs`.
+The README describes the project: what it is, how it works, with diagrams, and the tech behind it. No commands, setup or release steps there; those are in `COMMANDS.md`. No prices, status notes, goals, roadmaps or "not built yet" lines in the README, in code comments or anywhere else that is committed. Those belong in `docs`.
 
 ## What is in the repository
 
@@ -65,7 +65,7 @@ Reading is free: `terraform plan`, `aws ... describe-*` and `list-*`, `git statu
 - Every `terraform apply` is preceded by a plan the user has seen.
 - Every resource is tagged with the project name, so the cost can be tracked and everything can be found and removed.
 - Each role gets only the permissions it needs.
-- Each new resource comes with a line in the README saying what it is for and roughly what it costs per month.
+- When the architecture changes, the README's description and diagrams change with it. Costs are told to the user in chat.
 
 ## Secrets and private details
 

@@ -8,6 +8,7 @@ describe("api", () => {
     const res = await request(createApp()).get("/health");
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("ok");
+    expect(res.body.service).toBe("api");
   });
 
   it("returns 404 for an unknown route", async () => {

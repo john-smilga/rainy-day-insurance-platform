@@ -42,3 +42,13 @@ output "load_balancer_security_group_id" {
   description = "The firewall of the load balancer."
   value       = aws_security_group.load_balancer.id
 }
+
+output "web_bucket" {
+  description = "Where the web app's files are uploaded."
+  value       = aws_s3_bucket.web.bucket
+}
+
+output "web_url" {
+  description = "The web app's address."
+  value       = "https://${local.domain}"
+}

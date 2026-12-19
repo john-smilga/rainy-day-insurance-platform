@@ -25,6 +25,7 @@ locals {
   api_port = 4000
   domain   = "rainydayplatform.com"
   api_host = "api.rainydayplatform.com"
+  web_name = "rainy-day-insurance-platform-web"
 }
 
 data "aws_caller_identity" "current" {}

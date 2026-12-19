@@ -1,5 +1,6 @@
 import { CloudIcon, HomeIcon } from "@heroicons/react/20/solid";
 import { useEffect, useState } from "react";
+import { type ApiStatus, checkApi } from "./api-status";
 import { Badge } from "./components/badge";
 import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
 import { Heading, Subheading } from "./components/heading";
@@ -7,20 +8,16 @@ import { Navbar } from "./components/navbar";
 import { Sidebar, SidebarBody, SidebarHeader, SidebarItem, SidebarLabel, SidebarSection } from "./components/sidebar";
 import { SidebarLayout } from "./components/sidebar-layout";
 
-type ApiState = "checking" | "up" | "down";
-
 const badgeColor = { checking: "zinc", up: "lime", down: "red" } as const;
 
 export function App() {
-  const [api, setApi] = useState<ApiState>("checking");
+  const [api, setApi] = useState<ApiStatus | "checking">("checking");
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/health", { signal: controller.signal })
-      .then((res) => setApi(res.ok ? "up" : "down"))
-      .catch(() => {
-        if (!controller.signal.aborted) setApi("down");
-      });
+    void checkApi(controller.signal).then((status) => {
+      if (!controller.signal.aborted) setApi(status);
+    });
     return () => controller.abort();
   }, []);
 
