@@ -14,3 +14,4 @@ docs
 **/*.log
 **/.npmrc
 apps/web
+infra

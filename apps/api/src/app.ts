@@ -4,7 +4,6 @@ export function createApp(): Express {
   const app = express();
 
   app.disable("x-powered-by");
-  app.use(express.json());
 
   // Used by Docker, the load balancer and ECS to decide if this container is alive.
   app.get("/health", (_req, res) => {
