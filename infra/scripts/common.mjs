@@ -5,14 +5,17 @@ export const REGION = "us-east-1";
 const POLL_MS = 5_000;
 
 export function terraformOutput(io, name) {
-  let value;
+  let reason = "The answer was empty.";
   try {
-    value = io.run("terraform", ["-chdir=infra", "output", "-raw", name]);
+    const value = io.run("terraform", ["-chdir=infra", "output", "-raw", name]);
+    if (value) return value;
   } catch (error) {
-    throw new Error(`Terraform has no "${name}" yet. Apply the infrastructure first. ${error.message}`);
+    reason = error.message;
   }
-  if (!value) throw new Error(`Terraform has no "${name}" yet. Apply the infrastructure first.`);
-  return value;
+  throw new Error(
+    `Terraform could not read "${name}". ${reason}\n` +
+      "Check the AWS sign-in and run terraform -chdir=infra init. Apply only if this output is new.",
+  );
 }
 
 export function refuseUncommitted(io, what) {

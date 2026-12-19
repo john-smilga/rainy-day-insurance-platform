@@ -56,7 +56,7 @@ Nothing below happens without a yes from the user for that exact action:
 - Pushing, opening or merging a pull request, or rewriting git history.
 - Sending anything to another person or service. Messages are drafted; the user sends them.
 
-Reading is free: `terraform plan`, `aws ... describe-*` and `list-*`, `git status`.
+Reading is free: `terraform plan`, `aws ... describe-*` and `list-*`, `git status`. The lock file a plan puts in the state bucket for a few seconds is part of it.
 
 ## AWS and infrastructure
 
