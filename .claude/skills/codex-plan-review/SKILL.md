@@ -1,6 +1,6 @@
 ---
 name: codex-plan-review
-description: Gets a plan in docs/01-plans reviewed by Codex and folds the review into the same file. After a plan is written or changed, and only once every open question in it has been answered by the user, ask one yes/no question ("Send this plan to Codex for review?") and wait; on yes, run this skill. Also use when the user asks for a Codex review of a plan or says "Codex workflow".
+description: Gets a plan in docs/01-plans reviewed by Codex and folds the review into the same file. After a plan is written or changed, and only once every open question in it has been answered by the user, run this skill without asking; the review is required. Also use when the user asks for a Codex review of a plan or says "Codex workflow".
 ---
 
 # Codex review of a plan
@@ -23,17 +23,9 @@ A plan goes to Codex only when nothing in it is still waiting on the user: no op
 - Every decision goes to the user, one question at a time, until none is left.
 - A round that raises a new question for the user: settle it before the next round.
 
-## When to ask
+## When to run
 
-When the plan has been written or changed and nothing is open, ask one question and wait:
-
-```
-Send this plan to Codex for review?
-```
-
-- Ask it on its own, never together with another question.
-- Ask once per plan, before the first round. After a yes, every later round of the same plan is sent without asking.
-- No: carry on without a review. Never run one unasked.
+Every plan gets this review. When the plan has been written or changed and nothing is open, start it without asking the user. Every later round is sent the same way. It is skipped only when the user says so for that plan. Then add this exact line under the title, so the hook lets the plan leave plan mode without a review: `Codex plan review: declined by user`. Never add it for any other reason.
 
 ## The Codex workflow
 

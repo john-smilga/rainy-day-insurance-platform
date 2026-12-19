@@ -25,7 +25,7 @@ When it returns:
 1. Read the plan file.
 2. Give the user a short summary.
 3. Settle every open question in it with the user, one at a time, and write each answer into the plan.
-4. Then the `codex-plan-review` skill applies: ask "Send this plan to Codex for review?" and follow that skill.
+4. Then follow the `codex-plan-review` skill. The review is required and starts without asking.
 
 Building starts only when the user picks the todo up or says go.
 

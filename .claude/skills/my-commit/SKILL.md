@@ -1,11 +1,11 @@
 ---
 name: my-commit
-description: The commit flow for this repository - short branch, the checks, an optional Codex review of the diff, a one-sentence commit of files staged by name, push, pull request. Use when the user asks to commit, push or open a pull request.
+description: The commit flow for this repository - short branch, the checks, a required Codex review of the diff, a one-sentence commit of files staged by name, push, pull request. Use when the user asks to commit, push or open a pull request.
 ---
 
 # Commit
 
-Nothing below is skipped or reordered. Every step that leaves the machine waits for the user's yes.
+Nothing below is skipped or reordered. Every step that leaves the machine waits for the user's yes, except the Codex review in step 4.
 
 ## 0. Look first
 
@@ -41,9 +41,9 @@ Anything found is removed before going on. If it was already committed locally, 
 
 ## 4. Codex review of the diff
 
-Ask one question and wait: "Run the Codex review first?"
+Required before every commit. Run it without asking the user. A review of the plan, or by another agent, does not replace it.
 
-On yes:
+The command below sends every changed file, new ones included. So first run `git status --short --untracked-files=all`: it must list only files of this piece of work. Step 3 must have covered the staged diff, the unstaged diff and every new file, which `git diff` does not show. If anything else is listed, stop and ask the user what to do with it.
 
 ```bash
 <codex> review -c model_reasoning_effort="high" --uncommitted
@@ -51,7 +51,7 @@ On yes:
 
 `<codex>` is what `.claude/scripts/codex-bin.sh` prints. The command takes no prompt; Codex reads its rules from `AGENTS.md`. Show the findings to the user. Fix the serious ones before committing. A finding that is a trade-off is explained and the user decides.
 
-On no: say it was skipped and go on.
+If Codex cannot run, tell the user and stop. It is skipped only when the user says so for that commit.
 
 ## 5. The commit
 
