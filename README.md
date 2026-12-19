@@ -12,13 +12,23 @@ flowchart TB
   cloudfront -->|pages and assets| s3[(Private S3 bucket)]
   cloudfront -->|"/api/* and /health"| alb[Application Load Balancer]
   subgraph vpc ["VPC, two availability zones"]
-    alb -->|port 4000| api[Express API on ECS Fargate]
+    subgraph public ["Public subnets"]
+      alb
+      nat[NAT gateway]
+    end
+    subgraph private ["Private subnets"]
+      api[Express API on ECS Fargate]
+    end
+    alb -->|port 4000| api
+    api -->|outgoing HTTPS| nat
   end
-  api --> logs[CloudWatch Logs]
+  nat --> ecr[(ECR)]
+  nat --> logs[CloudWatch Logs]
 ```
 
 - The bucket is private. Only this CloudFront distribution can read it, with signed requests.
 - The container accepts traffic from the load balancer's security group and from nothing else.
+- The container runs in private subnets and has no public address. It reaches out only through the NAT gateway, to download its image and send logs.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
 - HTTPS certificates come from AWS Certificate Manager, and Route 53 holds the domain's records.
 - The Terraform state is in a private, versioned S3 bucket with locking, so two runs cannot change AWS at the same time.
@@ -50,7 +60,7 @@ flowchart TB
 - Web: React 19, Vite, Tailwind CSS v4
 - API: Node 22, Express 5
 - Language: TypeScript in strict mode
-- Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
+- Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
 - Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
 - Monorepo: pnpm workspaces, Turborepo
 

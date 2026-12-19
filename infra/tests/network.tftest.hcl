@@ -13,6 +13,56 @@ mock_provider "aws" {
     values          = { id = "sg-load-balancer" }
     override_during = plan
   }
+  override_resource {
+    target          = aws_vpc.main
+    values          = { id = "vpc-main" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.public
+    values          = { id = "subnet-public-a" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.public_b
+    values          = { id = "subnet-public-b" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private
+    values          = { id = "subnet-private-a" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private_b
+    values          = { id = "subnet-private-b" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_internet_gateway.main
+    values          = { id = "igw-main" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_eip.nat
+    values          = { id = "eipalloc-nat" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_nat_gateway.main
+    values          = { id = "nat-main" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_route_table.public
+    values          = { id = "rtb-public" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_route_table.private
+    values          = { id = "rtb-private" }
+    override_during = plan
+  }
 }
 
 variables {
@@ -52,6 +102,82 @@ run "only_the_load_balancer_reaches_the_container" {
   assert {
     condition     = aws_subnet.public.availability_zone != aws_subnet.public_b.availability_zone
     error_message = "The two subnets must be in different zones."
+  }
+}
+
+run "the_container_has_no_public_address" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_ecs_service.api.network_configuration[0].subnets == toset(["subnet-private-a", "subnet-private-b"]) &&
+      aws_ecs_service.api.network_configuration[0].assign_public_ip == false &&
+      aws_ecs_service.api.network_configuration[0].security_groups == toset(["sg-api"])
+    )
+    error_message = "The container must run in the private subnets, without a public address, behind its own firewall."
+  }
+
+  assert {
+    condition = (
+      aws_subnet.private.vpc_id == "vpc-main" &&
+      aws_subnet.private.cidr_block == "10.0.10.0/24" &&
+      aws_subnet.private.availability_zone == aws_subnet.public.availability_zone &&
+      aws_subnet.private.map_public_ip_on_launch == false &&
+      aws_subnet.private_b.vpc_id == "vpc-main" &&
+      aws_subnet.private_b.cidr_block == "10.0.11.0/24" &&
+      aws_subnet.private_b.availability_zone == aws_subnet.public_b.availability_zone &&
+      aws_subnet.private_b.map_public_ip_on_launch == false
+    )
+    error_message = "Each private subnet must share a zone with its public one and give out no public addresses."
+  }
+}
+
+run "the_container_reaches_out_through_the_nat_gateway_only" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_route.nat.route_table_id == "rtb-private" &&
+      aws_route.nat.destination_cidr_block == "0.0.0.0/0" &&
+      aws_route.nat.nat_gateway_id == "nat-main" &&
+      aws_route.nat.gateway_id == null
+    )
+    error_message = "The private route table must send outgoing traffic to the NAT gateway."
+  }
+
+  assert {
+    condition = (
+      aws_route_table_association.private.subnet_id == "subnet-private-a" &&
+      aws_route_table_association.private.route_table_id == "rtb-private" &&
+      aws_route_table_association.private_b.subnet_id == "subnet-private-b" &&
+      aws_route_table_association.private_b.route_table_id == "rtb-private"
+    )
+    error_message = "Both private subnets must use the private route table."
+  }
+
+  assert {
+    condition = (
+      aws_nat_gateway.main.connectivity_type == "public" &&
+      aws_nat_gateway.main.subnet_id == "subnet-public-a" &&
+      aws_nat_gateway.main.allocation_id == "eipalloc-nat" &&
+      aws_route_table_association.public.subnet_id == "subnet-public-a" &&
+      aws_route_table_association.public.route_table_id == "rtb-public" &&
+      aws_route.internet.route_table_id == "rtb-public" &&
+      aws_route.internet.destination_cidr_block == "0.0.0.0/0" &&
+      aws_route.internet.gateway_id == "igw-main"
+    )
+    error_message = "The NAT gateway must be in a public subnet that reaches the internet."
+  }
+
+  assert {
+    condition = (
+      aws_vpc_security_group_egress_rule.https.security_group_id == "sg-api" &&
+      aws_vpc_security_group_egress_rule.https.cidr_ipv4 == "0.0.0.0/0" &&
+      aws_vpc_security_group_egress_rule.https.ip_protocol == "tcp" &&
+      aws_vpc_security_group_egress_rule.https.from_port == 443 &&
+      aws_vpc_security_group_egress_rule.https.to_port == 443
+    )
+    error_message = "The container may only open HTTPS connections."
   }
 }
 
