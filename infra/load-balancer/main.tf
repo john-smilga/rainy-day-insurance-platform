@@ -1,4 +1,4 @@
-# Everything here costs money while it exists. `pnpm api:on` creates it and `pnpm api:off` destroys it.
+# `pnpm api:on` creates everything here and `pnpm api:off` destroys it.
 terraform {
   required_version = "~> 1.17"
 

@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { push, turnOff, turnOn } from "./api.mjs";
+import { deployWeb } from "./web.mjs";
 
 const VARIABLES = "infra/terraform.tfvars";
-const COMMANDS = { push, on: turnOn, off: turnOff };
+const COMMANDS = { push, on: turnOn, off: turnOff, web: deployWeb };
 
 /**
  * Runs a program and returns what it printed. With `show`, its output goes to the terminal instead.
@@ -28,7 +30,7 @@ function run(program, args, { input, show = false, interactive = false, timeoutM
 
 const command = COMMANDS[process.argv[2]];
 if (!command) {
-  console.error("Usage: node infra/scripts/cli.mjs push|on|off [--yes]");
+  console.error("Usage: node infra/scripts/cli.mjs push|on|off|web [--yes]");
   process.exit(1);
 }
 
@@ -41,6 +43,11 @@ try {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log: (line) => console.log(line),
     readVariables: () => readFileSync(VARIABLES, "utf8"),
+    listFiles: (folder) =>
+      readdirSync(folder, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(folder, join(entry.parentPath, entry.name)).replaceAll("\\", "/")),
+    readText: (path) => readFileSync(path, "utf8"),
     writeVariables: (text) => writeFileSync(VARIABLES, text),
   });
 } catch (error) {

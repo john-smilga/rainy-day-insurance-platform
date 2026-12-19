@@ -12,7 +12,8 @@
     "docker:run:api": "docker run --rm --name rainy-day-api -p 127.0.0.1:4000:4000 rainy-day-api",
     "api:push": "node infra/scripts/cli.mjs push",
     "api:on": "node infra/scripts/cli.mjs on",
-    "api:off": "node infra/scripts/cli.mjs off"
+    "api:off": "node infra/scripts/cli.mjs off",
+    "web:deploy": "node infra/scripts/cli.mjs web"
   },
   "devDependencies": {
     "turbo": "^2.11.17",

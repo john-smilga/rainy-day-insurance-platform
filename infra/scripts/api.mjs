@@ -1,7 +1,8 @@
 // The three commands that release the API and turn it on and off.
 // Everything that reaches outside (programs, network, clock, files) is passed in, so tests can replace it.
 
-const REGION = "us-east-1";
+import { REGION, refuseUncommitted, terraformOutput, waitFor } from "./common.mjs";
+
 const CLUSTER = "rainy-day";
 const SERVICE = "rainy-day-api";
 const REPOSITORY = "rainy-day-api";
@@ -13,7 +14,6 @@ const GRACE_PERIOD_SECONDS = 30;
 const LOAD_BALANCER_DIR = "infra/load-balancer";
 const LOAD_BALANCER = "rainy-day-api";
 
-const POLL_MS = 5_000;
 const SERVICE_TIMEOUT_MS = 10 * 60_000;
 const ADDRESS_TIMEOUT_MS = 5 * 60_000;
 const TERRAFORM_TIMEOUT_MS = 15 * 60_000;
@@ -22,17 +22,6 @@ const TRANSFER_TIMEOUT_MS = 15 * 60_000;
 function aws(io, args) {
   const out = io.run("aws", [...args, "--region", REGION, "--output", "json", "--no-cli-pager"]);
   return out ? JSON.parse(out) : {};
-}
-
-function terraformOutput(io, name) {
-  let value;
-  try {
-    value = io.run("terraform", ["-chdir=infra", "output", "-raw", name]);
-  } catch (error) {
-    throw new Error(`Terraform has no "${name}" yet. Apply the infrastructure first. ${error.message}`);
-  }
-  if (!value) throw new Error(`Terraform has no "${name}" yet. Apply the infrastructure first.`);
-  return value;
 }
 
 function describeService(io) {
@@ -59,17 +48,6 @@ function describeTasks(io, arns) {
 
 function primaryDeployment(service) {
   return (service.deployments ?? []).find((item) => item.status === "PRIMARY");
-}
-
-/** Calls `check` until it returns something, or fails with the message from `onTimeout`. */
-async function waitFor(io, timeoutMs, check, onTimeout) {
-  const deadline = io.now() + timeoutMs;
-  for (;;) {
-    const result = await check();
-    if (result) return result;
-    if (io.now() >= deadline) throw new Error(onTimeout());
-    await io.sleep(POLL_MS);
-  }
 }
 
 function imageExists(io, tag) {
@@ -116,9 +94,7 @@ function releasedVersion(io) {
 
 /** Builds the image of the current commit, uploads it and hands its tag to Terraform. */
 export async function push(io) {
-  if (io.run("git", ["status", "--porcelain"])) {
-    throw new Error("There are uncommitted changes. Commit them first, so the image matches a commit.");
-  }
+  refuseUncommitted(io, "the image");
   const tag = io.run("git", ["rev-parse", "--short=12", "HEAD"]).slice(0, 12);
   const variables = io.readVariables();
   const repository = terraformOutput(io, "repository_url");
@@ -293,7 +269,7 @@ export async function turnOn(io) {
     );
     io.log(`The API is on: ${url}`);
   } catch (error) {
-    throw new Error(`${error.message}\nParts of it may be running and costing money. Run pnpm api:off to stop them.`);
+    throw new Error(`${error.message}\nParts of it may be running. Run pnpm api:off to stop them.`);
   }
 }
 
@@ -332,7 +308,7 @@ export async function turnOff(io) {
       throw new Error("The load balancer or its DNS record is still there.");
     }
   } catch (error) {
-    throw new Error(`${error.message}\nThe load balancer may still be costing money. Run pnpm api:off again.`);
+    throw new Error(`${error.message}\nThe load balancer may still be running. Run pnpm api:off again.`);
   }
   io.log("The API is off and the load balancer is gone.");
 }
