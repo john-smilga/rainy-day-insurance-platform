@@ -5,10 +5,18 @@ const REGION = "us-east-1";
 const CLUSTER = "rainy-day";
 const SERVICE = "rainy-day-api";
 const REPOSITORY = "rainy-day-api";
+const CONTAINER = "api";
 const PORT = 4000;
+const GRACE_PERIOD_SECONDS = 30;
+
+// The Terraform folder that exists only while the API is on.
+const LOAD_BALANCER_DIR = "infra/load-balancer";
+const LOAD_BALANCER = "rainy-day-api";
 
 const POLL_MS = 5_000;
-const TIMEOUT_MS = 10 * 60_000;
+const SERVICE_TIMEOUT_MS = 10 * 60_000;
+const ADDRESS_TIMEOUT_MS = 5 * 60_000;
+const TERRAFORM_TIMEOUT_MS = 15 * 60_000;
 const TRANSFER_TIMEOUT_MS = 15 * 60_000;
 
 function aws(io, args) {
@@ -34,8 +42,9 @@ function describeService(io) {
   return service;
 }
 
-function setCount(io, count) {
-  aws(io, ["ecs", "update-service", "--cluster", CLUSTER, "--service", SERVICE, "--desired-count", String(count)]);
+function updateService(io, count, loadBalancers, extra = []) {
+  const args = ["ecs", "update-service", "--cluster", CLUSTER, "--service", SERVICE, "--desired-count", String(count)];
+  aws(io, [...args, "--load-balancers", JSON.stringify(loadBalancers), ...extra]);
 }
 
 function listTasks(io, desiredStatus) {
@@ -53,10 +62,10 @@ function primaryDeployment(service) {
 }
 
 /** Calls `check` until it returns something, or fails with the message from `onTimeout`. */
-async function waitFor(io, check, onTimeout) {
-  const deadline = io.now() + TIMEOUT_MS;
+async function waitFor(io, timeoutMs, check, onTimeout) {
+  const deadline = io.now() + timeoutMs;
   for (;;) {
-    const result = check();
+    const result = await check();
     if (result) return result;
     if (io.now() >= deadline) throw new Error(onTimeout());
     await io.sleep(POLL_MS);
@@ -135,28 +144,80 @@ export async function push(io) {
   else io.log(`The version released before is ${released.tag}, but no healthy task is running to prove that it works.`);
 }
 
-function publicIp(io, task) {
-  const details = (task.attachments ?? []).flatMap((item) => item.details ?? []);
-  const networkInterface = details.find((item) => item.name === "networkInterfaceId")?.value;
-  if (!networkInterface) throw new Error("The running task has no network interface.");
-
-  const args = ["ec2", "describe-network-interfaces", "--network-interface-ids", networkInterface];
-  const ip = aws(io, args).NetworkInterfaces?.[0]?.Association?.PublicIp;
-  if (!ip) throw new Error("The running task has no public address.");
-  return ip;
+async function answers(io, url) {
+  try {
+    const response = await io.fetch(url, { signal: AbortSignal.timeout(5_000) });
+    return response.ok;
+  } catch {
+    // Not reachable yet.
+    return false;
+  }
 }
 
-async function answers(io, url) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (attempt > 0) await io.sleep(POLL_MS);
-    try {
-      const response = await io.fetch(url, { signal: AbortSignal.timeout(5_000) });
-      if (response.ok) return true;
-    } catch {
-      // Not reachable yet: try again.
-    }
+/** Applies or destroys the load balancer folder. Terraform shows its plan and asks, unless `--yes` was given. */
+function terraformLoadBalancer(io, action) {
+  const args = [`-chdir=${LOAD_BALANCER_DIR}`, action];
+  if (io.yes) args.push("-auto-approve");
+  io.run("terraform", args, { interactive: true, timeoutMs: TERRAFORM_TIMEOUT_MS });
+}
+
+function loadBalancerArn(io) {
+  try {
+    const found = aws(io, ["elbv2", "describe-load-balancers", "--names", LOAD_BALANCER]);
+    return found.LoadBalancers?.[0]?.LoadBalancerArn;
+  } catch (error) {
+    if (error.message.includes("LoadBalancerNotFound")) return undefined;
+    throw error;
   }
-  return false;
+}
+
+function onRecordExists(io, zoneId, host) {
+  const args = ["route53", "list-resource-record-sets", "--hosted-zone-id", zoneId];
+  const { ResourceRecordSets: records = [] } = aws(io, args);
+  return records.some((item) => item.Name === `${host}.` && item.Type === "A" && item.SetIdentifier === "on");
+}
+
+function trackedByTerraform(io) {
+  try {
+    return io.run("terraform", [`-chdir=${LOAD_BALANCER_DIR}`, "state", "list"]).split("\n");
+  } catch (error) {
+    // Before the first start there is no state.
+    if (error.message.includes("No state file was found")) return [];
+    throw error;
+  }
+}
+
+/** Stops when AWS has something that Terraform lost track of, which an interrupted apply can leave behind. */
+function refuseUntracked(io, zoneId, host) {
+  const tracked = trackedByTerraform(io);
+  const lost = [];
+  const arn = loadBalancerArn(io);
+  if (arn && !tracked.includes("aws_lb.api")) lost.push(`aws_lb.api ${arn}`);
+  if (onRecordExists(io, zoneId, host) && !tracked.includes("aws_route53_record.api")) {
+    lost.push(`aws_route53_record.api ${zoneId}_${host}_A_on`);
+  }
+  if (lost.length === 0) return;
+  const commands = lost.map((item) => `terraform -chdir=${LOAD_BALANCER_DIR} import ${item}`);
+  throw new Error(`AWS has parts that Terraform does not know about. Run this, then try again:\n${commands.join("\n")}`);
+}
+
+function checkCertificate(io, arn) {
+  const { Certificate: certificate } = aws(io, ["acm", "describe-certificate", "--certificate-arn", arn]);
+  if (certificate?.Status === "ISSUED" && Date.parse(certificate.NotAfter) > io.now()) return;
+  throw new Error(
+    "The HTTPS certificate is not valid. Replace it with " +
+      "terraform -chdir=infra apply -replace=aws_acm_certificate.api, then try again.",
+  );
+}
+
+function isAttached(service, targetGroup) {
+  const [attachment, ...others] = service.loadBalancers ?? [];
+  return (
+    others.length === 0 &&
+    attachment?.targetGroupArn === targetGroup &&
+    attachment.containerName === CONTAINER &&
+    attachment.containerPort === PORT
+  );
 }
 
 /** Why the newest stopped task ended, such as a failed image download or health check. */
@@ -166,9 +227,13 @@ function lastStopReason(io) {
   return stopped[0]?.stoppedReason ?? "";
 }
 
-/** Turns the API on, checks that the released version is the one running, and prints its address. */
+/** Creates the load balancer, starts the API behind it and checks that the released version answers. */
 export async function turnOn(io) {
   const expected = terraformOutput(io, "task_definition_arn");
+  const targetGroup = terraformOutput(io, "target_group_arn");
+  const certificate = terraformOutput(io, "certificate_arn");
+  const zoneId = terraformOutput(io, "zone_id");
+  const host = terraformOutput(io, "api_host");
 
   const checkVersion = (service) => {
     if (primaryDeployment(service)?.taskDefinition !== expected) {
@@ -183,52 +248,91 @@ export async function turnOn(io) {
   if (!imageExists(io, tag)) {
     throw new Error(`Image ${tag} is not uploaded. Run pnpm api:push, then a Terraform plan and apply.`);
   }
-  setCount(io, 1);
-  io.log("Starting the API. This takes a minute or two.");
+  checkCertificate(io, certificate);
+  refuseUntracked(io, zoneId, host);
 
-  let lastEvent = "";
-  const task = await waitFor(
-    io,
-    () => {
-      const service = describeService(io);
-      lastEvent = service.events?.[0]?.message ?? "";
-      checkVersion(service);
-      const deployment = primaryDeployment(service);
-      if (deployment.rolloutState === "FAILED") throw new Error(`The release failed. ${lastEvent}`.trim());
-      if (deployment.rolloutState !== "COMPLETED") return undefined;
-      return healthyTask(io, expected);
-    },
-    () =>
-      "The API did not become healthy in time. It is still turned on; run pnpm api:off to stop it. " +
-      `${lastEvent} ${lastStopReason(io)}`.trim(),
-  );
+  try {
+    terraformLoadBalancer(io, "apply");
 
-  const url = `http://${publicIp(io, task)}:${PORT}`;
-  if (!(await answers(io, `${url}/health`))) {
-    throw new Error(
-      `The API is healthy on AWS, but ${url} does not answer from here. ` +
-        "Your own public IP address has probably changed: update allowed_cidr in infra/terraform.tfvars, then plan and apply.",
+    const before = describeService(io);
+    const ready =
+      before.desiredCount === 1 &&
+      before.healthCheckGracePeriodSeconds === GRACE_PERIOD_SECONDS &&
+      isAttached(before, targetGroup);
+    if (!ready) {
+      const attachment = { targetGroupArn: targetGroup, containerName: CONTAINER, containerPort: PORT };
+      updateService(io, 1, [attachment], ["--health-check-grace-period-seconds", String(GRACE_PERIOD_SECONDS)]);
+    }
+    io.log("Starting the API. This takes a minute or two.");
+
+    let lastEvent = "";
+    await waitFor(
+      io,
+      SERVICE_TIMEOUT_MS,
+      () => {
+        const service = describeService(io);
+        lastEvent = service.events?.[0]?.message ?? "";
+        checkVersion(service);
+        if (service.desiredCount !== 1 || !isAttached(service, targetGroup)) {
+          throw new Error(`ECS undid the connection to the load balancer. ${lastEvent}`.trim());
+        }
+        const deployment = primaryDeployment(service);
+        if (deployment.rolloutState === "FAILED") throw new Error(`The release failed. ${lastEvent}`.trim());
+        if (deployment.rolloutState !== "COMPLETED") return undefined;
+        return healthyTask(io, expected);
+      },
+      () => `The API did not become healthy in time. ${lastEvent} ${lastStopReason(io)}`.trim(),
     );
+
+    const url = `https://${host}/health`;
+    await waitFor(
+      io,
+      ADDRESS_TIMEOUT_MS,
+      () => answers(io, url),
+      () => `The API is healthy on AWS, but ${url} does not answer.`,
+    );
+    io.log(`The API is on: ${url}`);
+  } catch (error) {
+    throw new Error(`${error.message}\nParts of it may be running and costing money. Run pnpm api:off to stop them.`);
   }
-  io.log(`The API is on: ${url}/health`);
 }
 
-/** Turns the API off and waits until every task has really stopped. */
+/** Stops the API, waits until every task has really stopped, then deletes the load balancer. */
 export async function turnOff(io) {
-  const seen = new Set([...listTasks(io, "RUNNING"), ...listTasks(io, "STOPPED")]);
-  setCount(io, 0);
-  io.log("Stopping the API.");
+  const zoneId = terraformOutput(io, "zone_id");
+  const host = terraformOutput(io, "api_host");
 
-  await waitFor(
-    io,
-    () => {
-      const service = describeService(io);
-      // A stopping task leaves the RUNNING list before it has ended.
-      for (const arn of [...listTasks(io, "RUNNING"), ...listTasks(io, "STOPPED")]) seen.add(arn);
-      const active = describeTasks(io, [...seen]).some((task) => task.lastStatus !== "STOPPED");
-      return !active && service.desiredCount === 0 && service.runningCount === 0 && service.pendingCount === 0;
-    },
-    () => "The API did not stop in time. Run pnpm api:off again to keep waiting.",
-  );
-  io.log("The API is off.");
+  try {
+    const seen = new Set([...listTasks(io, "RUNNING"), ...listTasks(io, "STOPPED")]);
+    const before = describeService(io);
+    if (before.desiredCount !== 0 || (before.loadBalancers ?? []).length > 0) updateService(io, 0, []);
+    io.log("Stopping the API.");
+
+    await waitFor(
+      io,
+      SERVICE_TIMEOUT_MS,
+      () => {
+        const service = describeService(io);
+        // A stopping task leaves the RUNNING list before it has ended.
+        for (const arn of [...listTasks(io, "RUNNING"), ...listTasks(io, "STOPPED")]) seen.add(arn);
+        const active = describeTasks(io, [...seen]).some((task) => task.lastStatus !== "STOPPED");
+        const settled =
+          (service.loadBalancers ?? []).length === 0 &&
+          (service.deployments ?? []).length === 1 &&
+          primaryDeployment(service)?.rolloutState !== "IN_PROGRESS";
+        const empty = service.desiredCount === 0 && service.runningCount === 0 && service.pendingCount === 0;
+        return !active && settled && empty;
+      },
+      () => "The API did not stop in time.",
+    );
+
+    refuseUntracked(io, zoneId, host);
+    terraformLoadBalancer(io, "destroy");
+    if (loadBalancerArn(io) || onRecordExists(io, zoneId, host)) {
+      throw new Error("The load balancer or its DNS record is still there.");
+    }
+  } catch (error) {
+    throw new Error(`${error.message}\nThe load balancer may still be costing money. Run pnpm api:off again.`);
+  }
+  io.log("The API is off and the load balancer is gone.");
 }

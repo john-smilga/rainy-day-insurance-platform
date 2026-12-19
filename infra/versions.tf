@@ -23,6 +23,8 @@ locals {
   region   = "us-east-1"
   api_name = "rainy-day-api"
   api_port = 4000
+  domain   = "rainydayplatform.com"
+  api_host = "api.rainydayplatform.com"
 }
 
 data "aws_caller_identity" "current" {}
