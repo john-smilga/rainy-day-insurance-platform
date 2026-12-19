@@ -123,9 +123,9 @@ resource "aws_ecs_service" "api" {
   health_check_grace_period_seconds = 30
 
   network_configuration {
-    subnets          = [aws_subnet.public.id]
+    subnets          = [aws_subnet.private.id, aws_subnet.private_b.id]
     security_groups  = [aws_security_group.api.id]
-    assign_public_ip = true
+    assign_public_ip = false
   }
 
   deployment_circuit_breaker {
@@ -142,8 +142,9 @@ resource "aws_ecs_service" "api" {
   depends_on = [
     aws_iam_role_policy.execution,
     aws_lb_listener.https,
-    aws_route.internet,
-    aws_route_table_association.public,
+    aws_route.nat,
+    aws_route_table_association.private,
+    aws_route_table_association.private_b,
     aws_vpc_security_group_egress_rule.https,
   ]
 }
