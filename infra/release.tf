@@ -5,8 +5,71 @@ locals {
   github_repository = "john-smilga@42133389/rainy-day-insurance-platform@1502649035"
   github_claims     = "token.actions.githubusercontent.com"
 
-  ecs_arn    = "arn:aws:ecs:${local.region}:${data.aws_caller_identity.current.account_id}"
-  api_family = "${local.ecs_arn}:task-definition/${local.api_name}:*"
+  ecs_arn     = "arn:aws:ecs:${local.region}:${data.aws_caller_identity.current.account_id}"
+  api_family  = "${local.ecs_arn}:task-definition/${local.api_name}:*"
+  api_service = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
+
+  # What a release and a rollback both do: read the service and choose which version it runs.
+  switch_version = [
+    {
+      Sid      = "ReadService"
+      Effect   = "Allow"
+      Action   = "ecs:DescribeServices"
+      Resource = local.api_service
+    },
+    {
+      # "IfExists" lets an update through that does not mention the setting, as a release or a rollback does.
+      Sid      = "RunVersion"
+      Effect   = "Allow"
+      Action   = "ecs:UpdateService"
+      Resource = local.api_service
+      Condition = {
+        ArnLike                     = { "ecs:task-definition" = local.api_family }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
+        StringEqualsIfExists = {
+          "ecs:enable-ebs-volumes"     = "false"
+          "ecs:enable-execute-command" = "false"
+          "ecs:enable-service-connect" = "false"
+          "ecs:enable-vpc-lattice"     = "false"
+          "ecs:propagate-tags"         = "SERVICE"
+        }
+      }
+    },
+    {
+      # AWS has no narrower resource for this action on Fargate, so the cluster is a condition.
+      Sid       = "ListContainers"
+      Effect    = "Allow"
+      Action    = "ecs:ListTasks"
+      Resource  = "*"
+      Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
+    },
+    {
+      Sid      = "ReadContainers"
+      Effect   = "Allow"
+      Action   = "ecs:DescribeTasks"
+      Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
+      # The service passes its tags to its containers.
+      Condition = { StringEquals = { "aws:ResourceTag/Project" = local.project } }
+    },
+    {
+      Sid      = "ListDeployments"
+      Effect   = "Allow"
+      Action   = "ecs:ListServiceDeployments"
+      Resource = local.api_service
+    },
+    {
+      Sid    = "ReadDeployments"
+      Effect = "Allow"
+      Action = ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"]
+      Resource = [
+        local.api_service,
+        "${local.ecs_arn}:service-deployment/${aws_ecs_cluster.main.name}/${local.api_name}/*",
+        "${local.ecs_arn}:service-revision/${aws_ecs_cluster.main.name}/${local.api_name}/*",
+      ]
+    },
+  ]
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -42,7 +105,7 @@ resource "aws_iam_role_policy" "release" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat(local.switch_version, [
       {
         # AWS does not allow a narrower resource for these two actions.
         Sid       = "SignInToRegistryAndReadTaskDefinitions"
@@ -96,47 +159,54 @@ resource "aws_iam_role_policy" "release" {
         Resource  = aws_iam_role.execution.arn
         Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
       },
-      {
-        Sid      = "ReadService"
-        Effect   = "Allow"
-        Action   = "ecs:DescribeServices"
-        Resource = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
-      },
-      {
-        # "IfExists" lets an update through that does not mention the setting, as a release does.
-        Sid      = "RunVersion"
-        Effect   = "Allow"
-        Action   = "ecs:UpdateService"
-        Resource = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
-        Condition = {
-          ArnLike                     = { "ecs:task-definition" = local.api_family }
-          "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
-          Null                        = { "ecs:capacity-provider" = "true" }
-          BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
-          StringEqualsIfExists = {
-            "ecs:enable-ebs-volumes"     = "false"
-            "ecs:enable-execute-command" = "false"
-            "ecs:enable-service-connect" = "false"
-            "ecs:enable-vpc-lattice"     = "false"
-            "ecs:propagate-tags"         = "SERVICE"
-          }
+    ])
+  })
+}
+
+resource "aws_iam_role" "rollback" {
+  name                 = "${local.api_name}-rollback"
+  description          = "Used by the GitHub workflow that goes back to an earlier version of the API"
+  max_session_duration = 3600
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Condition = {
+        StringEquals = {
+          "${local.github_claims}:aud"      = "sts.amazonaws.com"
+          "${local.github_claims}:sub"      = "repo:${local.github_repository}:ref:refs/heads/main"
+          "${local.github_claims}:workflow" = "Roll back the API"
         }
-      },
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "rollback" {
+  name = "roll-back-the-api"
+  role = aws_iam_role.rollback.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(local.switch_version, [
       {
-        # AWS has no narrower resource for this action on Fargate, so the cluster is a condition.
-        Sid       = "ListContainers"
+        # AWS does not allow a narrower resource for this action.
+        Sid       = "ReadTaskDefinitions"
         Effect    = "Allow"
-        Action    = "ecs:ListTasks"
+        Action    = "ecs:DescribeTaskDefinition"
         Resource  = "*"
-        Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
+        Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
       },
       {
-        Sid      = "ReadContainers"
+        Sid      = "ReadImages"
         Effect   = "Allow"
-        Action   = "ecs:DescribeTasks"
-        Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
+        Action   = ["ecr:DescribeImages", "ecr:DescribeRepositories"]
+        Resource = aws_ecr_repository.api.arn
       },
-    ]
+    ])
   })
 }
 

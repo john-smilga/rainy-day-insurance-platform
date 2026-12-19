@@ -73,8 +73,35 @@ test("the web app's packages are installed before the sign-in", () => {
   assert.ok(install > 0 && install < workflow.indexOf("configure-aws-credentials"));
 });
 
+test("the rollback starts by hand only, on main, with its own role and queue", () => {
+  const workflow = read(".github/workflows/rollback-api.yml");
+  const [block] = /^resource "aws_iam_role" "rollback" \{[\s\S]*?^\}/m.exec(terraform);
+  assert.match(workflow, /^name: Roll back the API$/m);
+  assert.ok(block.includes(':workflow" = "Roll back the API"') && block.includes('"${local.api_name}-rollback"'));
+  assert.match(workflow, /:role\/rainy-day-api-rollback$/m);
+  assert.match(workflow, /^on:\n {2}workflow_dispatch:\n {4}inputs:\n/m);
+  assert.doesNotMatch(workflow, /^ {2}(push|pull_request|schedule|workflow_run|workflow_call)/m);
+  assert.match(workflow, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
+  assert.match(workflow, /^ {10}ref: main$/m);
+  assert.match(workflow, /^permissions:\n {2}contents: read\n {2}id-token: write\n\n/m);
+  assert.equal(workflow.match(/permissions:/g).length, 1);
+  assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /mask-aws-account-id: true/);
+  const queue = "rollback-api-${{ github.ref }}-${{ (inputs.from || inputs.to) && 'switch' || 'look' }}";
+  assert.ok(workflow.includes(`\nconcurrency:\n  group: ${queue}\n  cancel-in-progress: false\n`));
+});
+
+test("what a person types never becomes part of a command", () => {
+  const workflow = read(".github/workflows/rollback-api.yml");
+  assert.deepEqual(workflow.match(/^.*\$\{\{ inputs.*$/gm), [
+    "          ROLLBACK_FROM: ${{ inputs.from }}",
+    "          ROLLBACK_TO: ${{ inputs.to }}",
+  ]);
+  assert.deepEqual(workflow.match(/run: .*/g), ["run: node infra/scripts/cli.mjs rollback"]);
+});
+
 test("every action in every workflow is pinned to a full commit", () => {
-  for (const file of ["checks", "release-api", "release-web"]) {
+  for (const file of ["checks", "release-api", "release-web", "rollback-api"]) {
     const actions = read(`.github/workflows/${file}.yml`).match(/uses: .+/g);
     assert.ok(actions.length > 0);
     for (const action of actions) assert.match(action, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);

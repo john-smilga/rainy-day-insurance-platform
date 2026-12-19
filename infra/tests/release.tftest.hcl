@@ -101,6 +101,12 @@ run "the_release_role_can_only_release_the_api" {
       RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       ListContainers             = ["Allow", "ecs:ListTasks", "*"]
       ReadContainers             = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      ListDeployments            = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ReadDeployments = ["Allow", ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"], [
+        "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api",
+        "arn:aws:ecs:us-east-1:000000000000:service-deployment/rainy-day/rainy-day-api/*",
+        "arn:aws:ecs:us-east-1:000000000000:service-revision/rainy-day/rainy-day-api/*",
+      ]]
     }
     error_message = "The role may do exactly what a release needs."
   }
@@ -131,8 +137,10 @@ run "the_release_role_can_only_release_the_api" {
           "ecs:propagate-tags"         = "SERVICE"
         }
       })
-      ListContainers = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
-      ReadContainers = "null"
+      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      ListDeployments = "null"
+      ReadDeployments = "null"
     }
     error_message = "Each right must keep its limits."
   }
@@ -174,5 +182,79 @@ run "only_the_web_workflow_on_main_uploads_the_web_app" {
       },
     ])
     error_message = "The role may only write files to the web app's bucket, and never replace an asset."
+  }
+}
+
+run "only_the_rollback_workflow_on_main_goes_back" {
+  command = plan
+
+  assert {
+    condition = jsondecode(aws_iam_role.rollback.assume_role_policy).Statement == [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:workflow" = "Roll back the API"
+        }
+      }
+    }]
+    error_message = "Only the rollback workflow of this repository, on main, may use the role."
+  }
+
+  assert {
+    condition     = aws_iam_role.rollback.max_session_duration == 3600
+    error_message = "The access must end after an hour."
+  }
+
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.rollback.policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
+      ReadTaskDefinitions = ["Allow", "ecs:DescribeTaskDefinition", "*"]
+      ReadImages          = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      ReadService         = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      RunVersion          = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ListContainers      = ["Allow", "ecs:ListTasks", "*"]
+      ReadContainers      = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      ListDeployments     = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ReadDeployments = ["Allow", ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"], [
+        "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api",
+        "arn:aws:ecs:us-east-1:000000000000:service-deployment/rainy-day/rainy-day-api/*",
+        "arn:aws:ecs:us-east-1:000000000000:service-revision/rainy-day/rainy-day-api/*",
+      ]]
+    }
+    error_message = "The role may read, and change which version runs. It uploads and registers nothing."
+  }
+
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.rollback.policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
+      ReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
+      ReadImages          = "null"
+      ReadService         = "null"
+      RunVersion = jsonencode({
+        ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*" }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a", "subnet-private-b"] }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
+        StringEqualsIfExists = {
+          "ecs:enable-ebs-volumes"     = "false"
+          "ecs:enable-execute-command" = "false"
+          "ecs:enable-service-connect" = "false"
+          "ecs:enable-vpc-lattice"     = "false"
+          "ecs:propagate-tags"         = "SERVICE"
+        }
+      })
+      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      ListDeployments = "null"
+      ReadDeployments = "null"
+    }
+    error_message = "Each right must keep its limits."
+  }
+
+  assert {
+    condition     = aws_ecs_service.api.propagate_tags == "SERVICE"
+    error_message = "Both roles read only containers with the project tag, so the service must pass it on."
   }
 }

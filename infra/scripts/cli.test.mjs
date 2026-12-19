@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
@@ -14,48 +14,70 @@ const NOISE = PRIVATE.join(" ");
 const ARN = "arn:aws:ecs:us-east-1:000011112222";
 const REPO = "000011112222.dkr.ecr.us-east-1.amazonaws.com/rainy-day-api";
 
-const definition = (family) => ({
-  family,
-  executionRoleArn: "arn:aws:iam::000011112222:role/rainy-day-api-execution",
-  containerDefinitions: [{ name: "api", image: `${REPO}:set-by-release` }],
-});
-const released = {
-  id: "2",
-  status: "PRIMARY",
-  taskDefinition: `${ARN}:task-definition/rainy-day-api:6`,
-  rolloutState: "COMPLETED",
-};
-const ANSWERS = {
-  "describe-services": {
-    services: [
-      {
-        status: "ACTIVE",
-        taskDefinition: `${ARN}:task-definition/rainy-day-api:5`,
-        deployments: [
-          { id: "1", status: "PRIMARY", taskDefinition: `${ARN}:task-definition/rainy-day-api:5`, rolloutState: "COMPLETED" },
+const IMAGES = { 4: "cccccccccccc", 5: "aaaaaaaaaaaa", 6: "bbbbbbbbbbbb" };
+
+/** Runs inside the stand-in for the AWS program. The state file says which version runs. */
+function fakeAws({ args, arn, repo, images, state, save }) {
+  const after = (flag) => args[args.indexOf(flag) + 1];
+  const name = (number) => `${arn}:task-definition/rainy-day-api:${number}`;
+  const deployments = [{ id: `d-${state.running}`, status: "PRIMARY", taskDefinition: name(state.running), rolloutState: "COMPLETED" }];
+  const worked = state.worked.map((number) => ({
+    serviceDeploymentArn: `d-${number}`,
+    createdAt: new Date(number * 1000).toISOString(),
+    targetServiceRevision: { arn: `r-${number}`, runningTaskCount: 1 },
+  }));
+  switch (args[1]) {
+    case "describe-services":
+      return { services: [{ status: "ACTIVE", taskDefinition: name(state.running), deployments }] };
+    case "describe-repositories":
+      return { repositories: [{ repositoryUri: repo }] };
+    case "describe-images": {
+      const tag = after("--image-ids").slice("imageTag=".length);
+      return state.images.includes(tag) ? { imageDetails: [{ imageTags: [tag] }] } : undefined;
+    }
+    case "describe-task-definition": {
+      const number = after("--task-definition").split(":").at(-1);
+      const family = number in images ? "rainy-day-api" : "rainy-day-api-template";
+      return {
+        taskDefinition: {
+          family,
+          status: "ACTIVE",
+          executionRoleArn: "arn:aws:iam::000011112222:role/rainy-day-api-execution",
+          containerDefinitions: [{ name: "api", image: `${repo}:${images[number] ?? "set-by-release"}` }],
+        },
+        tags: [{ key: "Project", value: "rainy-day-insurance-platform" }],
+      };
+    }
+    case "register-task-definition":
+      return { taskDefinition: { taskDefinitionArn: name(6) } };
+    case "update-service":
+      save({ ...state, running: Number(after("--task-definition").split(":").at(-1)) });
+      return {
+        service: { deployments: [{ ...deployments[0], id: `d-${after("--task-definition").split(":").at(-1)}`, taskDefinition: after("--task-definition") }] },
+      };
+    case "list-service-deployments":
+      return { serviceDeployments: worked };
+    case "describe-service-deployments":
+      return { serviceDeployments: worked };
+    case "describe-service-revisions":
+      return { serviceRevisions: state.worked.map((number) => ({ serviceRevisionArn: `r-${number}`, taskDefinition: name(number) })) };
+    case "list-tasks":
+      return { taskArns: ["task"] };
+    case "describe-tasks":
+      return {
+        tasks: [
+          {
+            taskDefinitionArn: name(state.running),
+            lastStatus: "RUNNING",
+            healthStatus: "HEALTHY",
+            containers: [{ name: "api", image: `${repo}:${images[state.running]}`, healthStatus: "HEALTHY" }],
+          },
         ],
-      },
-    ],
-  },
-  "describe-repositories": { repositories: [{ repositoryUri: REPO }] },
-  "describe-task-definition": {
-    taskDefinition: definition("rainy-day-api-template"),
-    tags: [{ key: "Project", value: "rainy-day-insurance-platform" }],
-  },
-  "register-task-definition": { taskDefinition: { taskDefinitionArn: `${ARN}:task-definition/rainy-day-api:6` } },
-  "update-service": { service: { deployments: [released] } },
-  "list-tasks": { taskArns: ["task-6"] },
-  "describe-tasks": {
-    tasks: [
-      {
-        taskDefinitionArn: released.taskDefinition,
-        lastStatus: "RUNNING",
-        healthStatus: "HEALTHY",
-        containers: [{ name: "api", image: `${REPO}:bbbbbbbbbbbb`, healthStatus: "HEALTHY" }],
-      },
-    ],
-  },
-};
+      };
+    default:
+      return {};
+  }
+}
 
 let folder;
 
@@ -74,19 +96,19 @@ before(() => {
     "if (args[0] === process.env.FAILING) process.exitCode = 1;",
   ]);
   standIn("aws", [
-    `const answers = ${JSON.stringify(ANSWERS)};`,
     `const fail = (code) => { console.error("\\nAn error occurred (" + code + ") when calling: " + ${JSON.stringify(NOISE)}); process.exit(254); };`,
-    'if (args[1] === "describe-images") fail("ImageNotFoundException");',
-    'else if (args[1] === process.env.FAILING) fail("AccessDeniedException");',
-    'else if (args[1] === "get-login-password") console.log("made-up-password");',
-    "else {",
-    `  console.error(${JSON.stringify(NOISE)});`,
-    '  const { existsSync, writeFileSync } = require("node:fs");',
-    '  const marker = __dirname + "/released";',
-    '  if (args[1] === "update-service") writeFileSync(marker, "");',
-    '  if (args[1] === "describe-services" && existsSync(marker)) answers[args[1]].services[0].deployments = answers["update-service"].service.deployments;',
-    "  console.log(JSON.stringify(answers[args[1]]));",
-    "}",
+    'if (args[1] === process.env.FAILING) fail("AccessDeniedException");',
+    'if (args[1] === "get-login-password") { console.log("made-up-password"); process.exit(0); }',
+    'const { readFileSync, writeFileSync } = require("node:fs");',
+    'const file = __dirname + "/state.json";',
+    fakeAws.toString(),
+    "const answer = fakeAws({",
+    `  args, arn: ${JSON.stringify(ARN)}, repo: ${JSON.stringify(REPO)}, images: ${JSON.stringify(IMAGES)},`,
+    '  state: JSON.parse(readFileSync(file, "utf8")), save: (state) => writeFileSync(file, JSON.stringify(state)),',
+    "});",
+    'if (!answer) fail("ImageNotFoundException");',
+    `console.error(${JSON.stringify(NOISE)});`,
+    "console.log(JSON.stringify(answer));",
   ]);
   standIn("pnpm", [
     `console.log(${JSON.stringify(NOISE)}); console.error(${JSON.stringify(NOISE)});`,
@@ -113,8 +135,11 @@ before(() => {
 
 after(() => rmSync(folder, { recursive: true, force: true }));
 
-function cli(args, env = {}) {
-  const { GITHUB_ACTIONS: _ignored, ...rest } = process.env;
+/** Runs the real command. Every run starts from its own state, with version 5 live after 4. */
+function cli(args, env = {}, startState = {}) {
+  const state = { running: 5, worked: [4, 5], images: [IMAGES[4], IMAGES[5]], ...startState };
+  writeFileSync(join(folder, "state.json"), JSON.stringify(state));
+  const rest = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GITHUB_")));
   const result = spawnSync(process.execPath, [CLI, ...args], {
     cwd: folder,
     encoding: "utf8",
@@ -145,6 +170,49 @@ test("on GitHub a whole release prints nothing private", () => {
   assert.equal(status, 0, text);
   assert.match(text, /The API is live: rainy-day-api:6 with image bbbbbbbbbbbb/);
   for (const value of PRIVATE) assert.ok(!text.includes(value), `${value} was printed`);
+});
+
+const onGitHub = (env = {}) => ({
+  GITHUB_ACTIONS: "true",
+  NODE_OPTIONS: `--import=${pathToFileURL(join(folder, "fetch.mjs"))}`,
+  ...env,
+});
+const runningVersion = () => JSON.parse(readFileSync(join(folder, "state.json"), "utf8")).running;
+
+for (const [name, env, status, message, running] of [
+  ["empty fields", { ROLLBACK_FROM: "", ROLLBACK_TO: "" }, 0, /--from 5 --to 4[\s\S]*Nothing was changed/, 5],
+  ["both versions", { ROLLBACK_FROM: "5", ROLLBACK_TO: "4" }, 0, /back on rainy-day-api:4 with image cccccccccccc/, 4],
+  ["a failing update", { ROLLBACK_FROM: "5", ROLLBACK_TO: "4", FAILING: "update-service" }, 1, /update-service failed/, 5],
+  ["one field", { ROLLBACK_FROM: "5", ROLLBACK_TO: "" }, 1, /^Usage:/, 5],
+  ["text in a field", { ROLLBACK_FROM: "5", ROLLBACK_TO: "4; secret-text" }, 1, /^Usage:/, 5],
+  ["version zero", { ROLLBACK_FROM: "5", ROLLBACK_TO: "0" }, 1, /^Usage:/, 5],
+]) {
+  test(`on GitHub a rollback with ${name} does the right thing and prints nothing private`, () => {
+    const result = cli(["rollback"], onGitHub({ GITHUB_EVENT_NAME: "workflow_dispatch", ...env }));
+    assert.equal(result.status, status, result.text);
+    assert.match(result.text, message);
+    assert.equal(runningVersion(), running);
+    for (const value of [...PRIVATE, "secret-text"]) assert.ok(!result.text.includes(value), `${value} was printed`);
+  });
+}
+
+test("on a computer the versions are options", () => {
+  const { GITHUB_ACTIONS: _onlyThere, ...env } = onGitHub();
+  assert.equal(cli(["rollback", "--from", "5", "--to", "4"], env).status, 0);
+  assert.equal(runningVersion(), 4);
+});
+
+test("after a rollback a merge stops and a release by hand goes on", () => {
+  const paused = { running: 4 };
+  const merge = cli(["release"], onGitHub({ GITHUB_EVENT_NAME: "push" }), paused);
+  assert.equal(merge.status, 1);
+  assert.match(merge.text, /Automatic releases are paused, because someone went back to rainy-day-api:4/);
+  assert.doesNotMatch(merge.text, /Building|Registered/);
+  assert.equal(runningVersion(), 4);
+
+  const byHand = cli(["release"], onGitHub({ GITHUB_EVENT_NAME: "workflow_dispatch" }), paused);
+  assert.equal(byHand.status, 0, byHand.text);
+  assert.equal(runningVersion(), 6);
 });
 
 for (const [failing, status, message] of [
@@ -181,10 +249,21 @@ test("a person sees the whole error", () => {
   assert.match(text, /git status failed\. fatal: made-up detail/);
 });
 
-for (const args of [[], ["push"], ["release", "now"], ["release", "--empty-account"], ["release", "--other"], ["web", "--first-setup"]]) {
+for (const args of [[], ["push"], ["release", "now"], ["release", "--empty-account"], ["release", "--other"], ["web", "--first-setup"],
+  ["release", "--from", "5"],
+  ["rollback", "--first-setup"],
+  ["rollback", "--from", "5"],
+  ["rollback", "--from", "5", "--to", ""],
+  ["rollback", "--from", "5", "--to", "x"],
+  ["rollback", "--from", "5", "--to", "-4"],
+  ["rollback", "--from", "5", "--to", "4", "--to", "3"],
+  ["rollback", "--from", "6", "--from", "5", "--to", "4"],
+  ["web", "--to", "4"],
+]) {
   test(`"${args.join(" ")}" only prints how to use it`, () => {
     const { status, text } = cli(args);
     assert.equal(status, 1);
     assert.match(text, /^Usage:/);
+    assert.equal(runningVersion(), 5);
   });
 }

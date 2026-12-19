@@ -1,5 +1,5 @@
-// The command that releases the API: it uploads the image of the newest commit and tells ECS to run it.
-// GitHub and a person use the same command. Everything that reaches outside (programs, network, clock)
+// The commands that change which version of the API runs. A release uploads the image of the newest commit and
+// tells ECS to run it. A rollback tells ECS to run an earlier version again. GitHub and a person use the same commands. Everything that reaches outside (programs, network, clock)
 // is passed in, so tests can replace it.
 
 import { isDeepStrictEqual } from "node:util";
@@ -23,6 +23,12 @@ const CHECK_TIMEOUT_MS = 60_000;
 const MISSING_TIMEOUT_MS = 60_000;
 const READ_ATTEMPTS = 3;
 const READ_PAUSE_MS = 2_000;
+// The most addresses AWS accepts in one question about deployments or revisions.
+const DESCRIBE_LIMIT = 20;
+
+const HOW_TO_GO_ON =
+  "Once the fix is in main, and on AWS too if it changes the template in infra/ecs.tf, start a release by hand: " +
+  "gh workflow run release-api.yml --ref main";
 
 // What AWS adds when it describes a task definition, and refuses when one is registered.
 const ADDED_BY_AWS = [
@@ -45,7 +51,17 @@ function aws(io, args) {
 /** "rainy-day-api:12" from the full AWS address of a version. */
 const shortName = (taskDefinitionArn) => taskDefinitionArn.split("/").at(-1);
 
-const tagOf = (image) => image.slice(image.lastIndexOf(":") + 1);
+/** The number of a version of the API, or nothing for any other task definition. */
+function numberOf(taskDefinitionArn) {
+  const [, family, number] = /:task-definition\/([^:/]+):([1-9][0-9]*)$/.exec(taskDefinitionArn ?? "") ?? [];
+  return family === FAMILY ? Number(number) : undefined;
+}
+
+/** The commit an image was built from, or nothing when its tag is no commit. */
+const commitOf = (image) => /:([0-9a-f]{12})$/.exec(image ?? "")?.[1];
+
+/** An image as it may be shown. Anything but a commit may be private. */
+const shownImage = (image) => commitOf(image) ?? "unknown";
 
 /** The ECS service, or nothing when there is none. Any other answer is an error. */
 function describeService(io) {
@@ -146,8 +162,9 @@ function register(io, version) {
 
 function imageExists(io, tag) {
   try {
-    aws(io, ["ecr", "describe-images", "--repository-name", REPOSITORY, "--image-ids", `imageTag=${tag}`]);
-    return true;
+    const args = ["ecr", "describe-images", "--repository-name", REPOSITORY, "--image-ids", `imageTag=${tag}`];
+    const { imageDetails = [] } = aws(io, args);
+    return imageDetails.some((image) => (image.imageTags ?? []).includes(tag));
   } catch (error) {
     if (error.message.includes("ImageNotFoundException")) return false;
     throw error;
@@ -215,7 +232,7 @@ async function check(io, taskDefinition, image) {
       (await runningContainers(io)).some(
         (item) => item.taskDefinition === taskDefinition && item.image === image && item.healthy,
       ),
-    () => `No healthy container runs ${shortName(taskDefinition)} with image ${tagOf(image)}.`,
+    () => `No healthy container runs ${shortName(taskDefinition)} with image ${shownImage(image)}.`,
   );
   for (const url of HEALTH_ADDRESSES) {
     await waitFor(
@@ -227,19 +244,116 @@ async function check(io, taskDefinition, image) {
   }
 }
 
-/** Says what AWS shows right now, because a failed release does not tell which version runs. */
+/** Asks AWS about many addresses in groups and returns every answer by its address. */
+function describeAll(io, command, flag, field, arns, arnOf) {
+  const found = new Map();
+  const distinct = [...new Set(arns)];
+  for (let start = 0; start < distinct.length; start += DESCRIBE_LIMIT) {
+    const group = distinct.slice(start, start + DESCRIBE_LIMIT);
+    const answer = aws(io, ["ecs", command, flag, ...group]);
+    if (answer.failures?.length) throw new PublicError("AWS could not read all earlier deployments.");
+    for (const item of answer[field] ?? []) found.set(arnOf(item), item);
+  }
+  if (!distinct.every((arn) => found.has(arn))) {
+    throw new PublicError("AWS gave an incomplete answer about earlier deployments.");
+  }
+  return found;
+}
+
+/**
+ * The deployments that worked, newest first, each with its version. ECS also calls a deployment successful
+ * when it had no container to start, so at least one must have run when it finished.
+ */
+function deploymentsThatWorked(io) {
+  const list = ["ecs", "list-service-deployments", "--cluster", CLUSTER, "--service", SERVICE, "--status", "SUCCESSFUL"];
+  const arns = [];
+  let token;
+  do {
+    const answer = aws(io, token ? [...list, "--next-token", token] : list);
+    if (!Array.isArray(answer.serviceDeployments)) {
+      throw new PublicError("AWS gave an incomplete answer about earlier deployments.");
+    }
+    arns.push(...answer.serviceDeployments.map((item) => item.serviceDeploymentArn));
+    token = answer.nextToken;
+  } while (token);
+
+  const details = describeAll(
+    io,
+    "describe-service-deployments",
+    "--service-deployment-arns",
+    "serviceDeployments",
+    arns,
+    (item) => item.serviceDeploymentArn,
+  );
+  const worked = [...details.values()]
+    .map(({ createdAt, targetServiceRevision: target }) => ({
+      revision: target?.arn,
+      containers: target?.runningTaskCount,
+      createdAt: new Date(createdAt).getTime(),
+    }))
+    .filter((item) => {
+      if (!item.revision || !Number.isInteger(item.containers) || Number.isNaN(item.createdAt)) {
+        throw new PublicError("AWS gave an incomplete answer about earlier deployments.");
+      }
+      return item.containers > 0;
+    })
+    .sort((a, b) => b.createdAt - a.createdAt);
+
+  const revisions = describeAll(
+    io,
+    "describe-service-revisions",
+    "--service-revision-arns",
+    "serviceRevisions",
+    worked.map((item) => item.revision),
+    (item) => item.serviceRevisionArn,
+  );
+  return worked.map(({ revision }) => {
+    const { taskDefinition } = revisions.get(revision);
+    const number = numberOf(taskDefinition);
+    if (!number) throw new PublicError("An earlier deployment ran something that is not a version of the API.");
+    return { number, taskDefinition };
+  });
+}
+
+/** Whether someone went back: an older version runs than the highest one that ever worked. */
+const isPaused = (runningNumber, worked) => worked.some((item) => item.number > runningNumber);
+
+/** Says whether a merge releases the API. */
+function reportPause(io) {
+  try {
+    const running = primaryDeployment(describeService(io) ?? {});
+    const number = running?.rolloutState === "COMPLETED" ? numberOf(running.taskDefinition) : undefined;
+    if (!number) io.log("ECS shows no finished deployment, so it is unknown whether automatic releases are paused.");
+    else io.log(`Automatic releases of the API are ${isPaused(number, deploymentsThatWorked(io)) ? "paused" : "not paused"}.`);
+  } catch {
+    io.log("The earlier deployments could not be read, so it is unknown whether automatic releases are paused.");
+  }
+}
+
+/** Says what AWS shows right now, because a failed command does not tell which version runs. */
 async function reportState(io) {
   try {
     const containers = (await runningContainers(io)).map(
       ({ taskDefinition, image, healthy }) =>
-        `${shortName(taskDefinition)} (image ${image ? tagOf(image) : "unknown"}, ${healthy ? "healthy" : "not healthy"})`,
+        `${shortName(taskDefinition)} (image ${shownImage(image)}, ${healthy ? "healthy" : "not healthy"})`,
     );
     io.log(`Running now: ${containers.join(", ") || "nothing"}.`);
     const deployment = primaryDeployment(describeService(io) ?? {});
     if (deployment) io.log(`Newest deployment: ${shortName(deployment.taskDefinition)}, ${deployment.rolloutState}.`);
   } catch {
-    io.log("AWS could not be read, so the running version is unknown.");
+    io.log("AWS could not be read completely, so the running version is unknown.");
   }
+  reportPause(io);
+}
+
+/** GitHub keeps a record of its runs. A run on a computer leaves none, and it may be needed later. */
+function remindToNote(io, result) {
+  if (io.onGitHub) return;
+  const time = new Date(io.now()).toISOString();
+  io.log(
+    `GitHub has no record of this run. Write down: ${time}, ${result}, and the version and image above. ` +
+      "If ECS is still deploying, the result is unknown until it has finished.",
+  );
 }
 
 /** Refuses a first setup where an ordinary release is the right thing. */
@@ -268,15 +382,39 @@ const sameDeployment = (before, after) =>
   primaryDeployment(before)?.id === primaryDeployment(after)?.id &&
   before.taskDefinition === after.taskDefinition;
 
-/** Uploads the image and returns it with the version that runs it, ready to be registered. */
-function prepareVersion(io, tag) {
+function repositoryAddress(io) {
   const { repositories = [] } = aws(io, ["ecr", "describe-repositories", "--repository-names", REPOSITORY]);
   const repositoryUri = repositories[0]?.repositoryUri;
   if (!repositoryUri) throw new PublicError(`AWS gave no address for the repository ${REPOSITORY}.`);
+  return repositoryUri;
+}
+
+/** Uploads the image and returns it with the version that runs it, ready to be registered. */
+function prepareVersion(io, tag) {
+  const repositoryUri = repositoryAddress(io);
   const image = `${repositoryUri}:${tag}`;
   const version = versionFrom(readTemplate(io, repositoryUri), image);
   uploadImage(io, repositoryUri, tag);
   return { image, version };
+}
+
+/**
+ * Whether automatic releases are paused. A release that a merge started stops here when they are, and also when
+ * ECS cannot tell which version runs. One that a person started goes on, so there is always a way forward.
+ */
+function checkPause(io, running) {
+  const number = running.rolloutState === "COMPLETED" ? numberOf(running.taskDefinition) : undefined;
+  if (!number) {
+    if (!io.startedByMerge) return false;
+    throw new PublicError("The newest deployment did not finish, so a merge does not release. Start a release by hand.");
+  }
+  const paused = isPaused(number, deploymentsThatWorked(io));
+  if (paused && io.startedByMerge) {
+    throw new PublicError(
+      `Automatic releases are paused, because someone went back to ${shortName(running.taskDefinition)}. ${HOW_TO_GO_ON}`,
+    );
+  }
+  return paused;
 }
 
 async function releaseToService(io, tag) {
@@ -287,13 +425,16 @@ async function releaseToService(io, tag) {
     throw new PublicError("AWS did not say which version the service runs. Nothing was released.");
   }
   if (isDeploying(service)) throw new PublicError("Another deployment is in progress. Wait until it has finished.");
+  const paused = checkPause(io, running);
   const { image, version } = prepareVersion(io, tag);
   if (!sameDeployment(service, describeService(io))) {
     throw new PublicError("The service changed during the build, so someone else released. Nothing was released.");
   }
 
   let target = running.taskDefinition;
+  // While paused, the same version is registered again: only a higher number ends the pause.
   const unchanged =
+    !paused &&
     running.rolloutState === "COMPLETED" &&
     isDeepStrictEqual(registration(describeTaskDefinition(io, target)), version);
   if (unchanged) {
@@ -301,6 +442,9 @@ async function releaseToService(io, tag) {
   } else {
     target = register(io, version);
     io.log(`Registered ${shortName(target)} with image ${tag}.`);
+    if (!sameDeployment(service, describeService(io))) {
+      throw new PublicError(`The service changed meanwhile, so ${shortName(target)} was not started.`);
+    }
     await deploy(io, target);
   }
   await check(io, target, image);
@@ -323,6 +467,123 @@ export async function release(io, { firstSetup = false, emptyAccount = false } =
     await releaseToService(io, tag);
   } catch (error) {
     await reportState(io);
+    remindToNote(io, "failed");
     throw error;
   }
+  remindToNote(io, "passed");
+}
+
+/** The version that runs for sure: ECS has finished deploying it and every running container has it. */
+async function settledVersion(io, service) {
+  if (isDeploying(service)) throw new PublicError("A deployment is in progress. Wait until it has finished.");
+  const running = primaryDeployment(service);
+  const number = numberOf(running?.taskDefinition);
+  const containers = await runningContainers(io);
+  if (
+    !running?.id ||
+    !number ||
+    running.rolloutState !== "COMPLETED" ||
+    containers.length === 0 ||
+    containers.some((item) => item.taskDefinition !== running.taskDefinition)
+  ) {
+    throw new PublicError("ECS does not show one version that runs for sure. Nothing was changed.");
+  }
+  return { number, image: containers[0].image };
+}
+
+/** The image of an earlier version, when it can still be started. */
+function startableImage(io, repositoryUri, taskDefinition) {
+  let definition;
+  try {
+    definition = describeTaskDefinition(io, taskDefinition);
+  } catch (error) {
+    // AWS stops describing a version some time after it was switched off.
+    if (/\(ClientException\).*Unable to describe task definition/.test(error.message)) return { usable: false };
+    throw error;
+  }
+  const containers = definition.containerDefinitions ?? [];
+  const image = containers[0]?.image;
+  const commit = commitOf(image);
+  const usable =
+    definition.status === "ACTIVE" &&
+    definition.family === FAMILY &&
+    containers.length === 1 &&
+    containers[0].name === CONTAINER &&
+    commit !== undefined &&
+    image === `${repositoryUri}:${commit}` &&
+    imageExists(io, commit);
+  return { usable, image };
+}
+
+/** Shows where a rollback could go. Changes nothing. */
+function showChoices(io, running, worked, choices) {
+  io.log(`Running: ${FAMILY}:${running.number} (image ${shownImage(running.image)}).`);
+  if (isPaused(running.number, worked)) io.log("Automatic releases of the API are paused.");
+  const repositoryUri = repositoryAddress(io);
+  const checked = choices.map((item) => ({ ...item, ...startableImage(io, repositoryUri, item.taskDefinition) }));
+  const best = checked.find((item) => item.usable && item.number < running.number);
+  const describe = (item) =>
+    `${FAMILY}:${item.number} (image ${shownImage(item.image)})${item.usable ? "" : ", cannot be used any more"}`;
+
+  if (best) {
+    io.log(`The last version that worked before it: ${describe(best)}.`);
+    io.log("First check that the live web app works with it, see COMMANDS.md. Then go back with:");
+    io.log(`  pnpm api:rollback --from ${running.number} --to ${best.number}`);
+  } else {
+    io.log("There is no lower version that worked and can still be used.");
+  }
+  for (const item of checked.filter((other) => other !== best)) io.log(`Also there: ${describe(item)}.`);
+  io.log("Nothing was changed.");
+}
+
+async function goBack(io, { from, to }) {
+  if ((from === undefined) !== (to === undefined)) throw new PublicError("Name both versions, or neither to see the choices.");
+  const service = describeService(io);
+  if (!service) throw new PublicError("There is no service. See COMMANDS.md for creating it again.");
+  const running = await settledVersion(io, service);
+  if (to !== undefined && from !== running.number) {
+    throw new PublicError(`${FAMILY}:${from} does not run any more, ${FAMILY}:${running.number} does. Look at the choices again.`);
+  }
+
+  const worked = deploymentsThatWorked(io);
+  // Only below the highest one that worked, because only then are automatic releases paused afterwards.
+  const highest = Math.max(...worked.map((item) => item.number));
+  const choices = worked.filter(
+    ({ number }, index) =>
+      number !== running.number && number < highest && worked.findIndex((item) => item.number === number) === index,
+  );
+  if (to === undefined) {
+    showChoices(io, running, worked, choices);
+    return false;
+  }
+
+  const choice = choices.find((item) => item.number === to);
+  if (!choice) {
+    throw new PublicError(
+      `${FAMILY}:${to} is not a version to go back to: it runs already, never worked, or is the newest one that worked. ` +
+        "The newest comes back with a release started by hand.",
+    );
+  }
+  const { usable, image } = startableImage(io, repositoryAddress(io), choice.taskDefinition);
+  if (!usable) throw new PublicError(`${FAMILY}:${to} or its image is no longer there. Nothing was changed.`);
+  if (!sameDeployment(service, describeService(io))) {
+    throw new PublicError("The service changed meanwhile. Nothing was changed. Look at the choices again.");
+  }
+  await deploy(io, choice.taskDefinition);
+  await check(io, choice.taskDefinition, image);
+  io.log(`The API is back on ${FAMILY}:${to} with image ${shownImage(image)}. Automatic releases are paused. ${HOW_TO_GO_ON}`);
+  return true;
+}
+
+/** Puts an earlier version back live. Without versions it only shows the choices. */
+export async function rollback(io, { from, to } = {}) {
+  let switched;
+  try {
+    switched = await goBack(io, { from, to });
+  } catch (error) {
+    await reportState(io);
+    if (from !== undefined && to !== undefined) remindToNote(io, "failed");
+    throw error;
+  }
+  if (switched) remindToNote(io, "passed");
 }

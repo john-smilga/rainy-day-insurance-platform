@@ -1,0 +1,48 @@
+# AWS trusts this workflow by its name, see infra/release.tf.
+name: Roll back the API
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: The version that runs now, such as 8. Leave both fields empty to only see the choices.
+        required: false
+        type: string
+      to:
+        description: The version to go back to, such as 7.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+# GitHub keeps one waiting run for each queue. So a rollback has its own: neither a newer merge nor someone
+# who only looks at the choices can take its place.
+concurrency:
+  group: rollback-api-${{ github.ref }}-${{ (inputs.from || inputs.to) && 'switch' || 'look' }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Roll back
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/rainy-day-api-rollback
+          mask-aws-account-id: true
+      - run: node infra/scripts/cli.mjs rollback
+        env:
+          ROLLBACK_FROM: ${{ inputs.from }}
+          ROLLBACK_TO: ${{ inputs.to }}
