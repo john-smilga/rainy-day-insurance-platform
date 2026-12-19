@@ -10,6 +10,8 @@ The README describes the project: what it is, how it works, with diagrams, and t
 
 - `apps/api`: Express 5 server in TypeScript. Port 4000.
 - `apps/web`: React 19 app built with Vite and Tailwind CSS v4. Port 5173. UI components from the Catalyst kit live in `apps/web/src/components`.
+- `packages/eslint-config`: the lint rules for the whole repository.
+- `.github`: the checks GitHub runs on a pull request, and the rules for `main`.
 - `.claude`: agents, skills, hooks and settings for Claude Code.
 - `AGENTS.md`: the rules Codex and every reviewer read.
 - `docs` (not in git): `ROADMAP.md`, plans in `docs/01-plans`, todos in `docs/02-todos`.
@@ -18,7 +20,7 @@ The README describes the project: what it is, how it works, with diagrams, and t
 
 - `pnpm install`: install everything.
 - `pnpm dev`: run the API and the web app.
-- `pnpm typecheck`, `pnpm test`, `pnpm build`: the checks. All three pass before any commit.
+- `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`: the checks. All four pass before any commit, and GitHub runs them again on every pull request.
 - Add a package to one app: `pnpm --filter @rainy-day/api add <name>`. Never install at the root unless the tool is for the whole repository.
 
 ## How answers are written

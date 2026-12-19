@@ -17,6 +17,7 @@ pnpm dev
 ## Checks
 
 ```
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
@@ -28,6 +29,25 @@ terraform -chdir=infra/state test
 ```
 
 The Terraform checks need no AWS sign-in. In a fresh copy without one, run `terraform -chdir=infra init -backend=false` and `terraform -chdir=infra/state init -backend=false` first.
+
+GitHub runs the same checks on every pull request, and also builds and starts the API image. Before approving a run for a pull request from someone else, or merging one, read its changes to the workflow, the package scripts and the lint rules: they decide what the checks do.
+
+## The rules for main
+
+`.github/rulesets/main.json` holds them: changes come through a pull request whose checks pass. To create them:
+
+```
+gh api repos/{owner}/{repo}/rulesets --method POST --input .github/rulesets/main.json
+```
+
+After a change to the file, find the id and update them:
+
+```
+gh api repos/{owner}/{repo}/rulesets --jq '.[] | [.id, .name] | @tsv'
+gh api repos/{owner}/{repo}/rulesets/<id> --method PUT --input .github/rulesets/main.json
+```
+
+When GitHub Actions is down and a change cannot wait, switch the rules off in the repository settings under Rules, and on again afterwards.
 
 ## The API in Docker
 

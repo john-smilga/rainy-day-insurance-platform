@@ -1,0 +1,85 @@
+name: Checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# The job names are required by .github/rulesets/main.json. GitHub counts a skipped job as
+# passed, so no job has a condition or a path filter.
+jobs:
+  code:
+    name: Code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ~1.17.0
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive infra
+      - run: terraform -chdir=infra init -backend=false -lockfile=readonly
+      - run: terraform -chdir=infra validate
+      - run: terraform -chdir=infra test
+      - run: terraform -chdir=infra/state init -backend=false -lockfile=readonly
+      - run: terraform -chdir=infra/state validate
+      - run: terraform -chdir=infra/state test
+
+  api-image:
+    name: API image
+    # The container on AWS is ARM, so the image is built and started on ARM.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --platform linux/arm64 --provenance=false -f apps/api/Dockerfile -t rainy-day-api:check .
+      - name: Start it and wait for a healthy answer
+        run: |
+          docker run --detach --read-only --name api rainy-day-api:check
+          for _ in $(seq 30); do
+            if docker exec api node -e "
+              fetch('http://127.0.0.1:4000/health', { redirect: 'error', signal: AbortSignal.timeout(3000) })
+                .then(async (response) => {
+                  const body = await response.json();
+                  process.exit(response.status === 200 && body.status === 'ok' && body.service === 'api' ? 0 : 1);
+                })
+                .catch(() => process.exit(1));
+            "; then
+              echo "The API answers."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs api
+          echo "The API gave no healthy answer." >&2
+          exit 1

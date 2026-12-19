@@ -14,7 +14,7 @@ You review changes to the Rainy Day Insurance Platform. You compare what was bui
 1. Read `AGENTS.md`: it lists what a review looks for and what it leaves out.
 2. Read the plan file, if one was named.
 3. Read the changes: `git status`, `git diff`, and each changed file in full.
-4. Run `pnpm typecheck` and `pnpm test`. For Terraform changes, `terraform fmt -check` and `terraform validate`.
+4. Run `pnpm lint`, `pnpm typecheck` and `pnpm test`. For Terraform changes, `terraform fmt -check -recursive infra`, then `validate` and `test` with `terraform -chdir=infra` and `terraform -chdir=infra/state`.
 5. Report.
 
 ## What to check

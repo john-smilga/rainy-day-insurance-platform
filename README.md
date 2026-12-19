@@ -55,12 +55,33 @@ flowchart TB
 - API images are tagged with the commit and cannot be overwritten. ECS replaces the running version only once the new one is healthy, and goes back by itself if it is not.
 - Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets.
 
+## What a pull request goes through
+
+`main` changes only through a pull request, and only when three checks pass on GitHub.
+
+```mermaid
+flowchart TB
+  pr([Pull request]) --> code["Code: lint, types, tests, build"]
+  pr --> terraform["Terraform: format, validity, tests"]
+  pr --> image["API image: build, start, health"]
+  code --> gate{"All passed?"}
+  terraform --> gate
+  image --> gate
+  gate -->|yes| merge[Can be merged]
+  gate -->|no| blocked[Blocked]
+```
+
+- The checks have no access to AWS. The Terraform tests run against a mocked provider.
+- The API image is built and started on ARM, like the container on AWS.
+
 ## Tech
 
 - Web: React 19, Vite, Tailwind CSS v4
 - API: Node 22, Express 5
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
+- Linting: ESLint with typescript-eslint and the React hooks rules
+- Checks: GitHub Actions
 - Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
 - Monorepo: pnpm workspaces, Turborepo
 
@@ -70,6 +91,8 @@ flowchart TB
 apps/
   api/            Express server
   web/            React app
+packages/
+  eslint-config/  Lint rules for the whole repository
 infra/            Terraform: network, API, load balancer, web app, DNS
   scripts/        Release scripts
   state/          Terraform: the bucket that holds the state

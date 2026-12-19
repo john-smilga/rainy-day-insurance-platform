@@ -6,7 +6,7 @@ This file is read by Codex and by every review agent. `CLAUDE.md` holds the full
 
 - A multi-tenant insurance platform and the AWS infrastructure that runs it.
 - `apps/api`: Express 5, TypeScript. `apps/web`: React 19, Vite, Tailwind CSS v4.
-- Package manager: pnpm, with Turborepo. Checks: `pnpm typecheck`, `pnpm test`, `pnpm build`.
+- Package manager: pnpm, with Turborepo. Checks: `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`.
 - AWS region: `us-east-1`. Infrastructure is defined as code with Terraform.
 - The repository is public. The `docs` folder is private and ignored by git.
 

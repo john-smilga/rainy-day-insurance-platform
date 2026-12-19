@@ -34,6 +34,7 @@
       "Bash(codex *)",
       "Bash(.claude/scripts/codex-bin.sh)",
       "Bash(pnpm install)",
+      "Bash(pnpm lint)",
       "Bash(pnpm typecheck)",
       "Bash(pnpm test)",
       "Bash(pnpm build)",
