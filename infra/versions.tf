@@ -1,0 +1,28 @@
+terraform {
+  required_version = "~> 1.17"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = local.region
+
+  default_tags {
+    tags = {
+      Project = "rainy-day-insurance-platform"
+    }
+  }
+}
+
+locals {
+  region   = "us-east-1"
+  api_name = "rainy-day-api"
+  api_port = 4000
+}
+
+data "aws_caller_identity" "current" {}
