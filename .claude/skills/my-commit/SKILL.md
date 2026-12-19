@@ -19,10 +19,11 @@ Never commit on `main`. If the work is on `main`, create a branch and carry the 
 
 Run, in this order, and stop at the first failure:
 
-1. `pnpm typecheck`
-2. `pnpm test`
-3. `pnpm build`
-4. For changes under `infra`: `terraform fmt -check -recursive` and `terraform validate`.
+1. `pnpm lint`
+2. `pnpm typecheck`
+3. `pnpm test`
+4. `pnpm build`
+5. For changes under `infra`: `terraform fmt -check -recursive infra`, then `validate` and `test` with `terraform -chdir=infra` and `terraform -chdir=infra/state`.
 
 A failure is fixed before anything is committed. Never commit past a red check, and never switch a check off to get past it.
 

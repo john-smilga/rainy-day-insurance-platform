@@ -19,7 +19,7 @@ You are given a plan file path and, often, the step numbers to build.
    1. Read every file the step changes before editing it.
    2. Look at similar existing code and follow its shape.
    3. Make the change, with its test.
-   4. Run `pnpm typecheck` and `pnpm test`.
+   4. Run `pnpm lint`, `pnpm typecheck` and `pnpm test`.
 3. Build only your steps. Leave the others alone.
 4. End with a summary.
 
@@ -44,6 +44,7 @@ You are given a plan file path and, often, the step numbers to build.
 - `path/to/file` : what changed
 
 ### Checks
+- lint: pass or fail
 - typecheck: pass or fail
 - tests: pass or fail
 
