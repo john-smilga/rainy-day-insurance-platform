@@ -72,28 +72,16 @@ Requires Terraform 1.17, Docker and an AWS CLI that is signed in to the same acc
 ```
 terraform -chdir=infra init
 terraform -chdir=infra/state init
-terraform -chdir=infra output -raw image_tag
+terraform -chdir=infra plan
 ```
 
-Create `infra/terraform.tfvars`, which git ignores, with the tag the last command printed:
-
-```
-image_tag = "0123456789ab"
-```
-
-`terraform -chdir=infra plan` then shows no changes. Refresh this tag the same way whenever the last release was made on another computer, and leave other lines in the file alone. Outside a release or a roll back, do not apply a plan that changes the task definition.
+The plan shows no changes.
 
 ## First setup on AWS
 
 Only for an empty AWS account.
 
 Requires Terraform 1.17, Docker and an AWS CLI that is signed in.
-
-Create `infra/terraform.tfvars`, which git ignores. `image_tag` is what `git rev-parse --short=12 HEAD` prints:
-
-```
-image_tag = "0123456789ab"
-```
 
 The bucket for the state comes first. It cannot hold its own state before it exists, so move `infra/state/backend.tf` out of the folder, then:
 
@@ -108,49 +96,72 @@ Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back an
 terraform -chdir=infra/state init -migrate-state
 ```
 
-The domain and the image store come next. AWS issues certificates only for a domain it can check, and the API starts only when its image exists:
+The domain, the image store and the template for the API's versions come next. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
 
 ```
 terraform -chdir=infra init
-terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecr_repository.api
+terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecs_task_definition.api -target=aws_iam_role_policy.execution
 terraform -chdir=infra output name_servers
-pnpm api:push
+pnpm api:release --first-setup --empty-account
 ```
 
-Set those four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest and upload the web app:
+The last command prints the version it registered, such as `rainy-day-api:1`. Set the four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest with that version and upload the web app:
 
 ```
-terraform -chdir=infra plan
-terraform -chdir=infra apply
+terraform -chdir=infra plan -var api_task_definition=rainy-day-api:1
+terraform -chdir=infra apply -var api_task_definition=rainy-day-api:1
 pnpm web:deploy
 ```
 
-If the very first release fails, there is no earlier version to go back to: fix it, push again and apply again.
+Then let GitHub release the API. It needs the number of the AWS account to find its role. The number gives no access, but it stays out of the public logs this way:
+
+```
+aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
+gh workflow run release-api.yml --ref main
+```
+
+If the very first deployment fails, there is no earlier version to go back to. Wait until ECS has no deployment in progress, fix the cause and commit. If the fix changes the template in `infra/ecs.tf`, put the new template on AWS first, because the next command copies it from there:
+
+```
+terraform -chdir=infra plan -target=aws_ecs_task_definition.api
+terraform -chdir=infra apply -target=aws_ecs_task_definition.api
+```
+
+Run `pnpm api:release --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace=aws_ecs_service.api`.
 
 ## Release the API
 
-Commit first, then:
+Merging a pull request that changes the API releases it. The run is on the Actions page under "Release the API". To release the newest `main` by hand, for example after a Terraform apply that changed the template in `infra/ecs.tf`:
 
 ```
-pnpm api:push
-terraform -chdir=infra plan
-terraform -chdir=infra apply
+gh workflow run release-api.yml --ref main
 ```
 
-`pnpm api:push` uploads the image, writes its tag to `infra/terraform.tfvars` and prints the tag to go back to. The apply ends when the new version runs.
+When GitHub is down, `pnpm api:release` does the same from a computer with the newest `main`. Never run it, or a Terraform apply, while a release is running.
 
-A healthy answer can still come from the earlier version, so check which image runs. It must end with the new tag:
+A failed run says which version runs. ECS goes back by itself only when its own deployment fails. When only a public address gives no healthy answer, the new version stays live. After a run that took too long, ECS may still be working. So before the next release or Terraform apply, wait until ECS has finished and look at what runs:
 
 ```
-aws ecs describe-tasks --region us-east-1 --cluster rainy-day \
-  --tasks $(aws ecs list-tasks --region us-east-1 --cluster rainy-day --query 'taskArns[]' --output text) \
-  --query 'tasks[].[lastStatus, healthStatus, containers[0].image]' --output text
-terraform -chdir=infra plan
+aws ecs describe-services --region us-east-1 --cluster rainy-day --services rainy-day-api \
+  --query 'services[0].deployments[].[status, rolloutState, taskDefinition]' --output text
 ```
 
-The last plan shows no changes.
+To go back to an earlier version, revert the change in a pull request. If the change was to the template in `infra/ecs.tf`, merging the revert is not enough, because releases copy the template that is on AWS. Wait until no release is running, plan and apply the reverted Terraform code from `main`, then start a release by hand with the first command in this section.
 
-When a release fails, ECS goes back to the earlier version by itself and the apply reports an error. Put the earlier tag back in `image_tag`, or push a fixed version, then plan and apply. A normal roll back works the same way.
+Terraform never changes the version of a service that exists. When a plan has to create or replace the service, it stops and asks for a version. Give it the last healthy one. While the service exists, the command above shows it. When the service is gone, take it from the last successful run of "Release the API", which ends with "The API is live" and names the version and the image. Do not take the newest version on AWS, because it may belong to a failed release. Check that the version is active and that its image still exists:
+
+```
+aws ecs describe-task-definition --region us-east-1 --task-definition rainy-day-api:12 \
+  --query 'taskDefinition.status' --output text
+aws ecr describe-images --region us-east-1 --repository-name rainy-day-api \
+  --image-ids imageTag=0123456789ab --query 'imageDetails[0].imageTags' --output text
+```
+
+Then plan with it, and apply with the same option:
+
+```
+terraform -chdir=infra plan -var api_task_definition=rainy-day-api:12
+```
 
 ## Release the web app
 

@@ -1,0 +1,134 @@
+mock_provider "aws" {
+  mock_data "aws_ecs_task_definition" {
+    defaults = { status = "ACTIVE" }
+  }
+  override_data {
+    target = data.aws_availability_zones.available
+    values = { names = ["us-east-1a", "us-east-1b"] }
+  }
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "000000000000" }
+  }
+  override_resource {
+    target          = aws_iam_openid_connect_provider.github
+    values          = { arn = "arn:aws:iam::000000000000:oidc-provider/example" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.execution
+    values          = { arn = "arn:aws:iam::000000000000:role/execution" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_ecr_repository.api
+    values          = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api", repository_url = "registry.example.com/rainy-day-api" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_ecs_cluster.main
+    values          = { arn = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private
+    values          = { id = "subnet-private-a" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private_b
+    values          = { id = "subnet-private-b" }
+    override_during = plan
+  }
+}
+
+variables {
+  api_task_definition = "rainy-day-api:1"
+}
+
+run "only_the_release_workflow_on_main_gets_in" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_iam_openid_connect_provider.github.url == "https://token.actions.githubusercontent.com" &&
+      aws_iam_openid_connect_provider.github.client_id_list == toset(["sts.amazonaws.com"])
+    )
+    error_message = "AWS must accept sign-ins from GitHub Actions that are meant for AWS."
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role.release.assume_role_policy).Statement == [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:workflow" = "Release the API"
+        }
+      }
+    }]
+    error_message = "Only the release workflow of this repository, on main, may use the role."
+  }
+
+  assert {
+    condition     = aws_iam_role.release.max_session_duration == 3600
+    error_message = "The access must end after an hour."
+  }
+}
+
+run "the_release_role_can_only_release_the_api" {
+  command = plan
+
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.release.policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
+      SignInToRegistryAndReadTaskDefinitions = ["Allow", ["ecr:GetAuthorizationToken", "ecs:DescribeTaskDefinition"], "*"]
+      UploadImage = ["Allow", [
+        "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:DescribeImages",
+        "ecr:DescribeRepositories", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart",
+      ], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
+      TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
+      HandOverExecutionRole      = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/execution"]
+      ReadService                = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ListContainers             = ["Allow", "ecs:ListTasks", "*"]
+      ReadContainers             = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+    }
+    error_message = "The role may do exactly what a release needs."
+  }
+
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.release.policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
+      SignInToRegistryAndReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
+      UploadImage                            = "null"
+      RegisterVersion = jsonencode({
+        "ForAllValues:StringEquals" = { "ecs:compute-compatibility" = ["FARGATE"], "aws:TagKeys" = ["Project"] }
+        Null                        = { "ecs:compute-compatibility" = "false" }
+        StringEquals                = { "aws:RequestTag/Project" = "rainy-day-insurance-platform" }
+        NumericEquals               = { "ecs:task-cpu" = "256", "ecs:task-memory" = "512" }
+      })
+      TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
+      HandOverExecutionRole      = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ReadService                = "null"
+      RunVersion = jsonencode({
+        ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*" }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a", "subnet-private-b"] }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
+        StringEqualsIfExists = {
+          "ecs:enable-ebs-volumes"     = "false"
+          "ecs:enable-execute-command" = "false"
+          "ecs:enable-service-connect" = "false"
+          "ecs:enable-vpc-lattice"     = "false"
+          "ecs:propagate-tags"         = "SERVICE"
+        }
+      })
+      ListContainers = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers = "null"
+    }
+    error_message = "Each right must keep its limits."
+  }
+}

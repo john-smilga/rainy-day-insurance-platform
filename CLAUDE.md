@@ -11,7 +11,7 @@ The README describes the project: what it is, how it works, with diagrams, and t
 - `apps/api`: Express 5 server in TypeScript. Port 4000.
 - `apps/web`: React 19 app built with Vite and Tailwind CSS v4. Port 5173. UI components from the Catalyst kit live in `apps/web/src/components`.
 - `packages/eslint-config`: the lint rules for the whole repository.
-- `.github`: the checks GitHub runs on a pull request, and the rules for `main`.
+- `.github`: the checks GitHub runs on a pull request, the release of the API, and the rules for `main`.
 - `.claude`: agents, skills, hooks and settings for Claude Code.
 - `AGENTS.md`: the rules Codex and every reviewer read.
 - `docs` (not in git): `ROADMAP.md`, plans in `docs/01-plans`, todos in `docs/02-todos`.
@@ -92,6 +92,7 @@ All code here is written for this project. Nothing is copied from another codeba
 ## Deploys
 
 - The API and the web app deploy separately, so they are never swapped at the same moment.
+- Merging into `main` also releases the API on AWS when the change touches a path listed in `.github/workflows/release-api.yml`. That includes shared files such as `pnpm-lock.yaml`. Compare the changed files with that list before asking for a merge, and when one matches, name the release in the question. Never apply Terraform while a release runs.
 - A change must work in both orders: new API with old web app, and new web app with old API. If either would break, say so plainly before anything is built, and ship it as separate steps: the API serving old and new, then the web app switched over, then the old version removed.
 - Database changes are additive first. A column or table is removed only in a later release, after nothing reads it.
 

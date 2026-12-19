@@ -31,17 +31,21 @@ flowchart TB
 - The container runs in private subnets and has no public address. It reaches out only through the NAT gateway, to download its image and send logs.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
 - HTTPS certificates come from AWS Certificate Manager, and Route 53 holds the domain's records.
-- The Terraform state is in a private, versioned S3 bucket with locking, so two runs cannot change AWS at the same time.
+- The Terraform state is in a private, versioned S3 bucket with locking, so two Terraform runs cannot change AWS at the same time.
 
 ## How a release works
 
-The API and the web app are released separately. Each release comes from a commit.
+The API and the web app are released separately. Each release comes from a commit. GitHub Actions releases the API when a change to it reaches `main`.
 
 ```mermaid
 flowchart TB
-  commit([Git commit]) --> image[Docker image]
+  commit([Git commit]) -->|merged to main| actions[GitHub Actions]
+  actions -->|signed token| role[AWS role, short-lived access]
+  role --> image[Docker image]
   image --> ecr[(ECR)]
-  ecr --> ecs[ECS service]
+  template["Template from Terraform"] --> version[New task definition]
+  ecr --> version
+  version --> ecs[ECS service]
   ecs --> check{"Healthy?"}
   check -->|yes| live[New version takes over]
   check -->|no| back[Previous version stays]
@@ -52,6 +56,8 @@ flowchart TB
   page --> verify[Compared with the build through CloudFront]
 ```
 
+- No AWS key is stored on GitHub. Each run gets a token signed by GitHub, and AWS exchanges it for access that ends within an hour. The role accepts only the release workflow of this repository on `main`, and can do nothing but release the API.
+- Terraform keeps a template of the container's settings. A release copies it and fills in the image, so Terraform and the releases never compete over which version runs.
 - API images are tagged with the commit and cannot be overwritten. ECS replaces the running version only once the new one is healthy, and goes back by itself if it is not.
 - Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets.
 
@@ -81,7 +87,7 @@ flowchart TB
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
 - Linting: ESLint with typescript-eslint and the React hooks rules
-- Checks: GitHub Actions
+- Checks and API releases: GitHub Actions, signed in to AWS with OpenID Connect
 - Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
 - Monorepo: pnpm workspaces, Turborepo
 
@@ -93,7 +99,7 @@ apps/
   web/            React app
 packages/
   eslint-config/  Lint rules for the whole repository
-infra/            Terraform: network, API, load balancer, web app, DNS
+infra/            Terraform: network, API, load balancer, web app, DNS, release role
   scripts/        Release scripts
   state/          Terraform: the bucket that holds the state
 ```

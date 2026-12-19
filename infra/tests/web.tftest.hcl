@@ -1,4 +1,7 @@
 mock_provider "aws" {
+  mock_data "aws_ecs_task_definition" {
+    defaults = { status = "ACTIVE" }
+  }
   override_data {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
@@ -31,7 +34,7 @@ mock_provider "aws" {
 }
 
 variables {
-  image_tag = "0123456789ab"
+  api_task_definition = "rainy-day-api:1"
 }
 
 run "only_this_distribution_reads_the_bucket" {

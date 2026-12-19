@@ -61,15 +61,17 @@ resource "aws_ecs_cluster" "main" {
   name = "rainy-day"
 }
 
+# The template for every version of the API. A release copies it into the family "rainy-day-api"
+# and fills in the image. The service never runs the template itself.
 resource "aws_ecs_task_definition" "api" {
-  family                   = local.api_name
+  family                   = "${local.api_name}-template"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 256
   memory                   = 512
   execution_role_arn       = aws_iam_role.execution.arn
 
-  # Old versions stay active, so ECS can go back to one when a release fails.
+  # Terraform never removes a version from AWS.
   skip_destroy = true
 
   runtime_platform {
@@ -79,7 +81,7 @@ resource "aws_ecs_task_definition" "api" {
 
   container_definitions = jsonencode([{
     name                   = local.api_container
-    image                  = "${aws_ecr_repository.api.repository_url}:${var.image_tag}"
+    image                  = "${aws_ecr_repository.api.repository_url}:set-by-release"
     essential              = true
     readonlyRootFilesystem = true
 
@@ -109,16 +111,22 @@ resource "aws_ecs_task_definition" "api" {
   }])
 }
 
+# Looks up the version for a new service, so a wrong number stops the plan.
+data "aws_ecs_task_definition" "first" {
+  count           = var.api_task_definition == "set-when-created" ? 0 : 1
+  task_definition = var.api_task_definition
+}
+
 resource "aws_ecs_service" "api" {
   name             = local.api_name
   cluster          = aws_ecs_cluster.main.id
-  task_definition  = aws_ecs_task_definition.api.arn
+  task_definition  = var.api_task_definition
   launch_type      = "FARGATE"
   platform_version = "1.4.0"
   propagate_tags   = "SERVICE"
   desired_count    = 1
 
-  # A release is finished only when the new version runs.
+  # A new service counts as created only when its version runs.
   wait_for_steady_state             = true
   health_check_grace_period_seconds = 30
 
@@ -137,6 +145,22 @@ resource "aws_ecs_service" "api" {
     target_group_arn = aws_lb_target_group.api.arn
     container_name   = local.api_container
     container_port   = local.api_port
+  }
+
+  lifecycle {
+    # Releases choose the version, not Terraform.
+    ignore_changes = [task_definition]
+
+    precondition {
+      condition     = alltrue([for version in data.aws_ecs_task_definition.first : version.status == "ACTIVE"])
+      error_message = "The version in api_task_definition is not active on AWS."
+    }
+
+    # Holds in the plan too, so a service is never replaced without a version to start.
+    postcondition {
+      condition     = can(regex("(^|:task-definition/)${local.api_name}:[1-9][0-9]*$", self.task_definition))
+      error_message = "A new service needs a version: set api_task_definition, such as ${local.api_name}:12."
+    }
   }
 
   depends_on = [
