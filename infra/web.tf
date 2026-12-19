@@ -126,7 +126,7 @@ resource "aws_cloudfront_distribution" "web" {
     origin_access_control_id = aws_cloudfront_origin_access_control.web.id
   }
 
-  # While the API is off its name never answers, so CloudFront gives up after one short attempt.
+  # One short attempt, so a page learns quickly when the API cannot be reached.
   origin {
     origin_id           = "api"
     domain_name         = local.api_host

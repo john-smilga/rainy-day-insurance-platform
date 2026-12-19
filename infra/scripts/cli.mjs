@@ -1,24 +1,21 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { push, turnOff, turnOn } from "./api.mjs";
+import { push } from "./api.mjs";
 import { deployWeb } from "./web.mjs";
 
 const VARIABLES = "infra/terraform.tfvars";
-const COMMANDS = { push, on: turnOn, off: turnOff, web: deployWeb };
+const COMMANDS = { push, web: deployWeb };
 
-/**
- * Runs a program and returns what it printed. With `show`, its output goes to the terminal instead.
- * With `interactive`, the program also reads from the terminal, so it can ask a question.
- */
-function run(program, args, { input, show = false, interactive = false, timeoutMs = 60_000 } = {}) {
-  const out = show || interactive ? "inherit" : "pipe";
+/** Runs a program and returns what it printed. With `show`, its output goes to the terminal instead. */
+function run(program, args, { input, show = false, timeoutMs = 60_000 } = {}) {
+  const out = show ? "inherit" : "pipe";
   const result = spawnSync(program, args, {
     input,
     timeout: timeoutMs,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
-    stdio: [interactive ? "inherit" : "pipe", out, out],
+    stdio: ["pipe", out, out],
   });
   if (result.error?.code === "ETIMEDOUT") throw new Error(`${program} ${args[0]} took too long.`);
   if (result.error) throw new Error(`${program} could not be started: ${result.error.message}`);
@@ -30,14 +27,13 @@ function run(program, args, { input, show = false, interactive = false, timeoutM
 
 const command = COMMANDS[process.argv[2]];
 if (!command) {
-  console.error("Usage: node infra/scripts/cli.mjs push|on|off|web [--yes]");
+  console.error("Usage: node infra/scripts/cli.mjs push|web");
   process.exit(1);
 }
 
 try {
   await command({
     run,
-    yes: process.argv.includes("--yes"),
     fetch,
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

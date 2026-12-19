@@ -109,25 +109,6 @@ resource "aws_ecs_task_definition" "api" {
   }])
 }
 
-# Where the load balancer sends requests. ECS adds and removes the container's address itself.
-resource "aws_lb_target_group" "api" {
-  name                 = local.api_name
-  target_type          = "ip"
-  protocol             = "HTTP"
-  port                 = local.api_port
-  vpc_id               = aws_vpc.main.id
-  deregistration_delay = 30
-
-  health_check {
-    path                = "/health"
-    matcher             = "200"
-    interval            = 15
-    timeout             = 5
-    healthy_threshold   = 2
-    unhealthy_threshold = 3
-  }
-}
-
 resource "aws_ecs_service" "api" {
   name             = local.api_name
   cluster          = aws_ecs_cluster.main.id
@@ -135,7 +116,11 @@ resource "aws_ecs_service" "api" {
   launch_type      = "FARGATE"
   platform_version = "1.4.0"
   propagate_tags   = "SERVICE"
-  desired_count    = 0
+  desired_count    = 1
+
+  # A release is finished only when the new version runs.
+  wait_for_steady_state             = true
+  health_check_grace_period_seconds = 30
 
   network_configuration {
     subnets          = [aws_subnet.public.id]
@@ -148,13 +133,15 @@ resource "aws_ecs_service" "api" {
     rollback = true
   }
 
-  # These belong to `pnpm api:on` and `pnpm api:off`.
-  lifecycle {
-    ignore_changes = [desired_count, load_balancer, health_check_grace_period_seconds]
+  load_balancer {
+    target_group_arn = aws_lb_target_group.api.arn
+    container_name   = local.api_container
+    container_port   = local.api_port
   }
 
   depends_on = [
     aws_iam_role_policy.execution,
+    aws_lb_listener.https,
     aws_route.internet,
     aws_route_table_association.public,
     aws_vpc_security_group_egress_rule.https,

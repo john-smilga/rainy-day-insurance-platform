@@ -2,19 +2,15 @@ resource "aws_route53_zone" "main" {
   name = local.domain
 }
 
-# What the API's name returns while the load balancer is off: a reserved address that never answers.
-# The record in infra/load-balancer has a higher weight and takes over while it exists.
-# Without this one, resolvers would remember for up to 15 minutes that the name does not exist.
-resource "aws_route53_record" "api_off" {
-  zone_id        = aws_route53_zone.main.zone_id
-  name           = local.api_host
-  type           = "A"
-  ttl            = 60
-  records        = ["192.0.2.1"]
-  set_identifier = "off"
+resource "aws_route53_record" "api" {
+  zone_id = aws_route53_zone.main.zone_id
+  name    = local.api_host
+  type    = "A"
 
-  weighted_routing_policy {
-    weight = 0
+  alias {
+    name                   = aws_lb.api.dns_name
+    zone_id                = aws_lb.api.zone_id
+    evaluate_target_health = false
   }
 }
 

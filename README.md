@@ -59,7 +59,6 @@ flowchart TB
 apps/
   api/            Express server
   web/            React app
-infra/            Terraform: network, API, web app, DNS
-  load-balancer/  Terraform: load balancer
+infra/            Terraform: network, API, load balancer, web app, DNS
   scripts/        Release scripts
 ```
