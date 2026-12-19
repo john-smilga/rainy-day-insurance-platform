@@ -7,7 +7,7 @@
     "dev": "turbo run dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test && node --test \"infra/scripts/*.test.mjs\"",
+    "test": "turbo run test && node --test \"infra/scripts/*.test.mjs\" \".claude/hooks/*.test.mjs\"",
     "docker:build:api": "docker build -f apps/api/Dockerfile -t rainy-day-api .",
     "docker:run:api": "docker run --rm --name rainy-day-api -p 127.0.0.1:4000:4000 rainy-day-api",
     "api:push": "node infra/scripts/cli.mjs push",

@@ -39,10 +39,10 @@ One piece of work goes through these steps, in order:
 2. The code is read first. Then questions are asked, one at a time.
 3. One plan file is written in `docs/01-plans`.
 4. Every open question in it is settled with the user.
-5. The user is asked once: "Send this plan to Codex for review?" On yes, Codex reviews it and the accepted points go into the same file, round after round, until Codex agrees (`codex-plan-review` skill).
+5. Codex reviews the plan, always and without asking the user first. The accepted points go into the same file, round after round, until Codex agrees (`codex-plan-review` skill).
 6. The agreed plan is attached to its todo. Nothing is built yet.
 7. The user picks the todo up. The work is built on a short branch.
-8. The checks run, Codex reviews the diff if the user wants it, then commit, push and pull request (`my-commit` skill).
+8. The checks run, Codex reviews the diff, always and without asking the user first, then commit, push and pull request (`my-commit` skill).
 
 Small fixes the user asks for directly can skip the plan.
 
@@ -54,7 +54,7 @@ Nothing below happens without a yes from the user for that exact action:
 - Anything that costs money to leave running. Say the rough monthly cost before asking.
 - Installing software on the machine.
 - Pushing, opening or merging a pull request, or rewriting git history.
-- Sending anything to another person or service. Messages are drafted; the user sends them.
+- Sending anything to another person or service. Messages are drafted; the user sends them. The one exception is the required Codex review of a plan or a diff, which runs without asking.
 
 Reading is free: `terraform plan`, `aws ... describe-*` and `list-*`, `git status`. The lock file a plan puts in the state bucket for a few seconds is part of it.
 

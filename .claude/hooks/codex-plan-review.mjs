@@ -1,18 +1,16 @@
 #!/usr/bin/env node
-// PreToolUse hook for ExitPlanMode: a plan leaves plan mode only after the user
-// was asked about a Codex review, and, on a yes, after Codex has reviewed it.
+// PreToolUse hook for ExitPlanMode: a plan leaves plan mode only after Codex
+// has reviewed it. The review runs without asking the user.
 //
-// The plan text carries one of three marker lines:
-//   requested  - the user said yes: run the review now
-//   declined   - the user said no: let the plan through
+// The plan text can carry one of two marker lines:
 //   completed  - a review ran and its points are folded in: let the plan through
-// A plan with no marker is sent back with the question to ask the user.
+//   declined   - the user said, unasked, to skip it for this plan: let it through
+// A plan with neither marker is reviewed now, once its open questions are settled.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
-const REQUESTED = 'Codex plan review: requested';
 const DECLINED = 'Codex plan review: declined by user';
 const COMPLETED = 'Codex plan review: completed';
 const MAX_REASON_CHARS = 50_000;
@@ -53,6 +51,22 @@ function findCodex() {
   return places.find((place) => place && existsSync(place));
 }
 
+/** Whether the "Open questions" section, with its subheadings, holds anything but "None". */
+function hasOpenQuestions(text) {
+  let sectionLevel = 0;
+  for (const line of text.split('\n')) {
+    const heading = /^(#+)\s+(.*)/.exec(line);
+    if (heading && (sectionLevel === 0 || heading[1].length <= sectionLevel)) {
+      sectionLevel = /^open questions\b/i.test(heading[2]) ? heading[1].length : 0;
+    } else if (sectionLevel > 0) {
+      // A subheading may only name a part of the project; a question in it is still open.
+      const open = heading ? line.includes('?') : line.trim() !== '' && !/^[-*\s]*none\.?\s*$/i.test(line);
+      if (open) return true;
+    }
+  }
+  return false;
+}
+
 let event = {};
 try {
   const raw = (await readStdin()).trim();
@@ -71,15 +85,9 @@ if (!plan || plan.includes(COMPLETED) || plan.includes(DECLINED)) {
   process.exit(0);
 }
 
-if (!plan.includes(REQUESTED)) {
+if (hasOpenQuestions(plan)) {
   deny(
-    [
-      'Before leaving plan mode, ask the user one yes/no question and wait: "Send this plan to Codex for review?"',
-      'Ask it on its own, with no other question in the same message. Never answer it yourself.',
-      'Ask it only when every open question in the plan has been answered by the user. If one is still open, settle it first.',
-      `On yes: submit the same plan again with this exact line added, and the review runs: ${REQUESTED}`,
-      `On no: submit the same plan again with this exact line added: ${DECLINED}`,
-    ].join('\n'),
+    'The plan still has open questions. Settle each one with the user, one at a time, write "None." under "Open questions", and submit the plan again. Codex reviews it then.',
   );
 }
 
@@ -87,7 +95,7 @@ const codex = findCodex();
 if (!codex) {
   deny(
     [
-      'A Codex review was requested, but the Codex CLI was not found.',
+      'Every plan needs a Codex review, but the Codex CLI was not found.',
       'Tell the user. Codex must be installed (npm install -g @openai/codex) or CODEX_CLI set to its path before this plan is built.',
     ].join('\n'),
   );
@@ -138,13 +146,13 @@ if (run.status !== 0) {
 
 const review = run.stdout.trim();
 if (!review) {
-  deny('Codex plan review returned nothing. Ask the user whether to go on without it.');
+  deny('Codex plan review returned nothing. Tell the user and stop. Submit the plan again to repeat the review.');
 }
 
 deny(
   [
     'Codex reviewed the plan. Stay in plan mode. There is one plan: fold the accepted points into it in place, tell the user which points you left out and why, and add a "Review log" line for this round.',
-    `If the review found a design problem, fix the plan and submit it again with the line "${REQUESTED}" for another round.`,
+    'If the review found a design problem, fix the plan and submit it again for another round.',
     `If it found only build details, fold them in and submit the plan again with this exact line so the hook lets it through: ${COMPLETED}`,
     'Never offer two plans to choose from and never write a second plan file. Build nothing until the user approves the one plan.',
     '',
