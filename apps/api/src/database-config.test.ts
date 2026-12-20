@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readDatabaseConfig } from "./database-config.js";
+import { readDatabaseConfig, readMainDatabaseConfig } from "./database-config.js";
 
 const AWS = {
   DATABASE_HOST: "made-up.example.com",
@@ -23,7 +23,20 @@ describe("readDatabaseConfig", () => {
 
   it("uses the Docker database on a computer when nothing is set", () => {
     const config = readDatabaseConfig({});
-    expect(config).toEqual({ ...LOCAL, host: "127.0.0.1", port: 5433, user: "rainy_day", password: "rainy_day" });
+    expect(config).toEqual({ ...LOCAL, host: "127.0.0.1", port: 5433, user: "rainy_day_api", password: "rainy_day_api" });
+  });
+
+  it("gives migrations the same database with the main user", () => {
+    expect(readMainDatabaseConfig({})).toEqual({ ...LOCAL, host: "127.0.0.1", port: 5433, user: "rainy_day", password: "rainy_day" });
+    const MAIN = { MAIN_DATABASE_USER: "made_up_main", MAIN_DATABASE_SECRET_ARN: `${AWS.DATABASE_SECRET_ARN}-main` };
+    expect(readMainDatabaseConfig({ ...AWS, ...MAIN, ...FARGATE })).toEqual({
+      kind: "aws",
+      host: AWS.DATABASE_HOST,
+      database: AWS.DATABASE_NAME,
+      user: "made_up_main",
+      secretArn: MAIN.MAIN_DATABASE_SECRET_ARN,
+    });
+    expect(() => readMainDatabaseConfig({ ...AWS, ...FARGATE })).toThrow("DATABASE_USER is missing");
   });
 
   it.each([

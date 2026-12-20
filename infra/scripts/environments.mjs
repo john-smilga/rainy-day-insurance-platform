@@ -30,4 +30,5 @@ export const namesOf = ({ service }) => ({
   template: `${service}-template`,
   executionRole: `${service}-execution`,
   taskRole: `${service}-task`,
+  migrateRole: `${service}-migrate`,
 });

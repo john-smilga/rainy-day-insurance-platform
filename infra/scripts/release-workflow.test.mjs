@@ -23,7 +23,7 @@ const RELEASES = [
     roles: { staging: "rainy-day-api-staging-release", production: "rainy-day-api-release" },
     command: "release",
     // The checks of the site use a part of web.mjs.
-    paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs", "infra/scripts/web.mjs"],
+    paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs", "infra/scripts/run-once.mjs", "infra/scripts/web.mjs"],
     passedOn: ["commit", "attempt", "template"],
     siteTest: { SITE: "staging" },
   },

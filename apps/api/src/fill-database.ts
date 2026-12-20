@@ -5,35 +5,6 @@ export type Query = (sql: string, values?: unknown[]) => Promise<{ rows: unknown
 /** How many rows go to the database at once. */
 const BATCH = 1_000;
 
-// A claim names its tenant too, and the database checks that it is the tenant of the policy.
-const TABLES = `
-  CREATE TABLE IF NOT EXISTS tenants (
-    id integer PRIMARY KEY,
-    name text NOT NULL UNIQUE
-  );
-  CREATE TABLE IF NOT EXISTS policies (
-    id integer PRIMARY KEY,
-    tenant_id integer NOT NULL REFERENCES tenants (id),
-    policy_number text NOT NULL UNIQUE,
-    product text NOT NULL CHECK (product IN ('home', 'auto', 'travel', 'pet')),
-    holder_name text NOT NULL,
-    monthly_premium_cents integer NOT NULL CHECK (monthly_premium_cents > 0),
-    starts_on date NOT NULL,
-    UNIQUE (tenant_id, id)
-  );
-  CREATE TABLE IF NOT EXISTS claims (
-    id integer PRIMARY KEY,
-    tenant_id integer NOT NULL,
-    policy_id integer NOT NULL,
-    status text NOT NULL CHECK (status IN ('open', 'in review', 'approved', 'rejected')),
-    description text NOT NULL,
-    amount_cents integer NOT NULL CHECK (amount_cents > 0),
-    reported_on date NOT NULL,
-    FOREIGN KEY (tenant_id, policy_id) REFERENCES policies (tenant_id, id)
-  );
-  CREATE INDEX IF NOT EXISTS claims_policy ON claims (tenant_id, policy_id);
-`;
-
 /** Table and column names come only from this file. The rows travel as one JSON value. */
 async function insert(query: Query, table: string, columns: Record<string, string>, rows: object[]): Promise<void> {
   const names = Object.keys(columns).join(", ");
@@ -52,13 +23,13 @@ export interface Counts {
   claims: number;
 }
 
-/** Makes the three tables when they are missing, empties them and fills them. All or nothing. */
+/** Empties the three tables and fills them. All or nothing. */
 export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
   const counts: Counts = { tenants: size.tenants, policies: 0, claims: 0 };
   await query("BEGIN");
   try {
-    await query(TABLES);
-    await query("TRUNCATE claims, policies, tenants");
+    // Not TRUNCATE, which the user of the API may not do.
+    for (const table of ["claims", "policies", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
     await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
     for (const tenant of tenants) {

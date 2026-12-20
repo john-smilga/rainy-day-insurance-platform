@@ -15,6 +15,7 @@ test("fills the three tables in one go and counts the rows", async () => {
   const { done, query } = fakeDatabase();
   expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, policies: 60, claims: 20 });
   expect(done[0]).toBe("BEGIN");
+  expect(done.slice(1, 4)).toEqual(["DELETE FROM claims", "DELETE FROM policies", "DELETE FROM tenants"]);
   expect(done.at(-1)).toBe("COMMIT");
   expect(new Set(done.filter((sql) => sql.startsWith("INSERT")))).toEqual(
     new Set(["INSERT INTO tenants", "INSERT INTO policies", "INSERT INTO claims"]),

@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { PublicError, REGION, currentCommit, refuseUncommitted, waitFor } from "./common.mjs";
 import { ENVIRONMENTS, inEnvironment, namesOf } from "./environments.mjs";
 import { checkHistory, checkNewest, checkPromotion } from "./promotion.mjs";
+import { migrateDatabase } from "./run-once.mjs";
 
 const CLUSTER = "rainy-day";
 const REPOSITORY = "rainy-day-api";
@@ -488,6 +489,8 @@ async function releaseToService(io, commit) {
   } else {
     target = register(io, version);
     io.log(`Registered ${versionName(io, target)} with image ${tag}.`);
+    // Before the new API starts. The old one keeps running, so a migration only adds things.
+    await migrateDatabase(io, io.env.name, target);
     if (!sameDeployment(service, describeService(io))) {
       throw new PublicError(`The service changed meanwhile, so ${versionName(io, target)} was not started.`);
     }

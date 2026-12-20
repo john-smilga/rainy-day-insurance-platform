@@ -33,7 +33,7 @@ function fakeAws({ args, arn, repo, images, state, save, write }) {
   }));
   switch (args[1]) {
     case "describe-services":
-      return { services: [{ status: "ACTIVE", taskDefinition: name(state.running), deployments }] };
+      return { services: [{ status: "ACTIVE", taskDefinition: name(state.running), networkConfiguration: {}, deployments }] };
     case "describe-repositories":
       return { repositories: [{ repositoryUri: repo }] };
     case "describe-images": {
@@ -81,7 +81,10 @@ function fakeAws({ args, arn, repo, images, state, save, write }) {
       return { serviceRevisions: state.worked.map((number) => ({ serviceRevisionArn: `r-${number}`, taskDefinition: name(number) })) };
     case "list-tasks":
       return { taskArns: ["task"] };
+    case "run-task":
+      return { tasks: [{ taskArn: "migration" }] };
     case "describe-tasks":
+      if (after("--tasks") === "migration") return { tasks: [{ lastStatus: "STOPPED", containers: [{ exitCode: 0 }] }] };
       return {
         tasks: [
           {

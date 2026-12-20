@@ -21,6 +21,16 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_secretsmanager_secret.api_database["production"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.api_database["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-staging" }
+    override_during = plan
+  }
+  override_resource {
     target = aws_db_instance.main["production"]
     values = {
       address            = "production.example.com"
@@ -66,8 +76,10 @@ run "the_api_gets_the_production_database_and_no_password" {
       { name = "PORT", value = "4000" },
       { name = "DATABASE_HOST", value = "production.example.com" },
       { name = "DATABASE_NAME", value = "rainy_day" },
-      { name = "DATABASE_USER", value = "rainy_day_admin" },
-      { name = "DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production" },
+      { name = "DATABASE_USER", value = "rainy_day_api" },
+      { name = "DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-production" },
+      { name = "MAIN_DATABASE_USER", value = "rainy_day_admin" },
+      { name = "MAIN_DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production" },
     ]
     error_message = "The container must get where the database is, and only where its password is kept."
   }

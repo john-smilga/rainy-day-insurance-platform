@@ -16,6 +16,7 @@ on:
       - infra/scripts/common.mjs
       - infra/scripts/environments.mjs
       - infra/scripts/promotion.mjs
+      - infra/scripts/run-once.mjs
       - infra/scripts/site.mjs
       - infra/scripts/web.mjs
       - tests/site.test.mjs

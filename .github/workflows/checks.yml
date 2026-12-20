@@ -21,6 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The commit before this one is the newest main.
+          fetch-depth: 2
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -32,6 +34,15 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: Every change of the tables has its migration
+        run: |
+          # Drizzle also ends without an error when it could not compare the tables, so its answer counts.
+          pnpm db:generate | tee generated.log
+          grep -q "No schema changes" generated.log
+          rm generated.log
+          test -z "$(git status --porcelain)"
+      - name: A migration on main stays as it is
+        run: test -z "$(git diff --name-only --diff-filter=a HEAD^1 HEAD -- 'apps/api/migrations/*.sql')"
 
   terraform:
     name: Terraform
@@ -93,10 +104,16 @@ jobs:
           docker compose create database
           docker run --detach --read-only --name api --network rainy-day \
             --env DATABASE_IN_DOCKER=true \
-            --env DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check
+            --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day rainy-day-api:check
           wait_for /health 200 "$healthy"
           wait_for /api/health/database 503 '^\{"status":"unavailable"\}$'
           docker compose up --detach --wait database
+          # The second run has nothing to do.
+          for _ in 1 2; do
+            docker run --rm --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day \
+              --env MAIN_DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check node dist/migrate.js
+          done
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
           wait_for /health 200 "$healthy"
 
@@ -104,7 +121,7 @@ jobs:
           docker rm --force api
           docker run --detach --read-only --name api --network rainy-day --env ENVIRONMENT_NAME=staging \
             --env DATABASE_IN_DOCKER=true \
-            --env DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check
+            --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day rainy-day-api:check
           wait_for /health 200 "$healthy"
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
       - name: Fill the database twice with the same data
@@ -123,6 +140,13 @@ jobs:
               process.exit(policies === 500 && latestClaims.length === 10 ? 0 : 1);
             }).catch(() => process.exit(1));
           '
+      - name: The user of the API cannot change tables
+        run: |
+          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }
+          as_api 'SELECT count(*) FROM claims'
+          for change in 'CREATE TABLE made_up (id integer)' 'DROP TABLE claims' 'ALTER TABLE claims ADD made_up integer'; do
+            if as_api "$change"; then echo "It could: $change" >&2; exit 1; fi
+          done
       - name: Read the certificates of RDS inside the image
         run: |
           docker exec api node -e '

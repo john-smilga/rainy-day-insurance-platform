@@ -70,6 +70,11 @@ locals {
     },
   ] }
 
+  container_tags = { for name in keys(local.environments) : name => merge(
+    { Project = local.project },
+    { for copy in [name] : "Environment" => copy if contains(keys(local.copies), copy) },
+  ) }
+
   # What only production needs: which versions worked, to see whether someone went back.
   read_history = [
     {
@@ -200,6 +205,38 @@ resource "aws_iam_role_policy" "release" {
           Action    = "ecs:TagResource"
           Resource  = local.api_family[each.key]
           Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
+        },
+        {
+          # One container of the new version that brings the tables up to date before the service gets it.
+          Sid      = "RunMigration"
+          Effect   = "Allow"
+          Action   = "ecs:RunTask"
+          Resource = local.api_family[each.key]
+          Condition = {
+            ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn }
+            Null      = { "ecs:capacity-provider" = "true" }
+            # The tags by which this role may read the container afterwards.
+            StringEquals                = { for key, value in local.container_tags[each.key] : "aws:RequestTag/${key}" => value }
+            "ForAllValues:StringEquals" = { "aws:TagKeys" = keys(local.container_tags[each.key]) }
+            StringEqualsIfExists = {
+              "ecs:enable-ebs-volumes"     = "false"
+              "ecs:enable-execute-command" = "false"
+            }
+          }
+        },
+        {
+          Sid       = "TagMigrationWhileStarting"
+          Effect    = "Allow"
+          Action    = "ecs:TagResource"
+          Resource  = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
+          Condition = { StringEquals = { "ecs:CreateAction" = "RunTask" } }
+        },
+        {
+          Sid       = "HandOverMigrationRole"
+          Effect    = "Allow"
+          Action    = "iam:PassRole"
+          Resource  = aws_iam_role.migrate[each.key].arn
+          Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
         },
       ],
     )

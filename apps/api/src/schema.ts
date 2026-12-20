@@ -1,0 +1,49 @@
+// The tables. After a change here, "pnpm db:generate" writes the next file in migrations.
+
+import { sql } from "drizzle-orm";
+import { check, date, foreignKey, index, integer, pgTable, text, unique } from "drizzle-orm/pg-core";
+
+export const tenants = pgTable("tenants", {
+  id: integer().primaryKey(),
+  name: text().notNull().unique(),
+});
+
+export const policies = pgTable(
+  "policies",
+  {
+    id: integer().primaryKey(),
+    tenantId: integer("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    policyNumber: text("policy_number").notNull().unique(),
+    product: text().notNull(),
+    holderName: text("holder_name").notNull(),
+    monthlyPremiumCents: integer("monthly_premium_cents").notNull(),
+    startsOn: date("starts_on").notNull(),
+  },
+  (table) => [
+    unique("policies_tenant_id_id").on(table.tenantId, table.id),
+    check("policies_product", sql`${table.product} IN ('home', 'auto', 'travel', 'pet')`),
+    check("policies_monthly_premium_cents", sql`${table.monthlyPremiumCents} > 0`),
+  ],
+);
+
+export const claims = pgTable(
+  "claims",
+  {
+    id: integer().primaryKey(),
+    tenantId: integer("tenant_id").notNull(),
+    policyId: integer("policy_id").notNull(),
+    status: text().notNull(),
+    description: text().notNull(),
+    amountCents: integer("amount_cents").notNull(),
+    reportedOn: date("reported_on").notNull(),
+  },
+  (table) => [
+    // A claim names its tenant too, and the database checks that it is the tenant of the policy.
+    foreignKey({ name: "claims_policy", columns: [table.tenantId, table.policyId], foreignColumns: [policies.tenantId, policies.id] }),
+    index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
+    check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
+    check("claims_amount_cents", sql`${table.amountCents} > 0`),
+  ],
+);

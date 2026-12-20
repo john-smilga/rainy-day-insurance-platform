@@ -87,7 +87,32 @@ resource "aws_iam_role_policy" "api" {
     Statement = [{
       Effect    = "Allow"
       Action    = "secretsmanager:GetSecretValue"
-      Resource  = aws_db_instance.main[each.key].master_user_secret[0].secret_arn
+      Resource  = aws_secretsmanager_secret.api_database[each.key].arn
+      Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
+    }]
+  })
+}
+
+# Used by the container that brings the tables up to date before a new version starts. Only it gets the main user.
+resource "aws_iam_role" "migrate" {
+  for_each = local.environments
+
+  name               = "${each.value.api_name}-migrate"
+  assume_role_policy = aws_iam_role.execution[each.key].assume_role_policy
+}
+
+resource "aws_iam_role_policy" "migrate" {
+  for_each = local.environments
+
+  name = "read-both-database-passwords"
+  role = aws_iam_role.migrate[each.key].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = [aws_db_instance.main[each.key].master_user_secret[0].secret_arn, aws_secretsmanager_secret.api_database[each.key].arn]
       Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
     }]
   })
@@ -124,13 +149,15 @@ resource "aws_ecs_task_definition" "api" {
     essential              = true
     readonlyRootFilesystem = true
 
-    # None of these is secret. The API reads the password itself, see the role above.
+    # None of these is secret. The API reads its password itself and has no right to read the one of the main user.
     environment = concat([
       { name = "PORT", value = tostring(local.api_port) },
       { name = "DATABASE_HOST", value = aws_db_instance.main[each.key].address },
       { name = "DATABASE_NAME", value = aws_db_instance.main[each.key].db_name },
-      { name = "DATABASE_USER", value = aws_db_instance.main[each.key].username },
-      { name = "DATABASE_SECRET_ARN", value = aws_db_instance.main[each.key].master_user_secret[0].secret_arn },
+      { name = "DATABASE_USER", value = "rainy_day_api" },
+      { name = "DATABASE_SECRET_ARN", value = aws_secretsmanager_secret.api_database[each.key].arn },
+      { name = "MAIN_DATABASE_USER", value = aws_db_instance.main[each.key].username },
+      { name = "MAIN_DATABASE_SECRET_ARN", value = aws_db_instance.main[each.key].master_user_secret[0].secret_arn },
       ], [
       # The API names a copy in its answers.
       for name in [each.key] : { name = "ENVIRONMENT_NAME", value = name } if contains(keys(local.copies), name)

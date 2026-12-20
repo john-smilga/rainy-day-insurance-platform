@@ -56,7 +56,8 @@ The two environments share the AWS account, the image store, the domain and the 
 - The container accepts traffic from the load balancer's security group and from nothing else.
 - The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs and read the database password. Traffic to the database stays inside the network.
 - Production and staging each have a PostgreSQL database on RDS. They are encrypted and have subnets of their own without a route to the internet. Each accepts connections only from the API of its own environment.
-- No person and no file holds a database password. RDS makes it, keeps it in Secrets Manager and changes it every week. Each API has a role that may read only the current password of its own database, and asks for it whenever it opens a connection. It checks the certificate of the database server.
+- Each database has two users. The main one may change tables, and only the short-lived container that runs the migrations signs in with it. The API has a user that can read and write rows and nothing else.
+- No person and no file holds a database password. Secrets Manager keeps both, and RDS changes the one of the main user every week. The role of the API may read only the password of its own user, and asks for it whenever it opens a connection. It checks the certificate of the database server.
 - `/health` says whether the API is alive, and `/api/health/database` whether it reaches its database. Only the first one decides whether a container is replaced, because a new container would not repair a database.
 - The staging API names its environment in every answer, so a test notices if the staging site ever reaches the wrong API. Staging asks search engines not to list it.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
@@ -88,7 +89,9 @@ flowchart TB
   image --> ecr[(ECR)]
   template["Template from Terraform"] --> version[New task definition]
   ecr --> version
-  version --> ecs[ECS service]
+  version --> migration["Migrations, in a container of their own"]
+  migration -->|done| ecs[ECS service]
+  migration -->|failed| back
   ecs --> check{"Healthy?"}
   check -->|yes| live[New version takes over]
   check -->|no| back[Previous version stays]
@@ -106,6 +109,7 @@ flowchart TB
 - Production starts the image that staging has tested. Its role cannot upload one.
 - Older code never replaces newer code. Production refuses a commit that does not contain the live one, also when an approval comes late or an old run is started again.
 - Terraform keeps a template of the container's settings. A release copies it and fills in the image, so Terraform and the releases never compete over which version runs.
+- The tables are described in TypeScript, and Drizzle writes a numbered SQL file for every change. A release runs the missing files with the new image, all in one transaction, before the new API starts. The old API still runs then, so a migration adds things and removes nothing that it reads. First staging, then production.
 - API images are tagged with the commit and cannot be overwritten. ECS replaces the running version only once the new one is healthy, and goes back by itself if it is not.
 - One command puts an earlier API version back live from its stored image, without a build. It picks the last version that worked from the history ECS keeps. After that, merges stop releasing the API to production until someone starts a release by hand, so the bad version cannot return by accident. The rollback has its own role, which can upload and register nothing.
 - Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets. A release can add assets but never replace one, and on production it replaces the page only if it is still the one it compared.
@@ -119,14 +123,14 @@ flowchart LR
   up([Build]) --> databases[Networks and databases]
   databases --> versions[API image and its versions]
   versions --> services["Load balancers, containers, CloudFront, DNS"]
-  services --> data[Made-up data]
+  services --> data["Tables and made-up data"]
   data --> web[Web app]
   web --> checks[Checks of both sites]
   checks --> down([Destroy])
 ```
 
 - Three things outlive it, kept in a Terraform folder of their own: the state, the zone of the domain with its name servers, and the images of the API.
-- The databases cannot be reached from outside. For a moment, one more container from the API's own image runs in the private network and fills three tables: insurance companies, their policies and the claims. The same script fills the local database.
+- The databases cannot be reached from outside. For a moment, one more container from the API's own image runs in the private network. The first time it makes three tables with the migrations, the second time it fills them: insurance companies, their policies and the claims. The same scripts work on the local database.
 
 ## What a pull request goes through
 
@@ -145,13 +149,13 @@ flowchart TB
 ```
 
 - The checks have no access to AWS. The Terraform tests run against a mocked provider.
-- The API image is built and started on ARM, like the container on AWS. It first runs without a database and then has to reach a real PostgreSQL.
+- The API image is built and started on ARM, like the container on AWS. It first runs without a database. Then it runs its migrations twice on a real PostgreSQL, and has to reach it as the user that cannot change tables.
 
 ## Tech
 
 - Web: React 19, Vite, Tailwind CSS v4
 - API: Node 22, Express 5
-- Database: PostgreSQL 18 on RDS, and in Docker for local development
+- Database: PostgreSQL 18 on RDS, and in Docker for local development, with Drizzle for the tables and migrations
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch
 - Linting: ESLint with typescript-eslint and the React hooks rules

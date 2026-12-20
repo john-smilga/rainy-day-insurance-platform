@@ -70,6 +70,26 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_secretsmanager_secret.api_database["production"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.api_database["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.migrate["production"]
+    values          = { arn = "arn:aws:iam::000000000000:role/migrate" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.migrate["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/staging-migrate" }
+    override_during = plan
+  }
+  override_resource {
     target = aws_db_instance.main["production"]
     values = {
       address            = "production.example.com"
@@ -148,6 +168,9 @@ run "production_starts_images_and_uploads_none" {
       ReadImages                 = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
       RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
       TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
+      RunMigration               = ["Allow", "ecs:RunTask", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
+      TagMigrationWhileStarting  = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      HandOverMigrationRole      = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/migrate"]
       HandOverRoles              = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/execution", "arn:aws:iam::000000000000:role/api"]]
       ReadService                = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
@@ -174,8 +197,17 @@ run "production_starts_images_and_uploads_none" {
         NumericEquals               = { "ecs:task-cpu" = "256", "ecs:task-memory" = "512" }
       })
       TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
-      HandOverRoles              = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
-      ReadService                = "null"
+      RunMigration = jsonencode({
+        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["Project"] }
+        StringEquals                = { "aws:RequestTag/Project" = "rainy-day-insurance-platform" }
+        ArnEquals                   = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        StringEqualsIfExists        = { "ecs:enable-ebs-volumes" = "false", "ecs:enable-execute-command" = "false" }
+      })
+      TagMigrationWhileStarting = jsonencode({ StringEquals = { "ecs:CreateAction" = "RunTask" } })
+      HandOverMigrationRole     = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      HandOverRoles             = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ReadService               = "null"
       RunVersion = jsonencode({
         ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*" }
         "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a", "subnet-private-b"] }
@@ -211,6 +243,9 @@ run "staging_uploads_images_and_never_touches_production" {
       ReadImages                 = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
       RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*"]
       TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*"]
+      RunMigration               = ["Allow", "ecs:RunTask", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*"]
+      TagMigrationWhileStarting  = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      HandOverMigrationRole      = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/staging-migrate"]
       HandOverRoles              = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/staging-execution", "arn:aws:iam::000000000000:role/staging-api"]]
       ReadService                = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api-staging"]
       RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api-staging"]
@@ -236,8 +271,17 @@ run "staging_uploads_images_and_never_touches_production" {
         NumericEquals               = { "ecs:task-cpu" = "256", "ecs:task-memory" = "512" }
       })
       TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
-      HandOverRoles              = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
-      ReadService                = "null"
+      RunMigration = jsonencode({
+        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["Environment", "Project"] }
+        StringEquals                = { "aws:RequestTag/Project" = "rainy-day-insurance-platform", "aws:RequestTag/Environment" = "staging" }
+        ArnEquals                   = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        StringEqualsIfExists        = { "ecs:enable-ebs-volumes" = "false", "ecs:enable-execute-command" = "false" }
+      })
+      TagMigrationWhileStarting = jsonencode({ StringEquals = { "ecs:CreateAction" = "RunTask" } })
+      HandOverMigrationRole     = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      HandOverRoles             = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ReadService               = "null"
       RunVersion = jsonencode({
         ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*" }
         "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a-staging", "subnet-private-b-staging"] }
