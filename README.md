@@ -33,6 +33,7 @@ flowchart TB
   production -->|numbers| alarms
   alarms --> mail[Alerts by mail, SNS]
   nat --> secrets[Secrets Manager]
+  nat -->|"passwords and tokens"| cognito[Cognito user pool]
 ```
 
 The drawing shows production. Staging, at `staging.rainydayplatform.com`, is a copy with everything of its own: CloudFront distribution, bucket, network, NAT gateway, load balancer, container, database, roles and logs. The two networks are not connected.
@@ -58,8 +59,16 @@ The two environments share the AWS account, the image store, the domain and the 
 
 - The bucket is private. Only this CloudFront distribution can read it, with signed requests.
 - The container accepts traffic from the load balancer's security group and from nothing else.
-- The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs and read the database password. Traffic to the database stays inside the network.
+- The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs, read the database password and talk to Cognito. Traffic to the database stays inside the network.
 - Production and staging each have a PostgreSQL database on RDS. They are encrypted and have subnets of their own without a route to the internet. Each accepts connections only from the API of its own environment.
+- People sign in on the site's own sign-in page. It sends the email and password to the API, which asks Cognito with the secret of its app client and keeps nothing of the password. Cognito's own login pages are not used. Each environment has a user pool of its own with two made-up people, whose passwords Terraform makes and keeps in Secrets Manager. Nobody can sign up.
+- The app client allows only a sign-in with a password and a refresh, with no OAuth, and gives the same answer for a wrong password and an unknown person. Its secret is handed to the container by ECS, and only the execution role of that environment may read it.
+- The API keeps the tokens in cookies that scripts in the page cannot read, sent only over HTTPS, so the browser never holds a token. Their names start with `__Host-`, so the browser takes them only from the site itself. Two cookies are readable: when the tokens expire, and a token against cross-site requests that every change except the sign-in sends back in a header.
+- A session counts only with every cookie a sign-in sets. The API checks the access and ID tokens against the keys of the user pool, and both must name the person of the session, so tokens that arrive after a sign-out count for nothing. When they expire, the web app asks for new ones once, however many requests are waiting, and tries them again. A sign-out revokes the refresh token and removes every cookie.
+- Tokens are checked offline, against the keys of the user pool, so a copied cookie stays valid until its access token runs out: at most 15 minutes after the sign-out. Revoking the refresh token at Cognito is best effort: if that call fails, the cookies are still cleared, but a copied refresh token keeps working until it expires.
+- Sign-in tries are limited per email, and Cognito locks an account for a while after repeated wrong passwords.
+- When Cognito cannot be reached, the API says so and the web app offers no sign-in, instead of treating everyone as signed out.
+- On a computer the API signs in through a stand-in for Cognito. It makes tokens of the same shape with a key made at the start, checks them the same way, and knows the same two made-up people. It refuses to start on AWS.
 - Each database has two users. The main one may change tables, and only the short-lived container that runs the migrations signs in with it. The API has a user that can read and write rows and nothing else.
 - No person and no file holds a database password. Secrets Manager keeps both, and RDS changes the one of the main user every week. The role of the API may read only the password of its own user, and asks for it whenever it opens a connection. It checks the certificate of the database server.
 - Every request leaves one line in the logs, as JSON: the pattern of its route, its status, how long it took and an id. The answer carries the same id in `X-Request-Id`, so one request can be found again. Only a health check that went well leaves no line. The address, the query, the headers and the address of the visitor are never written, and of an error only its code.
@@ -184,7 +193,7 @@ flowchart TB
 - Terraform makes what all previews share and what stays. Pulumi, in TypeScript, makes what comes and goes with a pull request: the version of the API, its container and its way through the load balancer. Each preview is a Pulumi stack of its own.
 - Every new commit updates the preview. While its API is stopped, short-lived containers make the database new, run the migrations of the branch and fill it. Then the API starts, the web app is uploaded and the tests of the site run.
 - Previews have their own image store, so production can never start an image from one.
-- They share the database users of staging, because all data there is made up. Pull requests from forks get no preview and no access to AWS.
+- They share the database users of staging, because all data there is made up. They have no sign-in, and their containers start with a role of their own that cannot read the secret of staging's sign-in. Pull requests from forks get no preview and no access to AWS.
 - The removal runs the scripts of `main`. A daily job removes the previews of closed pull requests that are still there. An address without a preview gives an error and never shows staging.
 
 ## Tech
@@ -193,7 +202,8 @@ flowchart TB
 - API: Node 22, Express 5
 - Database: PostgreSQL 18 on RDS, and in Docker for local development, with Drizzle for the tables and migrations
 - Language: TypeScript in strict mode
-- Infrastructure: Terraform, Pulumi for the previews, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch, SNS
+- Infrastructure: Terraform, Pulumi for the previews, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, Cognito, CloudWatch, SNS
+- Sign-in: the app's own page, Cognito through the AWS SDK, tokens checked with aws-jwt-verify
 - Logs: pino, as JSON lines in CloudWatch, with dashboards made by Terraform
 - Linting: ESLint with typescript-eslint and the React hooks rules
 - Checks and releases: GitHub Actions, signed in to AWS with OpenID Connect
@@ -208,7 +218,7 @@ apps/
   web/            React app
 packages/
   eslint-config/  Lint rules for the whole repository
-infra/            Terraform: production and staging, with network, APIs, databases, load balancer, sites, DNS, release roles
+infra/            Terraform: production and staging, with network, APIs, databases, sign-in, load balancer, sites, DNS, release roles
   preview/        Pulumi: the preview of a pull request
   scripts/        Scripts for releases and previews, and for building and destroying everything
   state/          Terraform: what stays, which is the state, the domain's zone and the image store

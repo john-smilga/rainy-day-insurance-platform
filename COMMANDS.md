@@ -37,6 +37,18 @@ pnpm db:start
 
 A local database whose tables are older than the migrations needs this once, because Drizzle does not know its tables.
 
+## Sign in
+
+On a computer there is no Cognito. The sign-in page takes `jordan@example.com` or `riley@example.com`, both with the password `local`. The API offers this only with `NODE_ENV` unset or `development`, and never on AWS.
+
+On staging and production, two made-up people can sign in: `jordan@example.com` and `riley@example.com`. Each environment has its own passwords. This copies the password of one of them to the clipboard without showing it. Change `staging` and `jordan` as needed:
+
+```
+aws secretsmanager get-secret-value --region us-east-1 --query SecretString --output text --secret-id "$(aws secretsmanager list-secrets --region us-east-1 --filters Key=name,Values=rainy-day-sign-in-staging-jordan- --query 'SecretList[0].ARN' --output text)" | pbcopy
+```
+
+A preview has no sign-in.
+
 ## Change the tables
 
 1. Change `apps/api/src/schema.ts`.

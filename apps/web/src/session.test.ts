@@ -1,0 +1,95 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadSession, signIn, signOut } from "./session";
+
+const open = () => new AbortController().signal;
+
+function answerWith(answer: () => Promise<Response>) {
+  const fake = vi.fn((_url: string, _init?: RequestInit) => answer());
+  vi.stubGlobal("fetch", fake);
+  return fake;
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("loadSession", () => {
+  it("knows the person who is signed in", async () => {
+    const fake = answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com" }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example" });
+    expect(fake.mock.calls[0]?.[0]).toBe("/api/v1/auth/me");
+  });
+
+  it("is signed out on 401", async () => {
+    answerWith(async () => Response.json({ status: "signed out" }, { status: 401 }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-out" });
+  });
+
+  it.each([
+    ["404 from an API without sign-in", () => Promise.resolve(new Response("Not found", { status: 404 }))],
+    ["503 while Cognito is out", () => Promise.resolve(Response.json({ status: "unavailable" }, { status: 503 }))],
+    ["a web page with status 200", () => Promise.resolve(new Response("<!doctype html>"))],
+    ["an answer without a name", () => Promise.resolve(Response.json({ name: " " }))],
+    ["a failed network", () => Promise.reject(new TypeError("made-up failure"))],
+  ])("shows nothing for %s", async (_name, answer) => {
+    answerWith(answer);
+    expect(await loadSession(open())).toEqual({ kind: "unavailable" });
+  });
+});
+
+describe("signIn", () => {
+  it("posts the email and password as JSON", async () => {
+    const fake = answerWith(async () => new Response(null, { status: 204 }));
+    expect(await signIn("jordan@example.com", "made-up-password")).toBe("signed-in");
+    const [url, init] = fake.mock.calls[0] ?? [];
+    expect([url, init?.method, init?.body]).toEqual(["/api/v1/auth/sign-in", "POST", '{"email":"jordan@example.com","password":"made-up-password"}']);
+    expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
+  });
+
+  it.each([
+    [401, "wrong"],
+    [400, "wrong"],
+    [429, "too-many"],
+    [503, "unavailable"],
+    [404, "unavailable"],
+  ] as const)("reads %i as %s", async (code, result) => {
+    answerWith(async () => new Response(null, { status: code }));
+    expect(await signIn("jordan@example.com", "made-up-password")).toBe(result);
+  });
+  it("gives up when the connection stalls", async () => {
+    // The time limit has already run out; the made-up network never answers on its own.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => AbortSignal.abort(new DOMException("made-up limit", "TimeoutError")));
+    vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      if (init.signal?.aborted) reject(init.signal.reason);
+      init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    })));
+    try {
+      expect(await signIn("jordan@example.com", "made-up-password")).toBe("unavailable");
+      expect(await signOut()).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("does not count a 200 HTML page after a redirect as signed in", async () => {
+    answerWith(async () => new Response("<html></html>", { status: 200, headers: { "Content-Type": "text/html" } }));
+    expect(await signIn("jordan@example.com", "made-up-password")).toBe("unavailable");
+  });
+});
+
+describe("signOut", () => {
+  it("is done when the API confirms", async () => {
+    const fake = answerWith(async () => new Response(null, { status: 204 }));
+    expect(await signOut()).toBe(true);
+    expect([fake.mock.calls[0]?.[0], fake.mock.calls[0]?.[1]?.method]).toEqual(["/api/v1/auth/sign-out", "POST"]);
+  });
+
+  it.each([
+    ["404 from an older API", async () => new Response("Not found", { status: 404 })],
+    ["a refused CSRF token", async () => new Response(null, { status: 403 })],
+    ["Cognito out", async () => new Response(null, { status: 503 })],
+    ["a 200 HTML page after a redirect", async () => new Response("<html></html>", { status: 200, headers: { "Content-Type": "text/html" } })],
+    ["a failed network", () => Promise.reject(new TypeError("made-up failure"))],
+  ])("fails, and goes nowhere, after %s", async (_name, answer) => {
+    answerWith(answer);
+    expect(await signOut()).toBe(false);
+  });
+});

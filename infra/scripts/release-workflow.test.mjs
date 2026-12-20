@@ -25,7 +25,8 @@ const RELEASES = [
     // The checks of the site use a part of web.mjs.
     paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs", "infra/scripts/run-once.mjs", "infra/scripts/web.mjs"],
     passedOn: ["commit", "attempt", "template"],
-    siteTest: { SITE: "staging" },
+    // Only the API's release asks for the sign-in, so a web release that comes first still passes.
+    siteTest: { SITE: "staging", SIGN_IN: '"true"' },
   },
   {
     key: "web",

@@ -89,7 +89,7 @@ export async function buildEverything(io, { yes = false } = {}, steps = STEPS) {
     if (!(await steps.hasPage(io, name, commit))) await steps.deployWeb(io, name, { withoutStaging: name === "production" });
   }
   for (const name of NAMES) {
-    for (const { name: what, run } of steps.siteChecks(name, io, { commit })) {
+    for (const { name: what, run } of steps.siteChecks(name, io, { commit, signIn: true })) {
       await run();
       io.log(`${name}: ${what}`);
     }

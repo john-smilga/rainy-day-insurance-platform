@@ -38,7 +38,10 @@ function fakeSite(environment, change = () => undefined) {
     [`${site}/assets/runtime-ccc.js`]: { status: 200, body: "runtime()", headers: { ...fileHeaders, "content-type": "text/javascript" } },
     [`${site}/assets/index-bbb.css`]: { status: 200, body: "p{}", headers: { ...fileHeaders, "content-type": "text/css" } },
     [`${site.replace("https", "http")}/`]: { status: 301, headers: { location: `${site}/` } },
+    // A preview has no sign-in.
+    [`${site}/api/v1/auth/me`]: api ? { ...json({ status: "signed out" }, { "cache-control": "no-store" }), status: 401 } : { status: 404, body: PRIVATE },
   };
+  if (api) answers[`${site}/api/v1/auth/sign-in`] = { ...json({ status: "wrong email or password" }, { "cache-control": "no-store" }), status: 401 };
   for (const base of api ? [site, api] : [site]) {
     const headers = { ...label, ...(isCopy && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
     answers[`${base}/health`] = json({ status: "ok", service: "api" }, headers);
@@ -51,9 +54,14 @@ function fakeSite(environment, change = () => undefined) {
     sleep: async (ms) => {
       io.slept += ms;
     },
-    async fetch(url, { redirect }) {
+    async fetch(url, { redirect, method = "GET", body }) {
       assert.equal(redirect, "manual");
       io.asked.add(url);
+      // The only POST: a sign-in with a made-up address and a wrong password.
+      if (method !== "GET") {
+        assert.equal(url, `${site}/api/v1/auth/sign-in`);
+        assert.match(JSON.parse(body).email, /^nobody-[0-9a-f-]{36}@example\.com$/);
+      }
       const answer = change(url, io) ?? answers[url];
       assert.ok(answer, `unexpected address: ${url}`);
       if (answer instanceof Error) throw answer;
@@ -81,7 +89,8 @@ async function failures(environment, change, options) {
 for (const environment of ["staging", "production"]) {
   test(`a right ${environment} passes, and only its own addresses are asked`, async () => {
     const io = fakeSite(environment);
-    for (const { run } of siteChecks(environment, io, { commit: COMMIT })) await run();
+    for (const { run } of siteChecks(environment, io, { commit: COMMIT, signIn: true })) await run();
+    assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/auth/sign-in`));
     assert.equal(io.slept, 0);
     const hosts = new Set([...io.asked].map((url) => new URL(url).host));
     const { site, api } = ENVIRONMENTS[environment];
@@ -173,3 +182,32 @@ test("a site that needs a moment passes", async () => {
   const messages = await failures("staging", (_url, io) => (io.slept < 20_000 ? new Error("not yet") : undefined));
   assert.deepEqual(messages, []);
 });
+
+test("the sign-in is checked only when it is asked for, so a web release before the API's passes", async () => {
+  const io = fakeSite("staging", (url) => (url.includes("/api/v1/auth/") ? { status: 404, body: PRIVATE } : undefined));
+  for (const { run } of siteChecks("staging", io, { commit: COMMIT })) await run();
+  assert.ok(![...io.asked].some((url) => url.includes("/api/v1/auth/")));
+});
+
+test("a preview with a sign-in fails", async () => {
+  const { site } = environmentOf("pr-25");
+  const messages = await failures("pr-25", at(`${site}/api/v1/auth/me`, { ...json({ status: "signed out" }, { "cache-control": "no-store" }), status: 401 }));
+  assert.ok(messages.some((text) => /preview has a sign-in/.test(text)), messages.join("\n"));
+});
+
+{
+  const { site } = ENVIRONMENTS.staging;
+  const signIn = `${site}/api/v1/auth/sign-in`;
+  for (const [name, change, message] of [
+    ["no sign-in", (url) => (url.includes("/api/v1/auth/") ? { status: 404, body: PRIVATE } : undefined), /nobody is signed in/],
+    ["an answer about who is signed in that may be kept", at(`${site}/api/v1/auth/me`, { status: 401, body: "{}" }), /nobody is signed in/],
+    ["Cognito out", at(signIn, { status: 503, body: PRIVATE }), /does not refuse a wrong password/],
+    ["a wrong password that works", at(signIn, { status: 204, headers: [["set-cookie", `__Host-rainy_day_access=${PRIVATE}`]] }), /does not refuse a wrong password/],
+    ["a refusal that still sets a cookie", at(signIn, { status: 401, body: "{}", headers: [["set-cookie", `__Host-rainy_day_csrf=${PRIVATE}`]] }), /does not refuse a wrong password/],
+  ]) {
+    test(`a sign-in with ${name} fails with a short message`, async () => {
+      const messages = await failures("staging", change, { signIn: true });
+      assert.ok(messages.some((text) => message.test(text)), messages.join("\n"));
+    });
+  }
+}

@@ -17,7 +17,7 @@ data "aws_ecr_repository" "api" {
   name = local.api_name
 }
 
-# Used by ECS itself to download the image and write logs.
+# Used by ECS itself to download the image, write logs and read the secret of the sign-in.
 resource "aws_iam_role" "execution" {
   for_each = local.environments
 
@@ -59,13 +59,18 @@ resource "aws_iam_role_policy" "execution" {
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
         ]
-        # The containers of the previews use the role of staging, with images from a store of their own.
-        Resource = concat([data.aws_ecr_repository.api.arn], [for name, store in aws_ecr_repository.preview : store.arn if name == each.key])
+        Resource = data.aws_ecr_repository.api.arn
       },
       {
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "${aws_cloudwatch_log_group.api[each.key].arn}:log-stream:${local.api_log_prefix}/${local.api_container}/*"
+      },
+      {
+        # The secret of the app client, which ECS hands to the API. Previews have a role of their own without it.
+        Effect   = "Allow"
+        Action   = "secretsmanager:GetSecretValue"
+        Resource = aws_secretsmanager_secret.sign_in_client[each.key].arn
       },
     ]
   })
@@ -146,7 +151,16 @@ resource "aws_ecs_task_definition" "api" {
     cpu_architecture        = "ARM64"
   }
 
-  container_definitions = jsonencode([{
+  # The API gets the secret of its app client from ECS, which reads it with the execution role.
+  container_definitions = jsonencode([merge(local.api_containers[each.key], {
+    environment = concat(local.api_containers[each.key].environment, local.api_sign_in_settings[each.key])
+    secrets     = [{ name = "COGNITO_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.sign_in_client[each.key].arn }]
+  })])
+}
+
+# The container of the API without its sign-in, which previews use as it is.
+locals {
+  api_containers = { for name in keys(local.environments) : name => {
     name                   = local.api_container
     image                  = "${data.aws_ecr_repository.api.repository_url}:set-by-release"
     essential              = true
@@ -155,15 +169,15 @@ resource "aws_ecs_task_definition" "api" {
     # None of these is secret. The API reads its password itself and has no right to read the one of the main user.
     environment = concat([
       { name = "PORT", value = tostring(local.api_port) },
-      { name = "DATABASE_HOST", value = aws_db_instance.main[each.key].address },
-      { name = "DATABASE_NAME", value = aws_db_instance.main[each.key].db_name },
+      { name = "DATABASE_HOST", value = aws_db_instance.main[name].address },
+      { name = "DATABASE_NAME", value = aws_db_instance.main[name].db_name },
       { name = "DATABASE_USER", value = "rainy_day_api" },
-      { name = "DATABASE_SECRET_ARN", value = aws_secretsmanager_secret.api_database[each.key].arn },
-      { name = "MAIN_DATABASE_USER", value = aws_db_instance.main[each.key].username },
-      { name = "MAIN_DATABASE_SECRET_ARN", value = aws_db_instance.main[each.key].master_user_secret[0].secret_arn },
+      { name = "DATABASE_SECRET_ARN", value = aws_secretsmanager_secret.api_database[name].arn },
+      { name = "MAIN_DATABASE_USER", value = aws_db_instance.main[name].username },
+      { name = "MAIN_DATABASE_SECRET_ARN", value = aws_db_instance.main[name].master_user_secret[0].secret_arn },
       ], [
       # The API names a copy in its answers.
-      for name in [each.key] : { name = "ENVIRONMENT_NAME", value = name } if contains(keys(local.copies), name)
+      for copy in [name] : { name = "ENVIRONMENT_NAME", value = copy } if contains(keys(local.copies), copy)
     ])
     portMappings = [{ containerPort = local.api_port, hostPort = local.api_port, protocol = "tcp" }]
 
@@ -182,12 +196,18 @@ resource "aws_ecs_task_definition" "api" {
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        "awslogs-group"         = aws_cloudwatch_log_group.api[each.key].name
+        "awslogs-group"         = aws_cloudwatch_log_group.api[name].name
         "awslogs-region"        = local.region
         "awslogs-stream-prefix" = local.api_log_prefix
       }
     }
-  }])
+  } }
+
+  # Where the API finds its user pool. Neither is secret.
+  api_sign_in_settings = { for name in keys(local.environments) : name => [
+    { name = "COGNITO_USER_POOL_ID", value = aws_cognito_user_pool.main[name].id },
+    { name = "COGNITO_CLIENT_ID", value = aws_cognito_user_pool_client.api[name].id },
+  ] }
 }
 
 # Looks up the version for a new service, so a wrong number stops the plan.

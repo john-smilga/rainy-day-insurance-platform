@@ -222,6 +222,44 @@ resource "aws_ecr_repository" "preview" {
   }
 }
 
+# Used by ECS to start the containers of the previews: images from their own store, logs next to staging's. It cannot
+# read the secret of the sign-in, which only the execution role of staging may.
+resource "aws_iam_role" "preview_execution" {
+  for_each = local.preview_hosts
+
+  name               = "${local.preview_family}-execution"
+  assume_role_policy = aws_iam_role.execution[each.key].assume_role_policy
+}
+
+resource "aws_iam_role_policy" "preview_execution" {
+  for_each = local.preview_hosts
+
+  name = "pull-image-and-write-logs"
+  role = aws_iam_role.preview_execution[each.key].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # AWS does not allow a narrower resource for this action.
+        Effect   = "Allow"
+        Action   = "ecr:GetAuthorizationToken"
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
+        Resource = aws_ecr_repository.preview[each.key].arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.api[each.key].arn}:log-stream:${local.api_log_prefix}/${local.api_container}/*"
+      },
+    ]
+  })
+}
+
 # What Pulumi has to know about staging. It holds no secret, only where the secrets are. With it, nothing that makes
 # a preview has to read the Terraform state.
 resource "aws_s3_object" "preview_settings" {
@@ -232,11 +270,12 @@ resource "aws_s3_object" "preview_settings" {
   content_type = "application/json"
 
   content = jsonencode({
-    bucket           = aws_s3_bucket.preview[each.key].bucket
-    cluster          = aws_ecs_cluster.main.arn
-    container        = jsondecode(aws_ecs_task_definition.api[each.key].container_definitions)[0]
+    bucket  = aws_s3_bucket.preview[each.key].bucket
+    cluster = aws_ecs_cluster.main.arn
+    # The container of staging without its sign-in: previews have none, and cannot read the secret of staging's.
+    container        = local.api_containers[each.key]
     cpu              = aws_ecs_task_definition.api[each.key].cpu
-    executionRoleArn = aws_iam_role.execution[each.key].arn
+    executionRoleArn = aws_iam_role.preview_execution[each.key].arn
     family           = local.preview_family
     imageStore       = aws_ecr_repository.preview[each.key].repository_url
     listenerArn      = aws_lb_listener.https[each.key].arn
@@ -391,7 +430,7 @@ resource "aws_iam_role_policy" "preview" {
         Sid       = "HandOverRoles"
         Effect    = "Allow"
         Action    = "iam:PassRole"
-        Resource  = [aws_iam_role.execution[each.key].arn, aws_iam_role.api[each.key].arn, aws_iam_role.migrate[each.key].arn]
+        Resource  = [aws_iam_role.preview_execution[each.key].arn, aws_iam_role.api[each.key].arn, aws_iam_role.migrate[each.key].arn]
         Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
       },
       {

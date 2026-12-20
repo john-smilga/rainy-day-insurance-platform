@@ -1,5 +1,6 @@
 // Checks of a running site, through its public addresses only. The messages never contain anything the site returned.
 
+import { randomUUID } from "node:crypto";
 import { environmentOf } from "./environments.mjs";
 import { commitOfPage } from "./web.mjs";
 
@@ -46,23 +47,30 @@ function loadedBy(page) {
   };
 }
 
+// Made up, so no sign-in of the checks can ever work. A new address each time keeps the limit of tries per email
+// out of the way of the next check.
+const nobody = () => ({ email: `nobody-${randomUUID()}@example.com`, password: "made-up-wrong-password" });
+
 // The only file the page may load from another site. It is not requested here, so a release does not depend on it.
 const FONT = "https://rsms.me/inter/inter.css";
 
 const isOwn = (address) => /^\/assets\/[A-Za-z0-9._-]+$/.test(address ?? "");
 
-/** Every check of one site, each with a name and a function that fails with a short message. */
-export function siteChecks(environmentName, io, { commit } = {}) {
+/**
+ * Every check of one site, each with a name and a function that fails with a short message. With `signIn`, the sign-in
+ * must work too: only a release of the API and a new build ask for it, so a web release before the API's still passes.
+ */
+export function siteChecks(environmentName, io, { commit, signIn = false } = {}) {
   const { site, api } = environmentOf(environmentName);
   // Staging and the previews are copies: they name themselves, and no search engine may list them.
   const isCopy = environmentName !== "production";
   // The API of a preview can be reached only through its site.
   const ways = [[site, "through the site"], ...(api ? [[api, "through its own address"]] : [])];
 
-  const get = async (url, what) => {
+  const get = async (url, what, init = {}) => {
     let response;
     try {
-      response = await io.fetch(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      response = await io.fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
       return { status: response.status, headers: response.headers, type: typeOf(response), text: await response.text() };
     } catch {
       throw new SiteError(`${what} gives no answer.`);
@@ -138,6 +146,24 @@ export function siteChecks(environmentName, io, { commit } = {}) {
   // Staging and production keep the data they have, while a preview is filled each time.
   if (!api) {
     checks["the database is filled"] = () => checkApi("/api/overview", (body) => Array.isArray(body?.companies) && body.companies.length > 0);
+  }
+  // A preview has no sign-in of its own, so its API has none of those routes.
+  if (!api) {
+    checks["a preview has no sign-in"] = async () => {
+      ensure((await get(`${site}/api/v1/auth/me`, "The sign-in")).status === 404, "A preview has a sign-in.");
+    };
+  }
+  if (signIn && api) {
+    checks["nobody is signed in without a cookie"] = async () => {
+      const answer = await get(`${site}/api/v1/auth/me`, "The sign-in");
+      ensure(answer.status === 401 && answer.headers.get("cache-control") === "no-store", "The sign-in does not say that nobody is signed in.");
+    };
+    checks["a wrong password is refused"] = async () => {
+      const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(nobody()) };
+      const answer = await get(`${site}/api/v1/auth/sign-in`, "The sign-in", init);
+      // A 503 here means Cognito could not be asked, which is as wrong as a sign-in that works.
+      ensure(answer.status === 401 && answer.headers.getSetCookie().length === 0, "The sign-in does not refuse a wrong password.");
+    };
   }
   if (commit) {
     checks["the page is the expected version"] = async () => {
