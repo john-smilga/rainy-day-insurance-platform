@@ -183,7 +183,7 @@ To test its site from a computer:
 SITE=pr-<number> node --test tests/site.test.mjs
 ```
 
-Closing the pull request removes it. When that job failed, start it again on the Actions page, or:
+Closing the pull request removes it. A pull request that had a conflict with `main` when it closed is cleaned up once a day, or at once with `gh workflow run preview.yml --ref main`. When a removal failed, start it again on the Actions page, or:
 
 ```
 node infra/scripts/cli.mjs preview-remove <number>
