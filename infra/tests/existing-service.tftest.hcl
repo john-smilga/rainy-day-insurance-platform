@@ -1,5 +1,8 @@
 # Creates a made-up service first, so the later runs see one that exists.
 mock_provider "aws" {
+  mock_data "aws_sns_topic" {
+    defaults = { arn = "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts" }
+  }
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }

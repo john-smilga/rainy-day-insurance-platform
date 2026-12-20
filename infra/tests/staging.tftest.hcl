@@ -1,5 +1,8 @@
 # Staging next to production. Everything has another made-up value in each, so a wrong connection shows.
 mock_provider "aws" {
+  mock_data "aws_sns_topic" {
+    defaults = { arn = "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts" }
+  }
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }

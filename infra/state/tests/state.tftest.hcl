@@ -4,6 +4,19 @@ mock_provider "aws" {
     values          = { arn = "arn:aws:s3:::made-up-bucket" }
     override_during = plan
   }
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "000000000000" }
+  }
+  override_resource {
+    target          = aws_sns_topic.alerts
+    values          = { arn = "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts" }
+    override_during = plan
+  }
+}
+
+variables {
+  alert_email = "somebody@example.com"
 }
 
 run "the_state_is_private" {
@@ -78,4 +91,43 @@ run "nobody_can_send_mail_in_the_name_of_the_domain" {
     condition     = aws_route53_record.no_mail_senders.records == toset(["v=spf1 -all"]) && aws_route53_record.reject_forged_mail.records == toset(["v=DMARC1; p=reject"])
     error_message = "Receivers must be told to reject every mail of the domain, also while the platform is destroyed."
   }
+}
+
+run "only_alarms_of_this_account_send_alerts" {
+  command = plan
+
+  assert {
+    condition = jsondecode(aws_sns_topic_policy.alerts.policy).Statement == [{
+      Sid       = "AlarmsOfThisAccount"
+      Effect    = "Allow"
+      Principal = { Service = "cloudwatch.amazonaws.com" }
+      Action    = "sns:Publish"
+      Resource  = "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = "000000000000" }
+        ArnLike      = { "aws:SourceArn" = "arn:aws:cloudwatch:us-east-1:000000000000:alarm:rainy-day-production-*" }
+      }
+    }]
+    error_message = "The topic must accept only the alarms of production."
+  }
+
+  assert {
+    condition = (
+      aws_sns_topic_subscription.alerts.protocol == "email" &&
+      aws_sns_topic_subscription.alerts.filter_policy == null &&
+      aws_sns_topic_subscription.alerts.topic_arn == "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts" &&
+      nonsensitive(aws_sns_topic_subscription.alerts.endpoint) == "somebody@example.com"
+    )
+    error_message = "Every alert must reach the address, so nothing is filtered."
+  }
+}
+
+run "an_address_is_needed" {
+  command = plan
+
+  variables {
+    alert_email = "nobody"
+  }
+
+  expect_failures = [var.alert_email]
 }
