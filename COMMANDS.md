@@ -199,8 +199,10 @@ Only for an empty AWS account.
 
    ```
    terraform -chdir=infra/state init
-   terraform -chdir=infra/state apply
+   terraform -chdir=infra/state apply -var 'cost_tags=[]'
    ```
+
+   AWS does not know the tags of the cost yet. Open Cost Explorer once in the Billing console, because only then does its API answer; its numbers come within a day. After the first `pnpm aws:up` and a day of waiting, apply `infra/state` once more without `-var`.
 
 4. Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
 
@@ -387,6 +389,20 @@ gh workflow run release-api.yml --ref main
 ```
 
 From then on merges release again. An old run cannot end the pause: production refuses a retry that did not go through staging again.
+
+## What each environment costs
+
+```
+pnpm aws:environments
+```
+
+It lists production, staging and every preview with the time it was made and what it cost this month, then what is shared and the sum. AWS counts the cost a day or more late. It only reads, and asks Cost Explorer once. AWS charges each such question.
+
+Every part that costs money carries the tag `Environment`, the parts of a preview also `PullRequest`, and AWS splits the bill by the tags that `cost_tags` in `infra/state/main.tf` lists. A key can be switched on only after AWS has seen it on a resource, which can take a day. Until `PullRequest` is in the list, all previews share one line. When AWS shows it here, add it to the list and apply `infra/state`:
+
+```
+aws ce list-cost-allocation-tags --region us-east-1 --tag-keys PullRequest --query 'CostAllocationTags[].Status'
+```
 
 ## See how it is doing
 

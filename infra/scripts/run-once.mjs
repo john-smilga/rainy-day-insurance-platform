@@ -45,7 +45,7 @@ async function runOnce(io, name, { what, command, taskDefinition, roleArn }) {
   await runContainer(io, {
     ...{ label: name, what, command, version, network: service.networkConfiguration, roleArn: roleArn?.(version) },
     // The release roles tell the containers of the environments apart by it, as for the service.
-    tags: name === "production" ? {} : { Environment: name },
+    tags: { Environment: name },
     logs: `/ecs/${serviceName}`,
   });
 }

@@ -339,3 +339,42 @@ run "without_staging_only_production_is_left" {
     error_message = "Both databases must stay, each in its network."
   }
 }
+
+run "every_part_that_costs_money_names_its_environment" {
+  command = plan
+
+  assert {
+    condition = alltrue(flatten([for parts in [
+      aws_nat_gateway.main, aws_eip.nat, aws_lb.api, aws_lb_target_group.api, aws_db_instance.main,
+      aws_secretsmanager_secret.api_database, aws_ecs_service.api, aws_cloudwatch_log_group.api,
+      aws_cloudfront_distribution.web, aws_s3_bucket.web,
+      ] : [for name, part in parts : part.tags["Environment"] == name]
+    ]))
+    error_message = "A part without its environment would count as shared on the bill."
+  }
+
+  assert {
+    condition     = alltrue([for name, tag in aws_secretsmanager_tag.main_database : tag.key == "Environment" && tag.value == name])
+    error_message = "The secret that RDS makes needs the tag as well."
+  }
+
+  assert {
+    condition     = aws_nat_gateway.main["staging"].tags["Name"] == "rainy-day-staging" && aws_eip.nat["production"].tags["Name"] == "rainy-day-nat"
+    error_message = "The names stay next to the new tag."
+  }
+}
+
+run "the_database_of_staging_keeps_its_tag_while_staging_is_off" {
+  command = plan
+
+  variables { staging_enabled = false }
+
+  assert {
+    condition = (
+      aws_db_instance.main["staging"].tags["Environment"] == "staging" &&
+      aws_secretsmanager_secret.api_database["staging"].tags["Environment"] == "staging" &&
+      aws_secretsmanager_tag.main_database["staging"].value == "staging"
+    )
+    error_message = "The database of staging costs money also while its API is switched off."
+  }
+}

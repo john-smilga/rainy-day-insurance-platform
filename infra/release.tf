@@ -60,20 +60,20 @@ locals {
       Effect   = "Allow"
       Action   = "ecs:DescribeTasks"
       Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
-      # The service passes its tags to its containers. Only those of a copy name their environment, so each role
-      # reads the containers of its own environment and no others.
-      Condition = {
-        StringEquals         = { "aws:ResourceTag/Project" = local.project }
-        StringEqualsIfExists = { "aws:ResourceTag/Environment" = name }
-        Null                 = { "aws:ResourceTag/Environment" = tostring(!contains(keys(local.copies), name)) }
-      }
+      # The service passes its tags to its containers, so each role reads the containers of its own environment and
+      # no others. Containers of production made before it carried the tag have none, and every other container names
+      # its environment, so production also reads containers without it.
+      Condition = merge(
+        {
+          StringEquals         = { "aws:ResourceTag/Project" = local.project }
+          StringEqualsIfExists = { "aws:ResourceTag/Environment" = name }
+        },
+        name == "production" ? {} : { Null = { "aws:ResourceTag/Environment" = "false" } },
+      )
     },
   ] }
 
-  container_tags = { for name in keys(local.environments) : name => merge(
-    { Project = local.project },
-    { for copy in [name] : "Environment" => copy if contains(keys(local.copies), copy) },
-  ) }
+  container_tags = { for name in keys(local.environments) : name => merge({ Project = local.project }, local.environment_tags[name]) }
 
   # What only production needs: which versions worked, to see whether someone went back.
   read_history = [
@@ -215,13 +215,14 @@ resource "aws_iam_role_policy" "release" {
           Condition = {
             ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn }
             Null      = { "ecs:capacity-provider" = "true" }
-            # The tags by which this role may read the container afterwards.
-            StringEquals                = { for key, value in local.container_tags[each.key] : "aws:RequestTag/${key}" => value }
+            # The tags by which this role may read the container afterwards. Production also takes a container without
+            # its environment, as the release scripts before the tag started them.
+            StringEquals                = { for key, value in local.container_tags[each.key] : "aws:RequestTag/${key}" => value if each.key != "production" || key != "Environment" }
             "ForAllValues:StringEquals" = { "aws:TagKeys" = keys(local.container_tags[each.key]) }
-            StringEqualsIfExists = {
-              "ecs:enable-ebs-volumes"     = "false"
-              "ecs:enable-execute-command" = "false"
-            }
+            StringEqualsIfExists = merge(
+              { "ecs:enable-ebs-volumes" = "false", "ecs:enable-execute-command" = "false" },
+              each.key == "production" ? { "aws:RequestTag/Environment" = "production" } : {},
+            )
           }
         },
         {

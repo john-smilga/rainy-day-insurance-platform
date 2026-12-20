@@ -85,6 +85,8 @@ resource "aws_vpc_security_group_egress_rule" "database" {
 resource "aws_db_instance" "main" {
   for_each = local.databases
 
+  tags = local.environment_tags[each.key]
+
   identifier     = "rainy-day-${each.key}"
   engine         = "postgres"
   engine_version = "18"
@@ -137,8 +139,19 @@ ephemeral "aws_secretsmanager_random_password" "api_database" {
   exclude_punctuation = true
 }
 
+# RDS makes the secret of the main user itself. Its own tags stay, this one is added.
+resource "aws_secretsmanager_tag" "main_database" {
+  for_each = local.databases
+
+  secret_id = aws_db_instance.main[each.key].master_user_secret[0].secret_arn
+  key       = "Environment"
+  value     = local.environment_tags[each.key].Environment
+}
+
 resource "aws_secretsmanager_secret" "api_database" {
   for_each = local.databases
+
+  tags = local.environment_tags[each.key]
 
   # AWS keeps the name of a deleted secret for a while, so each build gets a new one.
   name_prefix             = "rainy-day-api-database-${each.key}-"

@@ -22,7 +22,8 @@
     "api:rollback": "node infra/scripts/cli.mjs rollback",
     "web:deploy": "node infra/scripts/cli.mjs web",
     "aws:up": "node infra/scripts/cli.mjs up",
-    "aws:down": "node infra/scripts/cli.mjs down"
+    "aws:down": "node infra/scripts/cli.mjs down",
+    "aws:environments": "node infra/scripts/cli.mjs environments"
   },
   "devDependencies": {
     "@rainy-day/eslint-config": "workspace:*",

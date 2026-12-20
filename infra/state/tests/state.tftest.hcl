@@ -131,3 +131,35 @@ run "an_address_is_needed" {
 
   expect_failures = [var.alert_email]
 }
+
+run "the_bill_is_split_by_environment" {
+  command = plan
+
+  assert {
+    condition     = keys(aws_ce_cost_allocation_tag.main) == ["Environment", "Project"] && alltrue([for tag in aws_ce_cost_allocation_tag.main : tag.status == "Active"])
+    error_message = "The cost is counted by the two keys that AWS knows."
+  }
+}
+
+run "a_new_account_starts_without_cost_tags" {
+  command = plan
+
+  variables {
+    cost_tags = []
+  }
+
+  assert {
+    condition     = length(aws_ce_cost_allocation_tag.main) == 0
+    error_message = "A key that AWS has not seen yet cannot be switched on."
+  }
+}
+
+run "only_the_tags_of_the_project_count" {
+  command = plan
+
+  variables {
+    cost_tags = ["Team"]
+  }
+
+  expect_failures = [var.cost_tags]
+}
