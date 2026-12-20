@@ -166,9 +166,9 @@ function register(io, version) {
   return aws(io, args).taskDefinition.taskDefinitionArn;
 }
 
-function imageExists(io, tag) {
+function imageExists(io, repository, tag) {
   try {
-    const args = ["ecr", "describe-images", "--repository-name", REPOSITORY, "--image-ids", `imageTag=${tag}`];
+    const args = ["ecr", "describe-images", "--repository-name", repository, "--image-ids", `imageTag=${tag}`];
     const { imageDetails = [] } = aws(io, args);
     return imageDetails.some((image) => (image.imageTags ?? []).includes(tag));
   } catch (error) {
@@ -177,8 +177,9 @@ function imageExists(io, tag) {
   }
 }
 
-function uploadImage(io, repositoryUri, tag) {
-  if (imageExists(io, tag)) {
+/** Builds the image of the API and uploads it, unless this tag is there already. */
+export function uploadImage(io, repository, repositoryUri, tag) {
+  if (imageExists(io, repository, tag)) {
     io.log(`Image ${tag} is already uploaded.`);
     return;
   }
@@ -411,8 +412,8 @@ function prepareVersion(io, tag, { mayUpload }) {
   const repositoryUri = repositoryAddress(io);
   const image = `${repositoryUri}:${tag}`;
   const template = readTemplate(io, repositoryUri);
-  if (mayUpload) uploadImage(io, repositoryUri, tag);
-  else if (!imageExists(io, tag)) throw new PublicError(`Image ${tag} is not uploaded. Release this commit to staging first.`);
+  if (mayUpload) uploadImage(io, REPOSITORY, repositoryUri, tag);
+  else if (!imageExists(io, REPOSITORY, tag)) throw new PublicError(`Image ${tag} is not uploaded. Release this commit to staging first.`);
   return { image, templateNumber: template.revision, version: versionFrom(template, image, namesOf(io.env).family) };
 }
 
@@ -575,7 +576,7 @@ function startableImage(io, repositoryUri, taskDefinition) {
     containers[0].name === CONTAINER &&
     commit !== undefined &&
     image === `${repositoryUri}:${commit}` &&
-    imageExists(io, commit);
+    imageExists(io, REPOSITORY, commit);
   return { usable, image };
 }
 

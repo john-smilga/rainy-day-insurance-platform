@@ -96,7 +96,7 @@ function readLivePage(io, bucket, { mayBeMissing }) {
 }
 
 function upload(io, bucket, file, extra = []) {
-  const args = ["s3api", "put-object", "--bucket", bucket, "--key", file, "--body", `${DIST}/${file}`];
+  const args = ["s3api", "put-object", "--bucket", bucket, "--key", `${io.env.folder ?? ""}${file}`, "--body", `${DIST}/${file}`];
   const headers = ["--content-type", contentType(file), "--cache-control", isAsset(file) ? KEEP_FOR_A_YEAR : ASK_EVERY_TIME];
   io.run("aws", [...args, ...headers, ...extra, "--region", REGION, "--no-cli-pager"]);
 }
@@ -139,6 +139,45 @@ function uploadPage(io, bucket, condition) {
   }
 }
 
+/** Builds the web app and returns its files, ready to be uploaded. */
+function buildFiles(io, commit) {
+  io.run("pnpm", ["--filter", "@rainy-day/web", "build"], { show: true, timeoutMs: BUILD_TIMEOUT_MS, env: { COMMIT: commit } });
+  const files = io.listFiles(DIST);
+  if (!files.includes(PAGE) || !files.some(isAsset)) throw new PublicError(`The build in ${DIST} is not complete.`);
+  if (commitOfPage(io.readBytes(`${DIST}/${PAGE}`).toString("utf8")) !== commit) {
+    throw new PublicError("The page that was built does not name its commit.");
+  }
+  // An unknown file type stops the deploy before anything is uploaded.
+  files.forEach(contentType);
+  return files;
+}
+
+/** Waits until visitors get the page, the scripts and the styles of this build. */
+async function checkFiles(io, files) {
+  const check = (url, file) =>
+    waitFor(
+      io,
+      CHECK_TIMEOUT_MS,
+      () => serves(io, url, file),
+      () => `The files are uploaded, but ${url} does not return the new build.`,
+    );
+  await check(`${io.env.site}/`, PAGE);
+  for (const file of files.filter((name) => isAsset(name) && [".js", ".css"].includes(extname(name)))) {
+    await check(addressOf(io, file), file);
+  }
+}
+
+/** Builds the web app for a preview and puts it into the folder of that preview. */
+export async function deployPreviewWeb(outside, name, bucket, commit) {
+  const io = inEnvironment(outside, name);
+  const files = buildFiles(io, commit);
+  for (const file of uploadOrder(files)) {
+    if (isAsset(file)) await uploadAsset(io, bucket, file);
+    else upload(io, bucket, file);
+  }
+  await checkFiles(io, files);
+}
+
 /** Builds the web app of the current commit, uploads it and checks it through its public address. */
 export async function deployWeb(outside, environment, { withoutStaging = false } = {}) {
   const io = inEnvironment(outside, environment);
@@ -157,15 +196,7 @@ export async function deployWeb(outside, environment, { withoutStaging = false }
       condition = live ? ["--if-match", live.etag] : ["--if-none-match", "*"];
     } else if (io.onGitHub) io.handOver({ commit });
 
-    const env = { COMMIT: commit };
-    io.run("pnpm", ["--filter", "@rainy-day/web", "build"], { show: true, timeoutMs: BUILD_TIMEOUT_MS, env });
-    const files = io.listFiles(DIST);
-    if (!files.includes(PAGE) || !files.some(isAsset)) throw new PublicError(`The build in ${DIST} is not complete.`);
-    if (commitOfPage(io.readBytes(`${DIST}/${PAGE}`).toString("utf8")) !== commit) {
-      throw new PublicError("The page that was built does not name its commit.");
-    }
-    // An unknown file type stops the deploy before anything is uploaded.
-    files.forEach(contentType);
+    const files = buildFiles(io, commit);
 
     // Nothing is deleted: a page that was opened before still needs the older assets.
     for (const file of uploadOrder(files)) {
@@ -177,17 +208,7 @@ export async function deployWeb(outside, environment, { withoutStaging = false }
     visitors = `The new page of ${environment} is uploaded, so visitors may already get the new version.`;
     io.log(`Uploaded the build of ${shortCommit} to ${environment}. Checking ${io.env.site}`);
 
-    const check = (url, file) =>
-      waitFor(
-        io,
-        CHECK_TIMEOUT_MS,
-        () => serves(io, url, file),
-        () => `The files are uploaded, but ${url} does not return the new build.`,
-      );
-    await check(`${io.env.site}/`, PAGE);
-    for (const file of files.filter((name) => isAsset(name) && [".js", ".css"].includes(extname(name)))) {
-      await check(addressOf(io, file), file);
-    }
+    await checkFiles(io, files);
     io.log(`The web app is live on ${environment}: ${io.env.site} with commit ${shortCommit}.`);
   } catch (error) {
     const conflict = `This release did not replace the page of ${environment}, but another one did. Check which version is live.`;

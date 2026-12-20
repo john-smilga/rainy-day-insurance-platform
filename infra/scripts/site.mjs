@@ -1,6 +1,6 @@
 // Checks of a running site, through its public addresses only. The messages never contain anything the site returned.
 
-import { ENVIRONMENTS } from "./environments.mjs";
+import { environmentOf } from "./environments.mjs";
 import { commitOfPage } from "./web.mjs";
 
 const TIMEOUT_MS = 10_000;
@@ -53,8 +53,11 @@ const isOwn = (address) => /^\/assets\/[A-Za-z0-9._-]+$/.test(address ?? "");
 
 /** Every check of one site, each with a name and a function that fails with a short message. */
 export function siteChecks(environmentName, io, { commit } = {}) {
-  const { site, api } = ENVIRONMENTS[environmentName];
-  const isStaging = environmentName === "staging";
+  const { site, api } = environmentOf(environmentName);
+  // Staging and the previews are copies: they name themselves, and no search engine may list them.
+  const isCopy = environmentName !== "production";
+  // The API of a preview can be reached only through its site.
+  const ways = [[site, "through the site"], ...(api ? [[api, "through its own address"]] : [])];
 
   const get = async (url, what) => {
     let response;
@@ -79,11 +82,11 @@ export function siteChecks(environmentName, io, { commit } = {}) {
     for (const [name, expected] of Object.entries(SECURITY_HEADERS)) {
       ensure(expected.test(answer.headers.get(name) ?? ""), `${what} has no right header ${name}.`);
     }
-    ensure(isHidden(answer) === isStaging, `${what} is wrong about search engines.`);
+    ensure(isHidden(answer) === isCopy, `${what} is wrong about search engines.`);
   };
 
   const checkApi = async (path, isExpected) => {
-    for (const [base, what] of [[site, "through the site"], [api, "through its own address"]]) {
+    for (const [base, what] of ways) {
       const answer = await get(`${base}${path}`, `${path} ${what}`);
       let body;
       try {
@@ -93,11 +96,11 @@ export function siteChecks(environmentName, io, { commit } = {}) {
       }
       ensure(answer.status === 200 && isExpected(body, answer.headers), `${path} ${what} does not give the expected answer.`);
       ensure(
-        answer.headers.get("x-environment") === (isStaging ? "staging" : null),
+        answer.headers.get("x-environment") === (isCopy ? environmentName : null),
         `${path} ${what} comes from the API of another environment.`,
       );
       // CloudFront adds it, so the API's own address does not have it.
-      if (base === site) ensure(isHidden(answer) === isStaging, `${path} ${what} is wrong about search engines.`);
+      if (base === site) ensure(isHidden(answer) === isCopy, `${path} ${what} is wrong about search engines.`);
     }
   };
 
@@ -132,6 +135,10 @@ export function siteChecks(environmentName, io, { commit } = {}) {
       ensure(leadsThere, "The address without HTTPS does not lead to the one with it.");
     },
   };
+  // Staging and production keep the data they have, while a preview is filled each time.
+  if (!api) {
+    checks["the database is filled"] = () => checkApi("/api/overview", (body) => Array.isArray(body?.companies) && body.companies.length > 0);
+  }
   if (commit) {
     checks["the page is the expected version"] = async () => {
       const { text } = await getPage();
