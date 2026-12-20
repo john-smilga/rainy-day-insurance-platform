@@ -22,7 +22,7 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:iam::000000000000:oidc-provider/example" }
   }
   override_resource {
-    target = aws_acm_certificate.api
+    target = aws_acm_certificate.api["production"]
     values = {
       arn                       = "arn:aws:acm:us-east-1:000000000000:certificate/example"
       domain_validation_options = [{ domain_name = "example.com", resource_record_name = "_check.example.com", resource_record_type = "CNAME", resource_record_value = "example.com" }]
@@ -53,15 +53,15 @@ mock_provider "aws" {
 run "create" {
   command = apply
   variables { api_task_definition = "rainy-day-api:7" }
-  plan_options { target = [aws_ecs_service.api] }
+  plan_options { target = [aws_ecs_service.api["production"]] }
 }
 
 run "an_ordinary_plan_keeps_the_version" {
   command = plan
-  plan_options { target = [aws_ecs_service.api] }
+  plan_options { target = [aws_ecs_service.api["production"]] }
 
   assert {
-    condition     = aws_ecs_service.api.task_definition == "rainy-day-api:7"
+    condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:7"
     error_message = "Terraform must leave the running version alone."
   }
 }
@@ -69,22 +69,22 @@ run "an_ordinary_plan_keeps_the_version" {
 run "replacing_needs_a_version" {
   command = plan
   plan_options {
-    target  = [aws_ecs_service.api]
-    replace = [aws_ecs_service.api]
+    target  = [aws_ecs_service.api["production"]]
+    replace = [aws_ecs_service.api["production"]]
   }
-  expect_failures = [aws_ecs_service.api]
+  expect_failures = [aws_ecs_service.api["production"]]
 }
 
 run "replacing_uses_the_named_version" {
   command = plan
   variables { api_task_definition = "rainy-day-api:9" }
   plan_options {
-    target  = [aws_ecs_service.api]
-    replace = [aws_ecs_service.api]
+    target  = [aws_ecs_service.api["production"]]
+    replace = [aws_ecs_service.api["production"]]
   }
 
   assert {
-    condition     = aws_ecs_service.api.task_definition == "rainy-day-api:9"
+    condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:9"
     error_message = "A replaced service must start with the named version."
   }
 }

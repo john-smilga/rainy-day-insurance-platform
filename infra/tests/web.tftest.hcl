@@ -7,12 +7,12 @@ mock_provider "aws" {
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
   override_resource {
-    target          = aws_s3_bucket.web
+    target          = aws_s3_bucket.web["production"]
     values          = { arn = "arn:aws:s3:::made-up-bucket" }
     override_during = plan
   }
   override_resource {
-    target          = aws_cloudfront_distribution.web
+    target          = aws_cloudfront_distribution.web["production"]
     values          = { arn = "arn:aws:cloudfront:::distribution/MADEUP" }
     override_during = plan
   }
@@ -42,16 +42,16 @@ run "only_this_distribution_reads_the_bucket" {
 
   assert {
     condition = (
-      aws_s3_bucket_public_access_block.web.block_public_acls &&
-      aws_s3_bucket_public_access_block.web.block_public_policy &&
-      aws_s3_bucket_public_access_block.web.ignore_public_acls &&
-      aws_s3_bucket_public_access_block.web.restrict_public_buckets
+      aws_s3_bucket_public_access_block.web["production"].block_public_acls &&
+      aws_s3_bucket_public_access_block.web["production"].block_public_policy &&
+      aws_s3_bucket_public_access_block.web["production"].ignore_public_acls &&
+      aws_s3_bucket_public_access_block.web["production"].restrict_public_buckets
     )
     error_message = "The bucket must block all public access."
   }
 
   assert {
-    condition = jsondecode(aws_s3_bucket_policy.web.policy).Statement == [{
+    condition = jsondecode(aws_s3_bucket_policy.web["production"].policy).Statement == [{
       Sid       = "ReadByThisDistributionOnly"
       Effect    = "Allow"
       Principal = { Service = "cloudfront.amazonaws.com" }
@@ -65,7 +65,7 @@ run "only_this_distribution_reads_the_bucket" {
   assert {
     condition = (
       aws_cloudfront_origin_access_control.web.signing_behavior == "always" &&
-      one([for origin in aws_cloudfront_distribution.web.origin : origin.origin_access_control_id if origin.origin_id == "files"]) == "signed"
+      one([for origin in aws_cloudfront_distribution.web["production"].origin : origin.origin_access_control_id if origin.origin_id == "files"]) == "signed"
     )
     error_message = "CloudFront must sign every request to the bucket."
   }
@@ -75,13 +75,13 @@ run "api_requests_are_never_cached" {
   command = plan
 
   assert {
-    condition     = [for rule in aws_cloudfront_distribution.web.ordered_cache_behavior : rule.path_pattern] == ["/api/*", "/health"]
+    condition     = [for rule in aws_cloudfront_distribution.web["production"].ordered_cache_behavior : rule.path_pattern] == ["/api/*", "/health"]
     error_message = "/api/* and /health go to the API."
   }
 
   assert {
     condition = data.aws_cloudfront_cache_policy.disabled.name == "Managed-CachingDisabled" && alltrue([
-      for rule in aws_cloudfront_distribution.web.ordered_cache_behavior :
+      for rule in aws_cloudfront_distribution.web["production"].ordered_cache_behavior :
       rule.target_origin_id == "api" && rule.cache_policy_id != "files-policy"
     ])
     error_message = "API answers must never be cached."
@@ -89,7 +89,7 @@ run "api_requests_are_never_cached" {
 
   assert {
     condition = alltrue([
-      for origin in aws_cloudfront_distribution.web.origin :
+      for origin in aws_cloudfront_distribution.web["production"].origin :
       origin.domain_name == "api.rainydayplatform.com" &&
       origin.custom_origin_config[0].origin_protocol_policy == "https-only" &&
       origin.connection_attempts == 1 && origin.connection_timeout == 3
@@ -99,7 +99,7 @@ run "api_requests_are_never_cached" {
   }
 
   assert {
-    condition     = length(aws_cloudfront_distribution.web.custom_error_response) == 0
+    condition     = length(aws_cloudfront_distribution.web["production"].custom_error_response) == 0
     error_message = "Custom error pages would replace the API's own errors."
   }
 }
@@ -110,8 +110,8 @@ run "the_site_is_https_only_on_both_names" {
   assert {
     condition = alltrue([
       for rule in concat(
-        [for item in aws_cloudfront_distribution.web.default_cache_behavior : { policy = item.viewer_protocol_policy, functions = item.function_association }],
-        [for item in aws_cloudfront_distribution.web.ordered_cache_behavior : { policy = item.viewer_protocol_policy, functions = item.function_association }],
+        [for item in aws_cloudfront_distribution.web["production"].default_cache_behavior : { policy = item.viewer_protocol_policy, functions = item.function_association }],
+        [for item in aws_cloudfront_distribution.web["production"].ordered_cache_behavior : { policy = item.viewer_protocol_policy, functions = item.function_association }],
       ) :
       rule.policy == "redirect-to-https" && one(rule.functions).function_arn == "arn:aws:cloudfront:::function/web-router" && one(rule.functions).event_type == "viewer-request"
     ])
@@ -120,17 +120,17 @@ run "the_site_is_https_only_on_both_names" {
 
   assert {
     condition = (
-      aws_cloudfront_distribution.web.viewer_certificate[0].minimum_protocol_version == "TLSv1.2_2021" &&
-      aws_cloudfront_distribution.web.viewer_certificate[0].ssl_support_method == "sni-only"
+      aws_cloudfront_distribution.web["production"].viewer_certificate[0].minimum_protocol_version == "TLSv1.2_2021" &&
+      aws_cloudfront_distribution.web["production"].viewer_certificate[0].ssl_support_method == "sni-only"
     )
     error_message = "TLS 1.2 or newer, without a dedicated address."
   }
 
   assert {
     condition = (
-      aws_cloudfront_distribution.web.aliases == toset(["rainydayplatform.com", "www.rainydayplatform.com"]) &&
-      aws_acm_certificate.web.domain_name == "rainydayplatform.com" &&
-      aws_acm_certificate.web.subject_alternative_names == toset(["www.rainydayplatform.com"]) &&
+      aws_cloudfront_distribution.web["production"].aliases == toset(["rainydayplatform.com", "www.rainydayplatform.com"]) &&
+      aws_acm_certificate.web["production"].domain_name == "rainydayplatform.com" &&
+      aws_acm_certificate.web["production"].subject_alternative_names == toset(["www.rainydayplatform.com"]) &&
       toset(keys(aws_route53_record.web_certificate)) == toset(["rainydayplatform.com", "www.rainydayplatform.com"])
     )
     error_message = "The distribution and the certificate cover both names."
@@ -149,7 +149,7 @@ run "files_decide_how_long_they_are_kept" {
 
   assert {
     condition = (
-      aws_cloudfront_distribution.web.default_cache_behavior[0].cache_policy_id == "files-policy" &&
+      aws_cloudfront_distribution.web["production"].default_cache_behavior[0].cache_policy_id == "files-policy" &&
       aws_cloudfront_cache_policy.web.min_ttl == 0 &&
       aws_cloudfront_cache_policy.web.default_ttl == 0 &&
       aws_cloudfront_cache_policy.web.max_ttl == 31536000

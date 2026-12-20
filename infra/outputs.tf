@@ -5,7 +5,7 @@ output "name_servers" {
 
 output "web_bucket" {
   description = "Where the web app's files are uploaded."
-  value       = aws_s3_bucket.web.bucket
+  value       = aws_s3_bucket.web["production"].bucket
 }
 
 output "web_url" {

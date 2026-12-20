@@ -16,7 +16,7 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_security_group.api
+    target          = aws_security_group.api["production"]
     values          = { id = "sg-api" }
     override_during = plan
   }
@@ -169,7 +169,7 @@ run "the_api_may_read_one_password_only" {
   command = plan
 
   assert {
-    condition = jsondecode(aws_iam_role_policy.api.policy).Statement == [{
+    condition = jsondecode(aws_iam_role_policy.api["production"].policy).Statement == [{
       Effect    = "Allow"
       Action    = "secretsmanager:GetSecretValue"
       Resource  = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production"
@@ -179,7 +179,7 @@ run "the_api_may_read_one_password_only" {
   }
 
   assert {
-    condition = jsondecode(aws_iam_role.api.assume_role_policy).Statement == [{
+    condition = jsondecode(aws_iam_role.api["production"].assume_role_policy).Statement == [{
       Effect    = "Allow"
       Action    = "sts:AssumeRole"
       Principal = { Service = "ecs-tasks.amazonaws.com" }

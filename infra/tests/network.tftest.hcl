@@ -7,7 +7,7 @@ mock_provider "aws" {
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
   override_resource {
-    target          = aws_security_group.api
+    target          = aws_security_group.api["production"]
     values          = { id = "sg-api" }
     override_during = plan
   }
@@ -77,22 +77,22 @@ run "only_the_load_balancer_reaches_the_container" {
 
   assert {
     condition = (
-      aws_vpc_security_group_ingress_rule.api.security_group_id == "sg-api" &&
-      aws_vpc_security_group_ingress_rule.api.referenced_security_group_id == "sg-load-balancer" &&
-      aws_vpc_security_group_ingress_rule.api.cidr_ipv4 == null &&
-      aws_vpc_security_group_ingress_rule.api.from_port == 4000 &&
-      aws_vpc_security_group_ingress_rule.api.to_port == 4000
+      aws_vpc_security_group_ingress_rule.api["production"].security_group_id == "sg-api" &&
+      aws_vpc_security_group_ingress_rule.api["production"].referenced_security_group_id == "sg-load-balancer" &&
+      aws_vpc_security_group_ingress_rule.api["production"].cidr_ipv4 == null &&
+      aws_vpc_security_group_ingress_rule.api["production"].from_port == 4000 &&
+      aws_vpc_security_group_ingress_rule.api["production"].to_port == 4000
     )
     error_message = "The container must accept traffic from the load balancer only."
   }
 
   assert {
     condition = (
-      aws_vpc_security_group_egress_rule.load_balancer.security_group_id == "sg-load-balancer" &&
-      aws_vpc_security_group_egress_rule.load_balancer.referenced_security_group_id == "sg-api" &&
-      aws_vpc_security_group_egress_rule.load_balancer.cidr_ipv4 == null &&
-      aws_vpc_security_group_egress_rule.load_balancer.from_port == 4000 &&
-      aws_vpc_security_group_egress_rule.load_balancer.to_port == 4000
+      aws_vpc_security_group_egress_rule.load_balancer["production"].security_group_id == "sg-load-balancer" &&
+      aws_vpc_security_group_egress_rule.load_balancer["production"].referenced_security_group_id == "sg-api" &&
+      aws_vpc_security_group_egress_rule.load_balancer["production"].cidr_ipv4 == null &&
+      aws_vpc_security_group_egress_rule.load_balancer["production"].from_port == 4000 &&
+      aws_vpc_security_group_egress_rule.load_balancer["production"].to_port == 4000
     )
     error_message = "The load balancer must send traffic to the container only."
   }
@@ -113,9 +113,9 @@ run "the_container_has_no_public_address" {
 
   assert {
     condition = (
-      aws_ecs_service.api.network_configuration[0].subnets == toset(["subnet-private-a", "subnet-private-b"]) &&
-      aws_ecs_service.api.network_configuration[0].assign_public_ip == false &&
-      aws_ecs_service.api.network_configuration[0].security_groups == toset(["sg-api"])
+      aws_ecs_service.api["production"].network_configuration[0].subnets == toset(["subnet-private-a", "subnet-private-b"]) &&
+      aws_ecs_service.api["production"].network_configuration[0].assign_public_ip == false &&
+      aws_ecs_service.api["production"].network_configuration[0].security_groups == toset(["sg-api"])
     )
     error_message = "The container must run in the private subnets, without a public address, behind its own firewall."
   }
@@ -174,11 +174,11 @@ run "the_container_reaches_out_through_the_nat_gateway_only" {
 
   assert {
     condition = (
-      aws_vpc_security_group_egress_rule.https.security_group_id == "sg-api" &&
-      aws_vpc_security_group_egress_rule.https.cidr_ipv4 == "0.0.0.0/0" &&
-      aws_vpc_security_group_egress_rule.https.ip_protocol == "tcp" &&
-      aws_vpc_security_group_egress_rule.https.from_port == 443 &&
-      aws_vpc_security_group_egress_rule.https.to_port == 443
+      aws_vpc_security_group_egress_rule.https["production"].security_group_id == "sg-api" &&
+      aws_vpc_security_group_egress_rule.https["production"].cidr_ipv4 == "0.0.0.0/0" &&
+      aws_vpc_security_group_egress_rule.https["production"].ip_protocol == "tcp" &&
+      aws_vpc_security_group_egress_rule.https["production"].from_port == 443 &&
+      aws_vpc_security_group_egress_rule.https["production"].to_port == 443
     )
     error_message = "To the internet, the container may only open HTTPS connections."
   }

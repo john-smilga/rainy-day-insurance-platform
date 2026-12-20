@@ -12,12 +12,12 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_iam_role.execution
+    target          = aws_iam_role.execution["production"]
     values          = { arn = "arn:aws:iam::000000000000:role/example" }
     override_during = plan
   }
   override_resource {
-    target          = aws_cloudwatch_log_group.api
+    target          = aws_cloudwatch_log_group.api["production"]
     values          = { arn = "arn:aws:logs:us-east-1:000000000000:log-group:example" }
     override_during = plan
   }
@@ -38,7 +38,7 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_iam_role.api
+    target          = aws_iam_role.api["production"]
     values          = { arn = "arn:aws:iam::000000000000:role/api" }
     override_during = plan
   }
@@ -50,9 +50,9 @@ run "the_template_is_never_a_version_to_run" {
 
   assert {
     condition = (
-      aws_ecs_task_definition.api.family == "rainy-day-api-template" &&
-      aws_ecs_task_definition.api.skip_destroy &&
-      jsondecode(aws_ecs_task_definition.api.container_definitions)[0].image == "registry.example.com/rainy-day-api:set-by-release"
+      aws_ecs_task_definition.api["production"].family == "rainy-day-api-template" &&
+      aws_ecs_task_definition.api["production"].skip_destroy &&
+      jsondecode(aws_ecs_task_definition.api["production"].container_definitions)[0].image == "registry.example.com/rainy-day-api:set-by-release"
     )
     error_message = "The template must have its own family and no real image."
   }
@@ -63,7 +63,7 @@ run "the_api_gets_the_production_database_and_no_password" {
   variables { api_task_definition = "rainy-day-api:1" }
 
   assert {
-    condition = jsondecode(aws_ecs_task_definition.api.container_definitions)[0].environment == [
+    condition = jsondecode(aws_ecs_task_definition.api["production"].container_definitions)[0].environment == [
       { name = "PORT", value = "4000" },
       { name = "DATABASE_HOST", value = "production.example.com" },
       { name = "DATABASE_NAME", value = "rainy_day" },
@@ -74,7 +74,7 @@ run "the_api_gets_the_production_database_and_no_password" {
   }
 
   assert {
-    condition     = aws_ecs_task_definition.api.task_role_arn == "arn:aws:iam::000000000000:role/api"
+    condition     = aws_ecs_task_definition.api["production"].task_role_arn == "arn:aws:iam::000000000000:role/api"
     error_message = "The API must run with its own role."
   }
 }
@@ -84,14 +84,14 @@ run "a_new_service_starts_with_the_named_version" {
   variables { api_task_definition = "rainy-day-api:12" }
 
   assert {
-    condition     = aws_ecs_service.api.task_definition == "rainy-day-api:12"
+    condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:12"
     error_message = "A new service must start with exactly the named version."
   }
 }
 
 run "a_new_service_needs_a_version" {
   command         = plan
-  expect_failures = [aws_ecs_service.api]
+  expect_failures = [aws_ecs_service.api["production"]]
 }
 
 run "a_new_service_needs_an_active_version" {
@@ -101,7 +101,7 @@ run "a_new_service_needs_an_active_version" {
     target = data.aws_ecs_task_definition.first
     values = { status = "INACTIVE" }
   }
-  expect_failures = [aws_ecs_service.api]
+  expect_failures = [aws_ecs_service.api["production"]]
 }
 
 run "refuses_a_family_without_a_number" {

@@ -4,13 +4,17 @@ locals {
 }
 
 resource "aws_cloudwatch_log_group" "api" {
-  name              = "/ecs/${local.api_name}"
+  for_each = local.environments
+
+  name              = "/ecs/${each.value.api_name}"
   retention_in_days = 7
 }
 
 # Used by ECS itself to download the image and write logs.
 resource "aws_iam_role" "execution" {
-  name = "${local.api_name}-execution"
+  for_each = local.environments
+
+  name = "${each.value.api_name}-execution"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -27,8 +31,10 @@ resource "aws_iam_role" "execution" {
 }
 
 resource "aws_iam_role_policy" "execution" {
+  for_each = local.environments
+
   name = "pull-image-and-write-logs"
-  role = aws_iam_role.execution.id
+  role = aws_iam_role.execution[each.key].id
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -51,7 +57,7 @@ resource "aws_iam_role_policy" "execution" {
       {
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "${aws_cloudwatch_log_group.api.arn}:log-stream:${local.api_log_prefix}/${local.api_container}/*"
+        Resource = "${aws_cloudwatch_log_group.api[each.key].arn}:log-stream:${local.api_log_prefix}/${local.api_container}/*"
       },
     ]
   })
@@ -59,20 +65,24 @@ resource "aws_iam_role_policy" "execution" {
 
 # Used by the API while it runs.
 resource "aws_iam_role" "api" {
-  name               = "${local.api_name}-task"
-  assume_role_policy = aws_iam_role.execution.assume_role_policy
+  for_each = local.environments
+
+  name               = "${each.value.api_name}-task"
+  assume_role_policy = aws_iam_role.execution[each.key].assume_role_policy
 }
 
 resource "aws_iam_role_policy" "api" {
+  for_each = local.environments
+
   name = "read-the-database-password"
-  role = aws_iam_role.api.id
+  role = aws_iam_role.api[each.key].id
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Action    = "secretsmanager:GetSecretValue"
-      Resource  = aws_db_instance.main["production"].master_user_secret[0].secret_arn
+      Resource  = aws_db_instance.main[each.key].master_user_secret[0].secret_arn
       Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
     }]
   })
@@ -82,16 +92,18 @@ resource "aws_ecs_cluster" "main" {
   name = "rainy-day"
 }
 
-# The template for every version of the API. A release copies it into the family "rainy-day-api"
+# The template for every version of the API. A release copies it into the family with the name of the service
 # and fills in the image. The service never runs the template itself.
 resource "aws_ecs_task_definition" "api" {
-  family                   = "${local.api_name}-template"
+  for_each = local.environments
+
+  family                   = "${each.value.api_name}-template"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 256
   memory                   = 512
-  execution_role_arn       = aws_iam_role.execution.arn
-  task_role_arn            = aws_iam_role.api.arn
+  execution_role_arn       = aws_iam_role.execution[each.key].arn
+  task_role_arn            = aws_iam_role.api[each.key].arn
 
   # Terraform never removes a version from AWS.
   skip_destroy = true
@@ -110,10 +122,10 @@ resource "aws_ecs_task_definition" "api" {
     # None of these is secret. The API reads the password itself, see the role above.
     environment = [
       { name = "PORT", value = tostring(local.api_port) },
-      { name = "DATABASE_HOST", value = aws_db_instance.main["production"].address },
-      { name = "DATABASE_NAME", value = aws_db_instance.main["production"].db_name },
-      { name = "DATABASE_USER", value = aws_db_instance.main["production"].username },
-      { name = "DATABASE_SECRET_ARN", value = aws_db_instance.main["production"].master_user_secret[0].secret_arn },
+      { name = "DATABASE_HOST", value = aws_db_instance.main[each.key].address },
+      { name = "DATABASE_NAME", value = aws_db_instance.main[each.key].db_name },
+      { name = "DATABASE_USER", value = aws_db_instance.main[each.key].username },
+      { name = "DATABASE_SECRET_ARN", value = aws_db_instance.main[each.key].master_user_secret[0].secret_arn },
     ]
     portMappings = [{ containerPort = local.api_port, hostPort = local.api_port, protocol = "tcp" }]
 
@@ -132,7 +144,7 @@ resource "aws_ecs_task_definition" "api" {
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        "awslogs-group"         = aws_cloudwatch_log_group.api.name
+        "awslogs-group"         = aws_cloudwatch_log_group.api[each.key].name
         "awslogs-region"        = local.region
         "awslogs-stream-prefix" = local.api_log_prefix
       }
@@ -142,14 +154,17 @@ resource "aws_ecs_task_definition" "api" {
 
 # Looks up the version for a new service, so a wrong number stops the plan.
 data "aws_ecs_task_definition" "first" {
-  count           = var.api_task_definition == "set-when-created" ? 0 : 1
-  task_definition = var.api_task_definition
+  for_each = { for name, environment in local.environments : name => environment.first_version if environment.first_version != "set-when-created" }
+
+  task_definition = each.value
 }
 
 resource "aws_ecs_service" "api" {
-  name             = local.api_name
+  for_each = local.environments
+
+  name             = each.value.api_name
   cluster          = aws_ecs_cluster.main.id
-  task_definition  = var.api_task_definition
+  task_definition  = each.value.first_version
   launch_type      = "FARGATE"
   platform_version = "1.4.0"
   propagate_tags   = "SERVICE"
@@ -161,7 +176,7 @@ resource "aws_ecs_service" "api" {
 
   network_configuration {
     subnets          = [aws_subnet.private.id, aws_subnet.private_b.id]
-    security_groups  = [aws_security_group.api.id]
+    security_groups  = [aws_security_group.api[each.key].id]
     assign_public_ip = false
   }
 
@@ -171,7 +186,7 @@ resource "aws_ecs_service" "api" {
   }
 
   load_balancer {
-    target_group_arn = aws_lb_target_group.api.arn
+    target_group_arn = aws_lb_target_group.api[each.key].arn
     container_name   = local.api_container
     container_port   = local.api_port
   }
@@ -181,14 +196,14 @@ resource "aws_ecs_service" "api" {
     ignore_changes = [task_definition]
 
     precondition {
-      condition     = alltrue([for version in data.aws_ecs_task_definition.first : version.status == "ACTIVE"])
+      condition     = try(data.aws_ecs_task_definition.first[each.key].status, "ACTIVE") == "ACTIVE"
       error_message = "The version in api_task_definition is not active on AWS."
     }
 
     # Holds in the plan too, so a service is never replaced without a version to start.
     postcondition {
-      condition     = can(regex("(^|:task-definition/)${local.api_name}:[1-9][0-9]*$", self.task_definition))
-      error_message = "A new service needs a version: set api_task_definition, such as ${local.api_name}:12."
+      condition     = can(regex("(^|:task-definition/)${each.value.api_name}:[1-9][0-9]*$", self.task_definition))
+      error_message = "A new service needs a version: set api_task_definition, such as ${each.value.api_name}:12."
     }
   }
 

@@ -14,11 +14,11 @@ resource "aws_lb_listener" "https" {
   port              = 443
   protocol          = "HTTPS"
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
-  certificate_arn   = aws_acm_certificate_validation.api.certificate_arn
+  certificate_arn   = aws_acm_certificate_validation.api["production"].certificate_arn
 
   default_action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.api.arn
+    target_group_arn = aws_lb_target_group.api["production"].arn
   }
 }
 
@@ -40,7 +40,9 @@ resource "aws_lb_listener" "http" {
 
 # Where the load balancer sends requests. ECS adds and removes the container's address itself.
 resource "aws_lb_target_group" "api" {
-  name                 = local.api_name
+  for_each = local.environments
+
+  name                 = each.value.api_name
   target_type          = "ip"
   protocol             = "HTTP"
   port                 = local.api_port
