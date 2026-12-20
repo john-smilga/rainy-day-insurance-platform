@@ -103,7 +103,7 @@ run "only_the_load_balancer_reaches_the_container" {
   }
 
   assert {
-    condition     = aws_subnet.public.availability_zone != aws_subnet.public_b.availability_zone
+    condition     = aws_subnet.public["production"].availability_zone != aws_subnet.public_b["production"].availability_zone
     error_message = "The two subnets must be in different zones."
   }
 }
@@ -122,14 +122,14 @@ run "the_container_has_no_public_address" {
 
   assert {
     condition = (
-      aws_subnet.private.vpc_id == "vpc-main" &&
-      aws_subnet.private.cidr_block == "10.0.10.0/24" &&
-      aws_subnet.private.availability_zone == aws_subnet.public.availability_zone &&
-      aws_subnet.private.map_public_ip_on_launch == false &&
-      aws_subnet.private_b.vpc_id == "vpc-main" &&
-      aws_subnet.private_b.cidr_block == "10.0.11.0/24" &&
-      aws_subnet.private_b.availability_zone == aws_subnet.public_b.availability_zone &&
-      aws_subnet.private_b.map_public_ip_on_launch == false
+      aws_subnet.private["production"].vpc_id == "vpc-main" &&
+      aws_subnet.private["production"].cidr_block == "10.0.10.0/24" &&
+      aws_subnet.private["production"].availability_zone == aws_subnet.public["production"].availability_zone &&
+      aws_subnet.private["production"].map_public_ip_on_launch == false &&
+      aws_subnet.private_b["production"].vpc_id == "vpc-main" &&
+      aws_subnet.private_b["production"].cidr_block == "10.0.11.0/24" &&
+      aws_subnet.private_b["production"].availability_zone == aws_subnet.public_b["production"].availability_zone &&
+      aws_subnet.private_b["production"].map_public_ip_on_launch == false
     )
     error_message = "Each private subnet must share a zone with its public one and give out no public addresses."
   }
@@ -140,34 +140,34 @@ run "the_container_reaches_out_through_the_nat_gateway_only" {
 
   assert {
     condition = (
-      aws_route.nat.route_table_id == "rtb-private" &&
-      aws_route.nat.destination_cidr_block == "0.0.0.0/0" &&
-      aws_route.nat.nat_gateway_id == "nat-main" &&
-      aws_route.nat.gateway_id == null
+      aws_route.nat["production"].route_table_id == "rtb-private" &&
+      aws_route.nat["production"].destination_cidr_block == "0.0.0.0/0" &&
+      aws_route.nat["production"].nat_gateway_id == "nat-main" &&
+      aws_route.nat["production"].gateway_id == null
     )
     error_message = "The private route table must send outgoing traffic to the NAT gateway."
   }
 
   assert {
     condition = (
-      aws_route_table_association.private.subnet_id == "subnet-private-a" &&
-      aws_route_table_association.private.route_table_id == "rtb-private" &&
-      aws_route_table_association.private_b.subnet_id == "subnet-private-b" &&
-      aws_route_table_association.private_b.route_table_id == "rtb-private"
+      aws_route_table_association.private["production"].subnet_id == "subnet-private-a" &&
+      aws_route_table_association.private["production"].route_table_id == "rtb-private" &&
+      aws_route_table_association.private_b["production"].subnet_id == "subnet-private-b" &&
+      aws_route_table_association.private_b["production"].route_table_id == "rtb-private"
     )
     error_message = "Both private subnets must use the private route table."
   }
 
   assert {
     condition = (
-      aws_nat_gateway.main.connectivity_type == "public" &&
-      aws_nat_gateway.main.subnet_id == "subnet-public-a" &&
-      aws_nat_gateway.main.allocation_id == "eipalloc-nat" &&
-      aws_route_table_association.public.subnet_id == "subnet-public-a" &&
-      aws_route_table_association.public.route_table_id == "rtb-public" &&
-      aws_route.internet.route_table_id == "rtb-public" &&
-      aws_route.internet.destination_cidr_block == "0.0.0.0/0" &&
-      aws_route.internet.gateway_id == "igw-main"
+      aws_nat_gateway.main["production"].connectivity_type == "public" &&
+      aws_nat_gateway.main["production"].subnet_id == "subnet-public-a" &&
+      aws_nat_gateway.main["production"].allocation_id == "eipalloc-nat" &&
+      aws_route_table_association.public["production"].subnet_id == "subnet-public-a" &&
+      aws_route_table_association.public["production"].route_table_id == "rtb-public" &&
+      aws_route.internet["production"].route_table_id == "rtb-public" &&
+      aws_route.internet["production"].destination_cidr_block == "0.0.0.0/0" &&
+      aws_route.internet["production"].gateway_id == "igw-main"
     )
     error_message = "The NAT gateway must be in a public subnet that reaches the internet."
   }

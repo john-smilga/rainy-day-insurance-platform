@@ -10,8 +10,8 @@ resource "aws_route53_record" "api" {
   type    = "A"
 
   alias {
-    name                   = aws_lb.api.dns_name
-    zone_id                = aws_lb.api.zone_id
+    name                   = aws_lb.api[local.network_of[each.key]].dns_name
+    zone_id                = aws_lb.api[local.network_of[each.key]].zone_id
     evaluate_target_health = false
   }
 

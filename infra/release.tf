@@ -27,7 +27,7 @@ locals {
       Resource = local.api_service[name]
       Condition = {
         ArnLike                     = { "ecs:task-definition" = local.api_family[name] }
-        "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private[local.network_of[name]].id, aws_subnet.private_b[local.network_of[name]].id] }
         Null                        = { "ecs:capacity-provider" = "true" }
         BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
         StringEqualsIfExists = {

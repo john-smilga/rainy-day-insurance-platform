@@ -181,7 +181,7 @@ resource "aws_ecs_service" "api" {
   health_check_grace_period_seconds = 30
 
   network_configuration {
-    subnets          = [aws_subnet.private.id, aws_subnet.private_b.id]
+    subnets          = [aws_subnet.private[local.network_of[each.key]].id, aws_subnet.private_b[local.network_of[each.key]].id]
     security_groups  = [aws_security_group.api[each.key].id]
     assign_public_ip = false
   }

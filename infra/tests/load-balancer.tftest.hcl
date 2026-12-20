@@ -50,9 +50,9 @@ run "load_balancer" {
 
   assert {
     condition = (
-      aws_lb.api.subnets == toset(["subnet-a", "subnet-b"]) &&
-      aws_lb.api.security_groups == toset(["sg-load-balancer"]) &&
-      aws_lb.api.drop_invalid_header_fields
+      aws_lb.api["production"].subnets == toset(["subnet-a", "subnet-b"]) &&
+      aws_lb.api["production"].security_groups == toset(["sg-load-balancer"]) &&
+      aws_lb.api["production"].drop_invalid_header_fields
     )
     error_message = "The load balancer must use both subnets and its own firewall, and drop invalid headers."
   }
@@ -63,11 +63,11 @@ run "https_goes_to_the_api" {
 
   assert {
     condition = (
-      aws_lb_listener.https.port == 443 &&
-      aws_lb_listener.https.protocol == "HTTPS" &&
-      aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-2021-06" &&
-      aws_lb_listener.https.certificate_arn == aws_acm_certificate.api["production"].arn &&
-      aws_lb_listener.https.default_action[0].target_group_arn == aws_lb_target_group.api["production"].arn
+      aws_lb_listener.https["production"].port == 443 &&
+      aws_lb_listener.https["production"].protocol == "HTTPS" &&
+      aws_lb_listener.https["production"].ssl_policy == "ELBSecurityPolicy-TLS13-1-2-2021-06" &&
+      aws_lb_listener.https["production"].certificate_arn == aws_acm_certificate.api["production"].arn &&
+      aws_lb_listener.https["production"].default_action[0].target_group_arn == aws_lb_target_group.api["production"].arn
     )
     error_message = "Port 443 must use the certificate, allow only TLS 1.2 and 1.3, and forward to the API."
   }
@@ -78,9 +78,9 @@ run "http_only_redirects" {
 
   assert {
     condition = (
-      aws_lb_listener.http.port == 80 &&
-      aws_lb_listener.http.default_action[0].type == "redirect" &&
-      aws_lb_listener.http.default_action[0].redirect[0].protocol == "HTTPS"
+      aws_lb_listener.http["production"].port == 80 &&
+      aws_lb_listener.http["production"].default_action[0].type == "redirect" &&
+      aws_lb_listener.http["production"].default_action[0].redirect[0].protocol == "HTTPS"
     )
     error_message = "Port 80 must only redirect to HTTPS."
   }

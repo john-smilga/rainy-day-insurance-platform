@@ -11,20 +11,29 @@ locals {
   }
 }
 
+locals {
+  database_subnets = merge([for network in keys(local.networks) : {
+    "${network} a" = { network = network, letter = "a", zone = 0 }
+    "${network} b" = { network = network, letter = "b", zone = 1 }
+  }]...)
+}
+
 # No route leads out of these subnets or into them, except inside the network itself.
 resource "aws_subnet" "database" {
-  for_each = { a = 0, b = 1 }
+  for_each = local.database_subnets
 
-  vpc_id                  = aws_vpc.main.id
-  cidr_block              = "10.0.${20 + each.value}.0/24"
-  availability_zone       = data.aws_availability_zones.available.names[each.value]
+  vpc_id                  = aws_vpc.main[each.value.network].id
+  cidr_block              = "${local.networks[each.value.network].range}.${20 + each.value.zone}.0/24"
+  availability_zone       = data.aws_availability_zones.available.names[each.value.zone]
   map_public_ip_on_launch = false
 
-  tags = { Name = "rainy-day-database-${each.key}" }
+  tags = { Name = "rainy-day-database-${each.value.letter}" }
 }
 
 resource "aws_route_table" "database" {
-  vpc_id = aws_vpc.main.id
+  for_each = local.networks
+
+  vpc_id = aws_vpc.main[each.key].id
 
   tags = { Name = "rainy-day-database" }
 }
@@ -33,13 +42,15 @@ resource "aws_route_table_association" "database" {
   for_each = aws_subnet.database
 
   subnet_id      = each.value.id
-  route_table_id = aws_route_table.database.id
+  route_table_id = aws_route_table.database[local.database_subnets[each.key].network].id
 }
 
 # RDS wants subnets in two zones, also for a database that runs in one.
 resource "aws_db_subnet_group" "main" {
+  for_each = local.networks
+
   name       = "rainy-day"
-  subnet_ids = [for subnet in aws_subnet.database : subnet.id]
+  subnet_ids = [for letter in ["a", "b"] : aws_subnet.database["${each.key} ${letter}"].id]
 }
 
 resource "aws_security_group" "database" {
@@ -47,7 +58,7 @@ resource "aws_security_group" "database" {
 
   name        = "rainy-day-database-${each.key}"
   description = "PostgreSQL, ${each.key}"
-  vpc_id      = aws_vpc.main.id
+  vpc_id      = aws_vpc.main[local.network_of[each.key]].id
 
   tags = { Name = "rainy-day-database-${each.key}" }
 }
@@ -95,7 +106,7 @@ resource "aws_db_instance" "main" {
 
   multi_az               = false
   publicly_accessible    = false
-  db_subnet_group_name   = aws_db_subnet_group.main.name
+  db_subnet_group_name   = aws_db_subnet_group.main[local.network_of[each.key]].name
   vpc_security_group_ids = [aws_security_group.database[each.key].id]
 
   # Times are in UTC: night in the United States.

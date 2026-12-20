@@ -36,12 +36,12 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_subnet.database["a"]
+    target          = aws_subnet.database["production a"]
     values          = { id = "subnet-database-a" }
     override_during = plan
   }
   override_resource {
-    target          = aws_subnet.database["b"]
+    target          = aws_subnet.database["production b"]
     values          = { id = "subnet-database-b" }
     override_during = plan
   }
@@ -91,7 +91,7 @@ run "both_databases_are_private_and_encrypted" {
       database.multi_az == false &&
       database.storage_encrypted &&
       database.publicly_accessible == false &&
-      database.db_subnet_group_name == aws_db_subnet_group.main.name &&
+      database.db_subnet_group_name == aws_db_subnet_group.main["production"].name &&
       database.vpc_security_group_ids == toset(["sg-${name}"])
     )])
     error_message = "Each database must be small, encrypted, private, and behind its own firewall."
@@ -158,18 +158,18 @@ run "the_database_subnets_are_cut_off" {
     condition = { for name, subnet in aws_subnet.database : name => [
       subnet.vpc_id, subnet.cidr_block, subnet.availability_zone, subnet.map_public_ip_on_launch,
       ] } == {
-      a = ["vpc-main", "10.0.20.0/24", "us-east-1a", false]
-      b = ["vpc-main", "10.0.21.0/24", "us-east-1b", false]
+      "production a" = ["vpc-main", "10.0.20.0/24", "us-east-1a", false]
+      "production b" = ["vpc-main", "10.0.21.0/24", "us-east-1b", false]
     }
     error_message = "The databases need two subnets of their own, in two zones, without public addresses."
   }
 
   assert {
     condition = (
-      aws_db_subnet_group.main.subnet_ids == toset(["subnet-database-a", "subnet-database-b"]) &&
+      aws_db_subnet_group.main["production"].subnet_ids == toset(["subnet-database-a", "subnet-database-b"]) &&
       { for name, item in aws_route_table_association.database : name => [item.subnet_id, item.route_table_id] } == {
-        a = ["subnet-database-a", "rtb-database"]
-        b = ["subnet-database-b", "rtb-database"]
+        "production a" = ["subnet-database-a", "rtb-database"]
+        "production b" = ["subnet-database-b", "rtb-database"]
       }
     )
     error_message = "The databases must be in their own subnets, which use their own route table."

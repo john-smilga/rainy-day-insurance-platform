@@ -146,7 +146,7 @@ run "only_the_staging_name_leads_to_the_staging_api" {
 
   assert {
     condition = { for name, rule in aws_lb_listener_rule.api : name => jsonencode([
-      rule.listener_arn == aws_lb_listener.https.arn,
+      rule.listener_arn == aws_lb_listener.https["production"].arn,
       one(rule.action).type,
       one(rule.action).target_group_arn == aws_lb_target_group.api["staging"].arn,
       one(one(rule.condition).host_header).values,
@@ -155,7 +155,7 @@ run "only_the_staging_name_leads_to_the_staging_api" {
   }
 
   assert {
-    condition     = aws_lb_listener.https.default_action[0].target_group_arn == aws_lb_target_group.api["production"].arn
+    condition     = aws_lb_listener.https["production"].default_action[0].target_group_arn == aws_lb_target_group.api["production"].arn
     error_message = "Everything else must go to production."
   }
 
