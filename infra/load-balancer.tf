@@ -1,7 +1,7 @@
 resource "aws_lb" "api" {
-  for_each = local.networks
+  for_each = local.environments
 
-  name                       = local.api_name
+  name                       = each.value.api_name
   load_balancer_type         = "application"
   internal                   = false
   subnets                    = [aws_subnet.public[each.key].id, aws_subnet.public_b[each.key].id]
@@ -12,7 +12,7 @@ resource "aws_lb" "api" {
 }
 
 resource "aws_lb_listener" "https" {
-  for_each = local.networks
+  for_each = local.environments
 
   load_balancer_arn = aws_lb.api[each.key].arn
   port              = 443
@@ -26,36 +26,8 @@ resource "aws_lb_listener" "https" {
   }
 }
 
-# The default above is production. Every copy gets the requests for its own name.
-resource "aws_lb_listener_rule" "api" {
-  for_each = local.copies
-
-  listener_arn = aws_lb_listener.https[local.network_of[each.key]].arn
-
-  action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.api[each.key].arn
-  }
-
-  condition {
-    host_header {
-      values = [each.value.api_host]
-    }
-  }
-}
-
-# Only after the rule: without it, a request for a copy would go to production.
-resource "aws_lb_listener_certificate" "api" {
-  for_each = local.copies
-
-  listener_arn    = aws_lb_listener.https[local.network_of[each.key]].arn
-  certificate_arn = aws_acm_certificate_validation.api[each.key].certificate_arn
-
-  depends_on = [aws_lb_listener_rule.api]
-}
-
 resource "aws_lb_listener" "http" {
-  for_each = local.networks
+  for_each = local.environments
 
   load_balancer_arn = aws_lb.api[each.key].arn
   port              = 80
@@ -80,7 +52,7 @@ resource "aws_lb_target_group" "api" {
   target_type          = "ip"
   protocol             = "HTTP"
   port                 = local.api_port
-  vpc_id               = aws_vpc.main[local.network_of[each.key]].id
+  vpc_id               = aws_vpc.main[each.key].id
   deregistration_delay = 30
 
   health_check {

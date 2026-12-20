@@ -1,17 +1,13 @@
-# One PostgreSQL database for each environment. They share the network and nothing else.
+# One PostgreSQL database for each environment, each in its own network.
 
 locals {
   database_port = 5432
 
   databases = {
-    # "last_copy" is the snapshot a database leaves behind when it is deleted. It does not depend on the
-    # protection, which has to be switched off before a wanted deletion.
-    production = { backup_days = 7, protected = true, last_copy = "rainy-day-production-final" }
-    staging    = { backup_days = 1, protected = false, last_copy = null }
+    production = { backup_days = 7 }
+    staging    = { backup_days = 1 }
   }
-}
 
-locals {
   database_subnets = merge([for network in keys(local.networks) : {
     "${network} a" = { network = network, letter = "a", zone = 0 }
     "${network} b" = { network = network, letter = "b", zone = 1 }
@@ -27,7 +23,7 @@ resource "aws_subnet" "database" {
   availability_zone       = data.aws_availability_zones.available.names[each.value.zone]
   map_public_ip_on_launch = false
 
-  tags = { Name = "rainy-day-database-${each.value.letter}" }
+  tags = { Name = "rainy-day-database-${each.value.letter}${local.networks[each.value.network].ending}" }
 }
 
 resource "aws_route_table" "database" {
@@ -35,7 +31,7 @@ resource "aws_route_table" "database" {
 
   vpc_id = aws_vpc.main[each.key].id
 
-  tags = { Name = "rainy-day-database" }
+  tags = { Name = "rainy-day-database${each.value.ending}" }
 }
 
 resource "aws_route_table_association" "database" {
@@ -49,7 +45,7 @@ resource "aws_route_table_association" "database" {
 resource "aws_db_subnet_group" "main" {
   for_each = local.networks
 
-  name       = "rainy-day"
+  name       = "rainy-day${each.value.ending}"
   subnet_ids = [for letter in ["a", "b"] : aws_subnet.database["${each.key} ${letter}"].id]
 }
 
@@ -58,7 +54,7 @@ resource "aws_security_group" "database" {
 
   name        = "rainy-day-database-${each.key}"
   description = "PostgreSQL, ${each.key}"
-  vpc_id      = aws_vpc.main[local.network_of[each.key]].id
+  vpc_id      = aws_vpc.main[each.key].id
 
   tags = { Name = "rainy-day-database-${each.key}" }
 }
@@ -106,7 +102,7 @@ resource "aws_db_instance" "main" {
 
   multi_az               = false
   publicly_accessible    = false
-  db_subnet_group_name   = aws_db_subnet_group.main[local.network_of[each.key]].name
+  db_subnet_group_name   = aws_db_subnet_group.main[each.key].name
   vpc_security_group_ids = [aws_security_group.database[each.key].id]
 
   # Times are in UTC: night in the United States.
@@ -116,11 +112,11 @@ resource "aws_db_instance" "main" {
   auto_minor_version_upgrade = true
   apply_immediately          = false
 
-  deletion_protection       = each.value.protected
-  skip_final_snapshot       = each.value.last_copy == null
-  final_snapshot_identifier = each.value.last_copy
-  copy_tags_to_snapshot     = true
-  delete_automated_backups  = true
+  # All data is made up and can be filled in again, so "pnpm aws:down" may delete the databases with their backups.
+  deletion_protection      = false
+  skip_final_snapshot      = true
+  copy_tags_to_snapshot    = true
+  delete_automated_backups = true
 }
 
 # RDS makes the secrets, so the tag of the project does not reach them by itself.

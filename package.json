@@ -15,9 +15,12 @@
     "docker:run:api": "docker run --rm --name rainy-day-api --network rainy-day -e DATABASE_IN_DOCKER=true -e DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day -p 127.0.0.1:4000:4000 rainy-day-api",
     "db:start": "docker compose up --detach --wait database",
     "db:stop": "docker compose stop database",
+    "db:seed": "pnpm --filter @rainy-day/api seed",
     "api:release": "node infra/scripts/cli.mjs release",
     "api:rollback": "node infra/scripts/cli.mjs rollback",
-    "web:deploy": "node infra/scripts/cli.mjs web"
+    "web:deploy": "node infra/scripts/cli.mjs web",
+    "aws:up": "node infra/scripts/cli.mjs up",
+    "aws:down": "node infra/scripts/cli.mjs down"
   },
   "devDependencies": {
     "@rainy-day/eslint-config": "workspace:*",

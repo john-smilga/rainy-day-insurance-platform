@@ -7,18 +7,33 @@ mock_provider "aws" {
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
   override_resource {
-    target          = aws_subnet.public
+    target          = aws_subnet.public["production"]
     values          = { id = "subnet-a" }
     override_during = plan
   }
   override_resource {
-    target          = aws_subnet.public_b
+    target          = aws_subnet.public["staging"]
+    values          = { id = "subnet-a-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.public_b["production"]
     values          = { id = "subnet-b" }
     override_during = plan
   }
   override_resource {
-    target          = aws_security_group.load_balancer
+    target          = aws_subnet.public_b["staging"]
+    values          = { id = "subnet-b-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_security_group.load_balancer["production"]
     values          = { id = "sg-load-balancer" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_security_group.load_balancer["staging"]
+    values          = { id = "sg-load-balancer-staging" }
     override_during = plan
   }
   override_resource {
@@ -35,8 +50,13 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_lb.api
+    target          = aws_lb.api["production"]
     values          = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/app/example/0", dns_name = "load-balancer.example.com", zone_id = "ZEXAMPLE" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_lb.api["staging"]
+    values          = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/app/example/0-staging", dns_name = "load-balancer-staging.example.com", zone_id = "ZEXAMPLE-staging" }
     override_during = plan
   }
 }
@@ -55,6 +75,14 @@ run "load_balancer" {
       aws_lb.api["production"].drop_invalid_header_fields
     )
     error_message = "The load balancer must use both subnets and its own firewall, and drop invalid headers."
+  }
+
+  assert {
+    condition = { for name, balancer in aws_lb.api : name => [balancer.name, join(" ", sort(balancer.subnets)), one(balancer.security_groups)] } == {
+      production = ["rainy-day-api", "subnet-a subnet-b", "sg-load-balancer"]
+      staging    = ["rainy-day-api-staging", "subnet-a-staging subnet-b-staging", "sg-load-balancer-staging"]
+    }
+    error_message = "Each environment must have a load balancer in its own network."
   }
 }
 

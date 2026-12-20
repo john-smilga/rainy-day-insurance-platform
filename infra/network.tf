@@ -10,12 +10,11 @@ data "aws_availability_zones" "available" {
 }
 
 locals {
-  networks = {
-    production = { range = "10.0" }
-  }
-
-  # The network each environment lives in.
-  network_of = { production = "production", staging = "production" }
+  # Every environment has a network of its own, and nothing connects the two. The names of production have no ending.
+  networks = { for name, settings in local.environment_settings : name => {
+    range  = settings.network
+    ending = name == "production" ? "" : "-${name}"
+  } }
 
   load_balancer_ports = merge([for network in keys(local.networks) : {
     "${network} http"  = { network = network, name = "HTTP", port = 80 }
@@ -30,7 +29,7 @@ resource "aws_vpc" "main" {
   enable_dns_support   = true
   enable_dns_hostnames = true
 
-  tags = { Name = "rainy-day" }
+  tags = { Name = "rainy-day${each.value.ending}" }
 }
 
 resource "aws_subnet" "public" {
@@ -40,7 +39,7 @@ resource "aws_subnet" "public" {
   cidr_block        = "${each.value.range}.0.0/24"
   availability_zone = data.aws_availability_zones.available.names[0]
 
-  tags = { Name = "rainy-day-public" }
+  tags = { Name = "rainy-day-public${each.value.ending}" }
 }
 
 # A load balancer needs subnets in two zones.
@@ -51,7 +50,7 @@ resource "aws_subnet" "public_b" {
   cidr_block        = "${each.value.range}.1.0/24"
   availability_zone = data.aws_availability_zones.available.names[1]
 
-  tags = { Name = "rainy-day-public-b" }
+  tags = { Name = "rainy-day-public-b${each.value.ending}" }
 }
 
 resource "aws_internet_gateway" "main" {
@@ -59,7 +58,7 @@ resource "aws_internet_gateway" "main" {
 
   vpc_id = aws_vpc.main[each.key].id
 
-  tags = { Name = "rainy-day" }
+  tags = { Name = "rainy-day${each.value.ending}" }
 }
 
 resource "aws_route_table" "public" {
@@ -67,7 +66,7 @@ resource "aws_route_table" "public" {
 
   vpc_id = aws_vpc.main[each.key].id
 
-  tags = { Name = "rainy-day-public" }
+  tags = { Name = "rainy-day-public${each.value.ending}" }
 }
 
 resource "aws_route" "internet" {
@@ -101,7 +100,7 @@ resource "aws_subnet" "private" {
   availability_zone       = data.aws_availability_zones.available.names[0]
   map_public_ip_on_launch = false
 
-  tags = { Name = "rainy-day-private" }
+  tags = { Name = "rainy-day-private${each.value.ending}" }
 }
 
 resource "aws_subnet" "private_b" {
@@ -112,26 +111,26 @@ resource "aws_subnet" "private_b" {
   availability_zone       = data.aws_availability_zones.available.names[1]
   map_public_ip_on_launch = false
 
-  tags = { Name = "rainy-day-private-b" }
+  tags = { Name = "rainy-day-private-b${each.value.ending}" }
 }
 
 resource "aws_eip" "nat" {
-  for_each = local.networks
+  for_each = local.environments
 
   domain = "vpc"
 
-  tags = { Name = "rainy-day-nat" }
+  tags = { Name = "rainy-day-nat${local.networks[each.key].ending}" }
 }
 
 # The way out for the private subnets. It lets connections out and none in.
 resource "aws_nat_gateway" "main" {
-  for_each = local.networks
+  for_each = local.environments
 
   connectivity_type = "public"
   allocation_id     = aws_eip.nat[each.key].id
   subnet_id         = aws_subnet.public[each.key].id
 
-  tags = { Name = "rainy-day" }
+  tags = { Name = "rainy-day${local.networks[each.key].ending}" }
 
   depends_on = [
     aws_route.internet,
@@ -144,11 +143,11 @@ resource "aws_route_table" "private" {
 
   vpc_id = aws_vpc.main[each.key].id
 
-  tags = { Name = "rainy-day-private" }
+  tags = { Name = "rainy-day-private${each.value.ending}" }
 }
 
 resource "aws_route" "nat" {
-  for_each = local.networks
+  for_each = local.environments
 
   route_table_id         = aws_route_table.private[each.key].id
   destination_cidr_block = "0.0.0.0/0"
@@ -174,7 +173,7 @@ resource "aws_security_group" "api" {
 
   name        = each.value.api_name
   description = "API container"
-  vpc_id      = aws_vpc.main[local.network_of[each.key]].id
+  vpc_id      = aws_vpc.main[each.key].id
 
   tags = { Name = each.value.api_name }
 }
@@ -184,7 +183,7 @@ resource "aws_vpc_security_group_ingress_rule" "api" {
 
   security_group_id            = aws_security_group.api[each.key].id
   description                  = "API port, from the load balancer only"
-  referenced_security_group_id = aws_security_group.load_balancer[local.network_of[each.key]].id
+  referenced_security_group_id = aws_security_group.load_balancer[each.key].id
   ip_protocol                  = "tcp"
   from_port                    = local.api_port
   to_port                      = local.api_port
@@ -204,11 +203,11 @@ resource "aws_vpc_security_group_egress_rule" "https" {
 resource "aws_security_group" "load_balancer" {
   for_each = local.networks
 
-  name        = "${local.api_name}-load-balancer"
+  name        = "${local.api_name}${each.value.ending}-load-balancer"
   description = "Load balancer in front of the API"
   vpc_id      = aws_vpc.main[each.key].id
 
-  tags = { Name = "${local.api_name}-load-balancer" }
+  tags = { Name = "${local.api_name}${each.value.ending}-load-balancer" }
 }
 
 resource "aws_vpc_security_group_ingress_rule" "load_balancer" {
@@ -225,7 +224,7 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer" {
 resource "aws_vpc_security_group_egress_rule" "load_balancer" {
   for_each = local.environments
 
-  security_group_id            = aws_security_group.load_balancer[local.network_of[each.key]].id
+  security_group_id            = aws_security_group.load_balancer[each.key].id
   description                  = "To the API container only"
   referenced_security_group_id = aws_security_group.api[each.key].id
   ip_protocol                  = "tcp"

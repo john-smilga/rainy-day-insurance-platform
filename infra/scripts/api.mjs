@@ -364,6 +364,15 @@ function remindToNote(io, result) {
   );
 }
 
+const hasWorked = (service) => (service.deployments ?? []).some((item) => item.rolloutState === "COMPLETED");
+
+/** Whether an environment has an API: one that ordinary releases can replace, one whose first start failed, or none. */
+export function stateOfApi(outside, environment) {
+  const service = describeService(inEnvironment(outside, environment));
+  if (!service) return "missing";
+  return hasWorked(service) ? "working" : "failed";
+}
+
 /** Refuses a first setup where an ordinary release is the right thing. */
 async function checkFirstSetup(io, service, { emptyAccount }) {
   if (io.onGitHub) throw new PublicError("--first-setup works only on a person's computer.");
@@ -376,9 +385,8 @@ async function checkFirstSetup(io, service, { emptyAccount }) {
     }
     return;
   }
-  const worked = (service.deployments ?? []).some((item) => item.rolloutState === "COMPLETED");
   const failed = primaryDeployment(service)?.rolloutState === "FAILED";
-  if (worked || isDeploying(service) || (await runningContainers(io)).some((item) => item.healthy)) {
+  if (hasWorked(service) || isDeploying(service) || (await runningContainers(io)).some((item) => item.healthy)) {
     throw new PublicError("The service works or is being deployed. Use an ordinary release.");
   }
   if (!failed) throw new PublicError("AWS does not show that the first deployment failed. Nothing was registered.");
@@ -490,7 +498,8 @@ async function releaseToService(io, commit) {
 }
 
 /**
- * Releases the current commit to one environment. With `firstSetup`, only prepares the version Terraform needs.
+ * Releases the current commit to one environment. With `firstSetup`, only prepares the version Terraform needs
+ * and returns its name.
  * Production takes only what staging has tested, unless a person says `withoutStaging`.
  */
 export async function release(outside, environment, { firstSetup = false, emptyAccount = false, withoutStaging = false } = {}) {
@@ -504,7 +513,7 @@ export async function release(outside, environment, { firstSetup = false, emptyA
     if (environment === "production") checkPromotion(io, commit, { withoutStaging: true });
     const name = versionName(io, register(io, prepareVersion(io, commit.slice(0, 12), { mayUpload: true }).version));
     io.log(`Registered ${name}. Give it to Terraform: -var 'api_task_definitions={ ${environment} = "${name}" }'`);
-    return;
+    return name;
   }
 
   if (environment === "production") checkPromotion(io, commit, { withoutStaging });

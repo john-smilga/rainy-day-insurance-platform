@@ -107,6 +107,22 @@ jobs:
             --env DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check
           wait_for /health 200 "$healthy"
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
+      - name: Fill the database twice with the same data
+        run: |
+          query() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "$1"; }
+          rows() { for table in tenants policies claims; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          docker exec api node dist/seed.js
+          first=$(rows)
+          docker exec api node dist/seed.js
+          test "$(rows)" = "$first"
+          test "$(query 'SELECT count(*) FROM policies')" = 500
+          docker exec api node -e '
+            fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
+              const { companies, latestClaims } = await response.json();
+              const policies = companies.reduce((sum, company) => sum + company.policies, 0);
+              process.exit(policies === 500 && latestClaims.length === 10 ? 0 : 1);
+            }).catch(() => process.exit(1));
+          '
       - name: Read the certificates of RDS inside the image
         run: |
           docker exec api node -e '

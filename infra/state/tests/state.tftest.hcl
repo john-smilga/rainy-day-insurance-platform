@@ -56,3 +56,26 @@ run "old_states_can_be_restored" {
     error_message = "Old versions stay for 90 days, and the newest 10 stay longer."
   }
 }
+
+run "the_domain_and_the_images_stay" {
+  command = plan
+
+  assert {
+    condition     = aws_route53_zone.main.name == "rainydayplatform.com"
+    error_message = "The zone must outlive the platform, or its name servers change."
+  }
+
+  assert {
+    condition     = aws_ecr_repository.api.name == "rainy-day-api" && aws_ecr_repository.api.image_tag_mutability == "IMMUTABLE"
+    error_message = "The images must outlive the platform, and none may be replaced."
+  }
+}
+
+run "nobody_can_send_mail_in_the_name_of_the_domain" {
+  command = plan
+
+  assert {
+    condition     = aws_route53_record.no_mail_senders.records == toset(["v=spf1 -all"]) && aws_route53_record.reject_forged_mail.records == toset(["v=DMARC1; p=reject"])
+    error_message = "Receivers must be told to reject every mail of the domain, also while the platform is destroyed."
+  }
+}

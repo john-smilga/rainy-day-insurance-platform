@@ -53,7 +53,7 @@ Small fixes the user asks for directly can skip the plan.
 
 Nothing below happens without a yes from the user for that exact action:
 
-- Creating, changing or deleting anything on AWS. This covers `terraform apply`, `terraform destroy`, `pulumi up`, a release, a rollback and any AWS CLI command that writes.
+- Creating, changing or deleting anything on AWS. This covers `terraform apply`, `terraform destroy`, `pulumi up`, a release, a rollback, `pnpm aws:up`, `pnpm aws:down` and any AWS CLI command that writes.
 - Anything that costs money to leave running. Say the rough monthly cost before asking.
 - Installing software on the machine.
 - Pushing, opening or merging a pull request, or rewriting git history.
@@ -95,6 +95,7 @@ All code here is written for this project. Nothing is copied from another codeba
 - The API and the web app deploy separately, so they are never swapped at the same moment.
 - Merging into `main` also releases the API or the web app to staging on AWS when the change touches a path listed in `.github/workflows/release-api.yml` or `.github/workflows/release-web.yml`. Shared files such as `pnpm-lock.yaml` release both, at the same time and in either order. Compare the changed files with both lists before asking for a merge, and when one matches, name the release in the question. Production follows only after an approval on GitHub, which is the user's: never approve a waiting release without a yes for that exact one, and never use `--without-staging` without one. Never apply Terraform while a release runs.
 - A rollback (`pnpm api:rollback` with versions, or its workflow) changes AWS and needs a yes. Without versions it only reads. After one, automatic API releases to production are paused, and until the next release by hand every web app change is checked against the API that actually runs.
+- `pnpm aws:down` destroys both environments with their data, `pnpm aws:up` builds them again from the newest `main` and fills the databases. `infra/state` holds what stays. While everything is destroyed, a merge starts a release that fails, which does no harm.
 - A change must work in both orders: new API with old web app, and new web app with old API. If either would break, say so plainly before anything is built, and ship it as separate steps: the API serving old and new, then the web app switched over, then the old version removed.
 - Database changes are additive first. A column or table is removed only in a later release, after nothing reads it.
 

@@ -3,7 +3,9 @@ import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
 
-const withDatabase = (reachable: boolean) => createApp({ checkDatabase: async () => reachable });
+const empty = { companies: [], latestClaims: [] };
+const loadOverview = async () => empty;
+const withDatabase = (reachable: boolean) => createApp({ checkDatabase: async () => reachable, loadOverview });
 
 describe("api", () => {
   it("reports healthy, also without a database", async () => {
@@ -30,10 +32,21 @@ describe("api", () => {
     ["/api/health/database", false],
   ])("names staging at %s, and no environment without a name (database: %s)", async (path, reachable) => {
     const checkDatabase = async () => reachable;
-    const staging = await request(createApp({ checkDatabase, environmentName: "staging" })).get(path);
+    const staging = await request(createApp({ checkDatabase, loadOverview, environmentName: "staging" })).get(path);
     expect(staging.headers["x-environment"]).toBe("staging");
-    const unnamed = await request(createApp({ checkDatabase })).get(path);
+    const unnamed = await request(createApp({ checkDatabase, loadOverview })).get(path);
     expect(unnamed.headers["x-environment"]).toBeUndefined();
+  });
+
+  it("gives the overview, or says that it is unavailable without the reason", async () => {
+    const good = await request(withDatabase(true)).get("/api/overview");
+    expect([good.status, good.body, good.headers["cache-control"]]).toEqual([200, empty, "no-store"]);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failing = createApp({ checkDatabase: async () => true, loadOverview: () => Promise.reject(new Error("made-up-reason")) });
+    const bad = await request(failing).get("/api/overview");
+    expect([bad.status, bad.body]).toEqual([503, { status: "unavailable" }]);
+    expect(inspect(logged.mock.calls)).not.toContain("made-up-reason");
+    logged.mockRestore();
   });
 
   it("returns 404 for an unknown route", async () => {

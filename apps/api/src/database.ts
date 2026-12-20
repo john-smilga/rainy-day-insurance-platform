@@ -17,7 +17,7 @@ export function errorCode(error: unknown): string {
   return /^\w{1,60}$/.test(error.name) ? error.name : "unknown";
 }
 
-function logError(error: unknown): void {
+export function logError(error: unknown): void {
   console.error(`database error: ${errorCode(error)}`);
 }
 

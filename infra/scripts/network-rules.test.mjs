@@ -49,13 +49,14 @@ test("sees rules and routes inside another resource", () => {
   }
 });
 
-// Without this order a request for staging could reach production, through the load balancer's default.
-test("the name of a copy becomes public only after the load balancer knows where to send it", () => {
+test("a container starts only when its way in, its way out and its firewall rules are there", () => {
   const dependenciesOf = (type, name) => {
     const [block] = new RegExp(`^resource "${type}" "${name}" \\{[\\s\\S]*?^\\}`, "m").exec(terraform);
     return /^ {2}depends_on = \[([^\]]*)\]/m.exec(block)[1].split(",").map((item) => item.trim());
   };
-  assert.ok(dependenciesOf("aws_lb_listener_certificate", "api").includes("aws_lb_listener_rule.api"));
-  assert.ok(dependenciesOf("aws_route53_record", "api").includes("aws_lb_listener_certificate.api"));
-  assert.ok(dependenciesOf("aws_ecs_service", "api").includes("aws_lb_listener_rule.api"));
+  const service = dependenciesOf("aws_ecs_service", "api");
+  for (const needed of ["aws_lb_listener.https", "aws_route.nat", ...named("aws_vpc_security_group_\\w+_rule")]) {
+    assert.ok(service.includes(needed), needed);
+  }
+  assert.ok(dependenciesOf("aws_route53_record", "api").includes("aws_lb_listener.https"));
 });

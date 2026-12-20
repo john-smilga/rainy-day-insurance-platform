@@ -1,0 +1,35 @@
+import { expect, test } from "vitest";
+import { fillDatabase, readSize, type Query } from "./fill-database.js";
+
+function fakeDatabase(failAt?: string) {
+  const done: string[] = [];
+  const query: Query = async (sql) => {
+    done.push(sql.trim().split(/\s+/).slice(0, 3).join(" "));
+    if (failAt && sql.startsWith(failAt)) throw new Error("made up");
+    return { rows: [] };
+  };
+  return { done, query };
+}
+
+test("fills the three tables in one go and counts the rows", async () => {
+  const { done, query } = fakeDatabase();
+  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, policies: 60, claims: 20 });
+  expect(done[0]).toBe("BEGIN");
+  expect(done.at(-1)).toBe("COMMIT");
+  expect(new Set(done.filter((sql) => sql.startsWith("INSERT")))).toEqual(
+    new Set(["INSERT INTO tenants", "INSERT INTO policies", "INSERT INTO claims"]),
+  );
+});
+
+test("a failure leaves the tables as they were", async () => {
+  const { done, query } = fakeDatabase("INSERT INTO policies");
+  await expect(fillDatabase(query, { tenants: 1, policiesPerTenant: 1 })).rejects.toThrow("made up");
+  expect(done.at(-1)).toBe("ROLLBACK");
+  expect(done).not.toContain("COMMIT");
+});
+
+test("the size is small unless a number says otherwise", () => {
+  expect(readSize({})).toEqual({ tenants: 5, policiesPerTenant: 100 });
+  expect(readSize({ POLICIES_PER_TENANT: "20000" }).policiesPerTenant).toBe(20_000);
+  for (const value of ["", "0", "-1", "1e3", "1000000"]) expect(() => readSize({ POLICIES_PER_TENANT: value })).toThrow("POLICIES_PER_TENANT");
+});

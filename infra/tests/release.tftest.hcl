@@ -35,10 +35,9 @@ mock_provider "aws" {
     values          = { arn = "arn:aws:s3:::made-up-staging-bucket" }
     override_during = plan
   }
-  override_resource {
-    target          = aws_ecr_repository.api
-    values          = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api", repository_url = "registry.example.com/rainy-day-api" }
-    override_during = plan
+  override_data {
+    target = data.aws_ecr_repository.api
+    values = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api", repository_url = "registry.example.com/rainy-day-api" }
   }
   override_resource {
     target          = aws_ecs_cluster.main
@@ -51,13 +50,23 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_subnet.private
+    target          = aws_subnet.private["production"]
     values          = { id = "subnet-private-a" }
     override_during = plan
   }
   override_resource {
-    target          = aws_subnet.private_b
+    target          = aws_subnet.private["staging"]
+    values          = { id = "subnet-private-a-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private_b["production"]
     values          = { id = "subnet-private-b" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private_b["staging"]
+    values          = { id = "subnet-private-b-staging" }
     override_during = plan
   }
   override_resource {
@@ -231,7 +240,7 @@ run "staging_uploads_images_and_never_touches_production" {
       ReadService                = "null"
       RunVersion = jsonencode({
         ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*" }
-        "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a", "subnet-private-b"] }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a-staging", "subnet-private-b-staging"] }
         Null                        = { "ecs:capacity-provider" = "true" }
         BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
         StringEqualsIfExists = {

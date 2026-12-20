@@ -11,8 +11,13 @@ mock_provider "aws" {
     values = { account_id = "000000000000" }
   }
   override_resource {
-    target          = aws_vpc.main
+    target          = aws_vpc.main["production"]
     values          = { id = "vpc-main" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_vpc.main["staging"]
+    values          = { id = "vpc-main-staging" }
     override_during = plan
   }
   override_resource {
@@ -41,13 +46,28 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_subnet.database["staging a"]
+    values          = { id = "subnet-database-a-staging" }
+    override_during = plan
+  }
+  override_resource {
     target          = aws_subnet.database["production b"]
     values          = { id = "subnet-database-b" }
     override_during = plan
   }
   override_resource {
-    target          = aws_route_table.database
+    target          = aws_subnet.database["staging b"]
+    values          = { id = "subnet-database-b-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_route_table.database["production"]
     values          = { id = "rtb-database" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_route_table.database["staging"]
+    values          = { id = "rtb-database-staging" }
     override_during = plan
   }
   override_resource {
@@ -91,7 +111,7 @@ run "both_databases_are_private_and_encrypted" {
       database.multi_az == false &&
       database.storage_encrypted &&
       database.publicly_accessible == false &&
-      database.db_subnet_group_name == aws_db_subnet_group.main["production"].name &&
+      database.db_subnet_group_name == (name == "production" ? "rainy-day" : "rainy-day-staging") &&
       database.vpc_security_group_ids == toset(["sg-${name}"])
     )])
     error_message = "Each database must be small, encrypted, private, and behind its own firewall."
@@ -108,22 +128,19 @@ run "both_databases_are_private_and_encrypted" {
   }
 }
 
-run "production_is_protected_and_nothing_hidden_stays_behind" {
+run "everything_can_be_deleted_and_nothing_stays_behind" {
   command = plan
 
   assert {
-    condition = { for name, database in aws_db_instance.main : name => jsonencode([
-      database.deletion_protection, database.skip_final_snapshot, database.final_snapshot_identifier, database.backup_retention_period,
-      ]) } == {
-      production = jsonencode([true, false, "rainy-day-production-final", 7])
-      staging    = jsonencode([false, true, null, 1])
-    }
-    error_message = "Production must be protected and leave a last copy. Staging may go."
+    condition = alltrue([for database in aws_db_instance.main :
+      !database.deletion_protection && database.skip_final_snapshot && database.delete_automated_backups && database.copy_tags_to_snapshot
+    ])
+    error_message = "A database must not stop the removal of everything, and must not leave a copy that costs money."
   }
 
   assert {
-    condition     = alltrue([for database in aws_db_instance.main : database.copy_tags_to_snapshot && database.delete_automated_backups && database.apply_immediately == false])
-    error_message = "Snapshots must carry the tag, automated backups must go with the database, and changes must wait for the night."
+    condition     = { for name, database in aws_db_instance.main : name => database.backup_retention_period } == { production = 7, staging = 1 }
+    error_message = "Both databases need their daily backups while they exist."
   }
 }
 
@@ -160,6 +177,8 @@ run "the_database_subnets_are_cut_off" {
       ] } == {
       "production a" = ["vpc-main", "10.0.20.0/24", "us-east-1a", false]
       "production b" = ["vpc-main", "10.0.21.0/24", "us-east-1b", false]
+      "staging a"    = ["vpc-main-staging", "10.1.20.0/24", "us-east-1a", false]
+      "staging b"    = ["vpc-main-staging", "10.1.21.0/24", "us-east-1b", false]
     }
     error_message = "The databases need two subnets of their own, in two zones, without public addresses."
   }
@@ -167,9 +186,12 @@ run "the_database_subnets_are_cut_off" {
   assert {
     condition = (
       aws_db_subnet_group.main["production"].subnet_ids == toset(["subnet-database-a", "subnet-database-b"]) &&
+      aws_db_subnet_group.main["staging"].subnet_ids == toset(["subnet-database-a-staging", "subnet-database-b-staging"]) &&
       { for name, item in aws_route_table_association.database : name => [item.subnet_id, item.route_table_id] } == {
         "production a" = ["subnet-database-a", "rtb-database"]
         "production b" = ["subnet-database-b", "rtb-database"]
+        "staging a"    = ["subnet-database-a-staging", "rtb-database-staging"]
+        "staging b"    = ["subnet-database-b-staging", "rtb-database-staging"]
       }
     )
     error_message = "The databases must be in their own subnets, which use their own route table."

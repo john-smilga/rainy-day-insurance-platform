@@ -1,4 +1,5 @@
-# The bucket that holds the Terraform state of both folders. It is kept apart, so destroying the platform leaves it alone.
+# What outlives the platform: the bucket with the Terraform state of both folders, the zone of the domain and the images
+# of the API. It is kept apart, so "pnpm aws:down" leaves it alone.
 terraform {
   required_version = "~> 1.17"
 
@@ -90,4 +91,42 @@ resource "aws_s3_bucket_policy" "state" {
   })
 
   depends_on = [aws_s3_bucket_public_access_block.state]
+}
+
+# The zone of the domain. A new one would get other name servers, which would have to be set where the domain is
+# registered.
+resource "aws_route53_zone" "main" {
+  name = "rainydayplatform.com"
+}
+
+# The domain sends no mail. These two tell receivers to reject anything that claims to come from it.
+resource "aws_route53_record" "no_mail_senders" {
+  zone_id = aws_route53_zone.main.zone_id
+  name    = aws_route53_zone.main.name
+  type    = "TXT"
+  ttl     = 3600
+  records = ["v=spf1 -all"]
+}
+
+resource "aws_route53_record" "reject_forged_mail" {
+  zone_id = aws_route53_zone.main.zone_id
+  name    = "_dmarc.${aws_route53_zone.main.name}"
+  type    = "TXT"
+  ttl     = 3600
+  records = ["v=DMARC1; p=reject"]
+}
+
+# The images of the API. They are small, and the next start can use them again.
+resource "aws_ecr_repository" "api" {
+  name                 = "rainy-day-api"
+  image_tag_mutability = "IMMUTABLE"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+}
+
+output "name_servers" {
+  description = "The name servers to set where the domain is registered."
+  value       = aws_route53_zone.main.name_servers
 }
