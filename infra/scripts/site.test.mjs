@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ENVIRONMENTS } from "./environments.mjs";
+import { ENVIRONMENTS, environmentOf } from "./environments.mjs";
 import { siteChecks } from "./site.mjs";
 
 const COMMIT = "b".repeat(40);
@@ -25,11 +25,11 @@ const json = (body, headers = {}) => ({ status: 200, body: JSON.stringify(body),
 
 /** A made-up site that is right. `change` may replace one answer, by its full address. */
 function fakeSite(environment, change = () => undefined) {
-  const { site, api } = ENVIRONMENTS[environment];
-  const isStaging = environment === "staging";
-  const fileHeaders = { ...FILE_HEADERS, ...(isStaging ? { "x-robots-tag": "noindex, nofollow" } : {}) };
+  const { site, api } = environmentOf(environment);
+  const isCopy = environment !== "production";
+  const fileHeaders = { ...FILE_HEADERS, ...(isCopy ? { "x-robots-tag": "noindex, nofollow" } : {}) };
   const page = html(PAGE, fileHeaders);
-  const label = isStaging ? { "x-environment": "staging" } : {};
+  const label = isCopy ? { "x-environment": environment } : {};
   const answers = {
     [`${site}/`]: page,
     [`${site}/made-up/page`]: page,
@@ -39,10 +39,11 @@ function fakeSite(environment, change = () => undefined) {
     [`${site}/assets/index-bbb.css`]: { status: 200, body: "p{}", headers: { ...fileHeaders, "content-type": "text/css" } },
     [`${site.replace("https", "http")}/`]: { status: 301, headers: { location: `${site}/` } },
   };
-  for (const base of [site, api]) {
-    const headers = { ...label, ...(isStaging && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
+  for (const base of api ? [site, api] : [site]) {
+    const headers = { ...label, ...(isCopy && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
     answers[`${base}/health`] = json({ status: "ok", service: "api" }, headers);
     answers[`${base}/api/health/database`] = json({ status: "ok" }, { ...headers, "cache-control": "no-store" });
+    answers[`${base}/api/overview`] = json({ companies: [{ name: "Made-up Mutual" }] }, headers);
   }
   const io = {
     asked: new Set(),
@@ -87,6 +88,28 @@ for (const environment of ["staging", "production"]) {
     assert.deepEqual([...hosts].sort(), [new URL(site).host, new URL(api).host].sort());
   });
 }
+
+test("a right preview passes, and is asked only through its site", async () => {
+  const io = fakeSite("pr-25");
+  for (const { run } of siteChecks("pr-25", io, { commit: COMMIT })) await run();
+  assert.deepEqual([...new Set([...io.asked].map((url) => new URL(url).host))], ["pr-25.preview.rainydayplatform.com"]);
+});
+
+test("a preview that shows staging, another preview or an empty database fails", async () => {
+  const { site } = environmentOf("pr-25");
+  for (const name of ["staging", "pr-26"]) {
+    const answer = json({ status: "ok", service: "api" }, { "x-environment": name, "x-robots-tag": "noindex" });
+    const messages = await failures("pr-25", (url) => (url === `${site}/health` ? answer : undefined));
+    assert.ok(messages.some((text) => /another environment/.test(text)));
+  }
+  const empty = json({ companies: [] }, { "x-environment": "pr-25", "x-robots-tag": "noindex" });
+  const messages = await failures("pr-25", (url) => (url === `${site}/api/overview` ? empty : undefined));
+  assert.ok(messages.some((text) => /overview .*expected answer/.test(text)));
+});
+
+test("there is no other environment", () => {
+  for (const name of ["", "pr-0", "pr-025", "pr-50000", "toString", "pr-1/x"]) assert.throws(() => siteChecks(name, {}));
+});
 
 const { site: SITE, api: API } = ENVIRONMENTS.staging;
 const at = (address, answer) => (url) => (url === address ? answer : undefined);

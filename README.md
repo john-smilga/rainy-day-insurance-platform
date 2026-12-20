@@ -148,8 +148,35 @@ flowchart TB
   gate -->|no| blocked[Blocked]
 ```
 
-- The checks have no access to AWS. The Terraform tests run against a mocked provider.
+- The three checks have no access to AWS. The Terraform tests run against a mocked provider.
 - The API image is built and started on ARM, like the container on AWS. It first runs without a database. Then it runs its migrations twice on a real PostgreSQL, and has to reach it as the user that cannot change tables.
+
+## The preview of a pull request
+
+Every pull request from this repository also gets an environment of its own, at an address such as `pr-25.preview.rainydayplatform.com`. It has its own API, web app and database with made-up data, so a change of the tables can be tried before it reaches staging. Closing the pull request removes all of it.
+
+```mermaid
+flowchart TB
+  visitor([Visitor of pr-25]) --> cdn["CloudFront, one for all previews"]
+  cdn -->|files| bucket[("S3, folder pr-25")]
+  cdn -->|"/api/*"| balancer[Load balancer of staging]
+  subgraph network ["Network of staging"]
+    balancer -->|address of pr-25| preview[API of pr-25]
+    balancer -->|address of staging| staging[API of staging]
+    subgraph server ["Database server of staging"]
+      previewData[("Database pr_25")]
+      stagingData[(Database of staging)]
+    end
+    preview --> previewData
+    staging --> stagingData
+  end
+```
+
+- Terraform makes what all previews share and what stays. Pulumi, in TypeScript, makes what comes and goes with a pull request: the version of the API, its container and its way through the load balancer. Each preview is a Pulumi stack of its own.
+- Every new commit updates the preview. While its API is stopped, short-lived containers make the database new, run the migrations of the branch and fill it. Then the API starts, the web app is uploaded and the tests of the site run.
+- Previews have their own image store, so production can never start an image from one.
+- They share the database users of staging, because all data there is made up. Pull requests from forks get no preview and no access to AWS.
+- The removal runs the workflow and scripts of `main`. An address without a preview gives an error and never shows staging.
 
 ## Tech
 
@@ -157,10 +184,10 @@ flowchart TB
 - API: Node 22, Express 5
 - Database: PostgreSQL 18 on RDS, and in Docker for local development, with Drizzle for the tables and migrations
 - Language: TypeScript in strict mode
-- Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch
+- Infrastructure: Terraform, Pulumi for the previews, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch
 - Linting: ESLint with typescript-eslint and the React hooks rules
 - Checks and releases: GitHub Actions, signed in to AWS with OpenID Connect
-- Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
+- Tests: Vitest, Supertest, Node's test runner, Terraform and Pulumi tests without AWS
 - Monorepo: pnpm workspaces, Turborepo
 
 ## Layout
@@ -172,7 +199,8 @@ apps/
 packages/
   eslint-config/  Lint rules for the whole repository
 infra/            Terraform: production and staging, with network, APIs, databases, load balancer, sites, DNS, release roles
-  scripts/        Scripts for releases, and for building and destroying everything
+  preview/        Pulumi: the preview of a pull request
+  scripts/        Scripts for releases and previews, and for building and destroying everything
   state/          Terraform: what stays, which is the state, the domain's zone and the image store
-tests/            Checks of a running site, used on staging after each release
+tests/            Checks of a running site, used on staging after each release and on every preview
 ```

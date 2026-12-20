@@ -88,10 +88,13 @@ function readArguments() {
     const only = (...names) => given.every((name) => names.includes(name));
     // An option given twice would silently count with its last value.
     if (tokens.filter((token) => token.kind === "option").length !== given.length) return undefined;
-    if (command === "preview-remove") {
+    if (command === "preview" || command === "preview-remove") {
       const [, number] = positionals;
       if (positionals.length !== 2 || !only() || !(/^[1-9][0-9]{0,4}$/.test(number) && Number(number) < 50_000)) return undefined;
-      return async () => (await import("./preview.mjs")).removePreview(io, Number(number));
+      return async () => {
+        const { makePreview, removePreview } = await import("./preview.mjs");
+        await (command === "preview" ? makePreview : removePreview)(io, Number(number));
+      };
     }
     const takesEnvironment = command === "release" || command === "web";
     if (positionals.length !== (takesEnvironment ? 2 : 1)) return undefined;
@@ -127,7 +130,7 @@ const command = readArguments();
 if (!command) {
   console.error(
     "Usage: node infra/scripts/cli.mjs release <staging|production> [--first-setup [--empty-account] | --without-staging] | " +
-      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging] | up [--yes] | down [--yes] | preview-remove <number>",
+      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging] | up [--yes] | down [--yes] | preview <number> | preview-remove <number>",
   );
   process.exit(1);
 }

@@ -1,8 +1,11 @@
 // The environments of pull requests. Pulumi makes and removes their parts on AWS, see infra/preview. Their database,
 // files and images are handled here.
 
-import { PublicError, REGION } from "./common.mjs";
+import { uploadImage } from "./api.mjs";
+import { PublicError, REGION, currentCommit, refuseUncommitted } from "./common.mjs";
+import { previewOf } from "./environments.mjs";
 import { runContainer } from "./run-once.mjs";
+import { deployPreviewWeb } from "./web.mjs";
 
 const STATE_BUCKET = "rainy-day-insurance-platform-terraform-state";
 const FOLDER = "infra/preview";
@@ -26,25 +29,37 @@ const listStacks = (io) => JSON.parse(pulumi(io, ["stack", "ls", "--json"])).map
 /** Where staging is, written down by infra/previews.tf. */
 function readSettings(io) {
   const settings = JSON.parse(io.run("aws", ["s3", "cp", `s3://${STATE_BUCKET}/previews/settings.json`, "-", "--region", REGION]));
-  if (!/^rainy-day-web-preview-[0-9a-f]{26}$/.test(settings.bucket ?? "")) throw new PublicError("The settings of the previews are not complete.");
+  // The sign-in to AWS goes to the image store, so it may be no other address.
+  const isRight =
+    /^rainy-day-web-preview-[0-9a-f]{26}$/.test(settings.bucket ?? "") &&
+    settings.family === "rainy-day-api-preview" &&
+    /^[0-9]{12}\.dkr\.ecr\.us-east-1\.amazonaws\.com\/rainy-day-api-preview$/.test(settings.imageStore ?? "");
+  if (!isRight) throw new PublicError("The settings of the previews are not right.");
   return settings;
 }
 
-/** Changes the database of a preview with a container of its version, as the main user. */
-function changeDatabase(io, settings, name, version, action) {
+/** Runs a command in a container of the version of a preview. Only the main user may change databases and tables. */
+function runCommand(io, settings, { name, version, what, command, asMainUser = false }) {
   return runContainer(io, {
     label: name,
-    what: `${action} the database`,
-    command: ["node", "dist/preview-database.js", action],
+    what,
+    command: ["node", ...command],
     version,
     network: {
       awsvpcConfiguration: { subnets: settings.subnetIds, securityGroups: [settings.securityGroupId], assignPublicIp: "DISABLED" },
     },
-    roleArn: settings.migrateRoleArn,
+    ...(asMainUser ? { roleArn: settings.migrateRoleArn } : {}),
     tags: { Environment: "preview" },
     logs: settings.container.logConfiguration.options["awslogs-group"],
   });
 }
+
+const changeDatabase = (io, settings, name, version, action) =>
+  runCommand(io, settings, {
+    ...{ name, version, what: `${action} the database`, command: ["dist/preview-database.js", action], asMainUser: true },
+  });
+
+const versionOf = (io, name) => JSON.parse(pulumi(io, ["stack", "output", "--json", "--stack", name])).taskDefinition;
 
 function destroyStack(io, name, { yes }) {
   // Without a yes, Pulumi shows what it will remove and asks.
@@ -71,17 +86,60 @@ function removeImages(io, repository, name) {
   }
 }
 
+/** Makes the environment of a pull request, or brings it to the commit that is checked out. The data is new each time. */
+export async function makePreview(io, number) {
+  // Only the workflow knows that the pull request is open, so that closing it will remove the preview again.
+  if (!io.onGitHub) throw new PublicError("Only the workflow on GitHub makes a preview. Open a pull request.");
+  const { name, site } = previewOf(number);
+  refuseUncommitted(io, "the preview");
+  const commit = currentCommit(io);
+  const settings = readSettings(io);
+  const tag = `${name}-${commit.slice(0, 12)}`;
+  uploadImage(io, settings.family, settings.imageStore, tag);
+
+  io.run("pnpm", ["--filter", "@rainy-day/preview", "build"], { show: true, timeoutMs: FILES_TIMEOUT_MS });
+  pulumi(io, ["stack", "select", name, "--create", "--non-interactive"]);
+  const update = (containers) => {
+    const input = { number, image: `${settings.imageStore}:${tag}`, containers, settings };
+    const args = ["up", "--stack", name, "--yes", "--skip-preview", "--non-interactive"];
+    pulumi(io, args, { show: true, env: { PREVIEW_INPUT: JSON.stringify(input) } });
+  };
+  // No API runs while its database is made, so nobody sees it half finished.
+  update(0);
+  const version = versionOf(io, name);
+  if (!version) throw new PublicError(`Pulumi did not name the version of ${name}.`);
+  await changeDatabase(io, settings, name, version, "create");
+  await runCommand(io, settings, { name, version, what: "update the tables", command: ["dist/migrate.js"], asMainUser: true });
+  await runCommand(io, settings, { name, version, what: "fill the database", command: ["dist/seed.js"] });
+  io.log(`The database of ${name} holds made-up data.`);
+  update(1);
+  io.log(`The API of ${name} runs.`);
+
+  await deployPreviewWeb(io, name, settings.bucket, commit);
+  io.log(`The preview is ready: ${site}`);
+}
+
 /** Removes everything of one preview. It can run again when something failed, also for one that never was complete. */
 export async function removePreview(io, number) {
   const name = `pr-${number}`;
   const settings = readSettings(io);
+  let problem;
   if (listStacks(io).includes(name)) {
     // The database is made only after Pulumi has named a version.
-    const { taskDefinition } = JSON.parse(pulumi(io, ["stack", "output", "--json", "--stack", name]));
-    if (taskDefinition) await changeDatabase(io, settings, name, taskDefinition, "drop");
+    const version = versionOf(io, name);
+    try {
+      if (version) await changeDatabase(io, settings, name, version, "drop");
+    } catch (error) {
+      // The command comes from the branch, which may have broken it. What costs money goes all the same.
+      problem = error;
+    }
     destroyStack(io, name, { yes: true });
   }
   aws(io, ["s3", "rm", `s3://${settings.bucket}/${name}/`, "--recursive", "--quiet"], { timeoutMs: FILES_TIMEOUT_MS });
   removeImages(io, settings.family, name);
+  if (problem) {
+    io.log(`Only the database of ${name} is left. It goes with the server of staging.`);
+    throw problem;
+  }
   io.log(`Nothing is left of the preview ${name}.`);
 }

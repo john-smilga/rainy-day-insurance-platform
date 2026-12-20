@@ -173,7 +173,15 @@ When one of them fails, fix the cause and run the same command again. If `aws:up
 
 Right after `aws:up`, a computer that asked for a name in between can remember for some minutes that it did not exist.
 
-## Remove the preview of a pull request
+## The preview of a pull request
+
+Opening a pull request makes its preview, and every commit updates it. The address is on the page of the pull request. Nothing is made while staging does not exist: after `aws:up`, start the job "Make the preview" again on the Actions page, or push a commit.
+
+To test its site from a computer:
+
+```
+SITE=pr-<number> node --test tests/site.test.mjs
+```
 
 Closing the pull request removes it. When that job failed, start it again on the Actions page, or:
 
