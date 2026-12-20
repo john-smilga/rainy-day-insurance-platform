@@ -26,3 +26,7 @@ test("every claim belongs to a policy of the same tenant", () => {
     }
   }
 });
+
+test("every tenant has claims of every channel", () => {
+  for (const { claims } of everything()) expect(new Set(claims.map(({ channel }) => channel))).toEqual(new Set(["web", "phone", "agent"]));
+});

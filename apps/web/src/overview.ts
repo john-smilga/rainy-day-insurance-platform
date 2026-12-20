@@ -12,6 +12,8 @@ export interface Claim {
   status: string;
   amountCents: number;
   reportedOn: string;
+  /** Missing while an older API still runs. */
+  channel?: string;
 }
 
 export interface Overview {
@@ -32,7 +34,8 @@ const isCompany = (value: unknown): value is Company =>
   hasFields(value, { name: "string", policies: "number", claims: "number", claimedCents: "number" });
 
 const isClaim = (value: unknown): value is Claim =>
-  hasFields(value, { policyNumber: "string", company: "string", description: "string", status: "string", amountCents: "number", reportedOn: "string" });
+  hasFields(value, { policyNumber: "string", company: "string", description: "string", status: "string", amountCents: "number", reportedOn: "string" }) &&
+  (typeof value === "object" && value !== null && "channel" in value ? typeof value.channel === "string" : true);
 
 function isOverview(body: unknown): body is Overview {
   if (typeof body !== "object" || body === null || !("companies" in body) || !("latestClaims" in body)) return false;

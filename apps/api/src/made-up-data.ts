@@ -23,6 +23,7 @@ export interface Claim {
   description: string;
   amountCents: number;
   reportedOn: string;
+  channel: "web" | "phone" | "agent";
 }
 
 export interface Size {
@@ -35,6 +36,7 @@ const FIRST_NAMES = ["Ada", "Bruno", "Celia", "Dario", "Edda", "Felix", "Greta",
 const LAST_NAMES = ["Rainwater", "Mistral", "Stormfield", "Galebrook", "Thunderby", "Hailstone", "Fogwell"];
 const PRODUCTS = ["home", "auto", "travel", "pet"] as const;
 const STATUSES = ["open", "in review", "approved", "rejected"] as const;
+const CHANNELS = ["web", "phone", "agent"] as const;
 const DAMAGES = {
   home: ["Water came through the roof", "A tree fell on the garage", "The cellar was flooded"],
   auto: ["Hail dented the bonnet", "The car slid on a wet road", "A branch broke the windscreen"],
@@ -86,6 +88,7 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { pol
       description: pick(DAMAGES[product], Math.floor(id / 4)),
       amountCents: 10_000 + ((id * 7_919) % 900_000),
       reportedOn: day(180 + (id % 150)),
+      channel: pick(CHANNELS, Math.floor(index / 3)),
     });
   }
   return { policies, claims };

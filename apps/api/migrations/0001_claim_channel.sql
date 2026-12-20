@@ -1,0 +1,2 @@
+ALTER TABLE "claims" ADD COLUMN "channel" text DEFAULT 'web' NOT NULL;--> statement-breakpoint
+ALTER TABLE "claims" ADD CONSTRAINT "claims_channel" CHECK ("claims"."channel" IN ('web', 'phone', 'agent'));

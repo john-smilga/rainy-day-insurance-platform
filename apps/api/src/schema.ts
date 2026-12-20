@@ -38,12 +38,15 @@ export const claims = pgTable(
     description: text().notNull(),
     amountCents: integer("amount_cents").notNull(),
     reportedOn: date("reported_on").notNull(),
+    // How it was reported. Claims from before this column count as reported on the web.
+    channel: text().notNull().default("web"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
     foreignKey({ name: "claims_policy", columns: [table.tenantId, table.policyId], foreignColumns: [policies.tenantId, policies.id] }),
     index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
     check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
+    check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
   ],
 );
