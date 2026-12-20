@@ -8,7 +8,7 @@ The README describes the project: what it is, how it works, with diagrams, and t
 
 ## What is in the repository
 
-- `apps/api`: Express 5 server in TypeScript. Port 4000.
+- `apps/api`: Express 5 server in TypeScript. Port 4000. Uses PostgreSQL: RDS on AWS, Docker on a computer (`compose.yaml`).
 - `apps/web`: React 19 app built with Vite and Tailwind CSS v4. Port 5173. UI components from the Catalyst kit live in `apps/web/src/components`.
 - `packages/eslint-config`: the lint rules for the whole repository.
 - `.github`: the checks GitHub runs on a pull request, the releases of the API and the web app, the rollback of the API, and the rules for `main`.
@@ -19,7 +19,7 @@ The README describes the project: what it is, how it works, with diagrams, and t
 ## Commands
 
 - `pnpm install`: install everything.
-- `pnpm dev`: run the API and the web app.
+- `pnpm dev`: run the API and the web app. `pnpm db:start` starts the local database.
 - `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`: the checks. All four pass before any commit, and GitHub runs them again on every pull request.
 - Add a package to one app: `pnpm --filter @rainy-day/api add <name>`. Never install at the root unless the tool is for the whole repository.
 

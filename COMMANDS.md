@@ -13,6 +13,19 @@ pnpm dev
 
 - Web: http://localhost:5173
 - API: http://localhost:4000/health
+- Database, as the API sees it: http://localhost:4000/api/health/database
+
+The API starts without a database too, and then says "unavailable" there. With Docker running, this starts a local PostgreSQL and waits until it answers. `pnpm db:stop` stops it and keeps its data:
+
+```
+pnpm db:start
+```
+
+It is at `postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day`. To use another local one, set `DATABASE_URL`. To start over with an empty database, which deletes the local data:
+
+```
+docker compose down --volumes
+```
 
 ## Checks
 
@@ -60,6 +73,7 @@ When GitHub Actions is down and a change cannot wait, switch the rules off in th
 
 ```
 pnpm docker:build:api
+pnpm db:start
 pnpm docker:run:api
 ```
 
@@ -96,11 +110,11 @@ Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back an
 terraform -chdir=infra/state init -migrate-state
 ```
 
-The domain, the image store and the template for the API's versions come next. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
+The domain, the image store, the databases and the template for the API's versions come next. The template names the production database, so Terraform creates that first, which takes about ten minutes. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
 
 ```
 terraform -chdir=infra init
-terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecs_task_definition.api -target=aws_iam_role_policy.execution
+terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecs_task_definition.api -target=aws_iam_role_policy.execution -target=aws_iam_role_policy.api -target=aws_secretsmanager_tag.database
 terraform -chdir=infra output name_servers
 pnpm api:release --first-setup --empty-account
 ```
@@ -231,6 +245,27 @@ gh workflow run release-api.yml --ref main
 ```
 
 From then on merges release again.
+
+## When the API does not reach its database
+
+`https://rainydayplatform.com/api/health/database` answers "unavailable". The site itself stays up. Look for the reason in the log, which names only a code:
+
+```
+aws logs tail /ecs/rainy-day-api --region us-east-1 --since 15m --filter-pattern '"database error"'
+```
+
+- `28P01`: PostgreSQL refused the password. RDS is changing it, or the last change failed.
+- `AccessDeniedException` or `ResourceNotFoundException`: the API may not read the secret, or its version names an old one. Plan with Terraform, then release the API by hand.
+- `ETIMEDOUT`, `ECONNREFUSED` or `Error`: the database does not answer.
+
+The state of the database and of its secret:
+
+```
+aws rds describe-db-instances --region us-east-1 --db-instance-identifier rainy-day-production \
+  --query 'DBInstances[0].[DBInstanceStatus, MasterUserSecret.SecretStatus, PendingModifiedValues]'
+```
+
+The production database refuses to be deleted. A Terraform plan that deletes or replaces it must never be applied without a reason everyone agrees on.
 
 ## Create the API's service again
 

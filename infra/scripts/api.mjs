@@ -13,6 +13,7 @@ const TEMPLATE = "rainy-day-api-template";
 const TEMPLATE_TAG = "set-by-release";
 const CONTAINER = "api";
 const EXECUTION_ROLE = "rainy-day-api-execution";
+const TASK_ROLE = "rainy-day-api-task";
 const PROJECT = "rainy-day-insurance-platform";
 const HEALTH_ADDRESSES = ["https://rainydayplatform.com/health", "https://api.rainydayplatform.com/health"];
 
@@ -130,7 +131,8 @@ function readTemplate(io, repositoryUri) {
     [containers.length === 1 && containers[0].name === CONTAINER, "its container"],
     [containers[0]?.image === `${repositoryUri}:${TEMPLATE_TAG}`, "its image"],
     [(template.executionRoleArn ?? "").endsWith(`:role/${EXECUTION_ROLE}`), "its execution role"],
-    [template.taskRoleArn === undefined, "a role for the API itself"],
+    // In the same account as the other role.
+    [template.taskRoleArn === template.executionRoleArn?.replace(EXECUTION_ROLE, TASK_ROLE), "the role of the API itself"],
     // The role on GitHub may set this tag and no other.
     [template.tags.length === 1 && template.tags[0].key === "Project" && template.tags[0].value === PROJECT, "its tags"],
   ].filter(([fine]) => !fine);

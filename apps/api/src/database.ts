@@ -1,0 +1,104 @@
+import { readFileSync } from "node:fs";
+import { Client, Pool, type PoolConfig } from "pg";
+import type { DatabaseConfig } from "./database-config.js";
+import { createSecretReader, passwordFrom, type ReadSecret } from "./database-password.js";
+
+// The public certificates of the RDS servers in us-east-1, offered by AWS for download.
+const RDS_CERTIFICATES = new URL("../certs/rds-us-east-1.pem", import.meta.url);
+
+/** How long an answer about the database counts, so many visitors cause only a few questions. */
+export const CHECK_LIFETIME_MS = 5_000;
+
+/** What may be logged about an error. Its text can hold the address of the database. */
+export function errorCode(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  const code = "code" in error ? error.code : undefined;
+  if (typeof code === "string" && /^\w{1,60}$/.test(code)) return code;
+  return /^\w{1,60}$/.test(error.name) ? error.name : "unknown";
+}
+
+function logError(error: unknown): void {
+  console.error(`database error: ${errorCode(error)}`);
+}
+
+function connection(config: DatabaseConfig, readSecret: ReadSecret | undefined): PoolConfig {
+  if (config.kind === "local") {
+    const { host, port, database, user, password } = config;
+    return { host, port, database, user, password, ssl: false };
+  }
+  const read = readSecret ?? createSecretReader();
+  return {
+    host: config.host,
+    port: 5432,
+    database: config.database,
+    user: config.user,
+    // Asked for each new connection, because RDS changes the password every week.
+    password: async () => passwordFrom(await read(config.secretArn)),
+    ssl: { ca: readFileSync(RDS_CERTIFICATES, "utf8"), rejectUnauthorized: true },
+  };
+}
+
+export function poolSettings(config: DatabaseConfig, readSecret?: ReadSecret): PoolConfig {
+  return {
+    ...connection(config, readSecret),
+    max: 5,
+    connectionTimeoutMillis: 3_000,
+    query_timeout: 3_000,
+    idleTimeoutMillis: 5 * 60_000,
+    // Moves the API to a changed password soon.
+    maxLifetimeSeconds: 10 * 60,
+  };
+}
+
+/** The driver forgets a connection whose password could not be read, and leaves it open. This one closes it. */
+class ClosingClient extends Client {
+  override connect(): Promise<Client>;
+  override connect(callback: ((error: Error) => void) | ((error: null, client: Client) => void)): void;
+  override connect(callback?: (error: never, client: Client) => void): Promise<Client> | void {
+    const connected = super.connect().catch((error: unknown) => {
+      this.end().catch(logError);
+      throw error;
+    });
+    if (!callback) return connected;
+    const done = callback as (error: unknown, client?: Client) => void;
+    connected.then(
+      () => done(null, this),
+      (error: unknown) => done(error),
+    );
+  }
+}
+
+export function createPool(settings: PoolConfig): Pool {
+  const pool = new Pool({ Client: ClosingClient, ...settings });
+  // Without a listener, a connection that breaks while nobody uses it would end the process.
+  pool.on("error", logError);
+  return pool;
+}
+
+export type CheckDatabase = () => Promise<boolean>;
+
+/** Says whether the database answers. Never fails, and asks at most once every few seconds. */
+export function createDatabaseCheck(query: (sql: string) => Promise<unknown>, now: () => number = Date.now): CheckDatabase {
+  let running: Promise<boolean> | undefined;
+  let last: { answer: boolean; at: number } | undefined;
+
+  async function ask(): Promise<boolean> {
+    let answer = true;
+    try {
+      await query("SELECT 1");
+    } catch (error) {
+      logError(error);
+      answer = false;
+    }
+    last = { answer, at: now() };
+    return answer;
+  }
+
+  return async () => {
+    if (last && now() - last.at < CHECK_LIFETIME_MS) return last.answer;
+    running ??= ask().finally(() => {
+      running = undefined;
+    });
+    return running;
+  };
+}

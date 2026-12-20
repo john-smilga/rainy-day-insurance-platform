@@ -39,10 +39,10 @@ locals {
     },
     {
       # ECS asks for this whenever a version is started, also an earlier one.
-      Sid       = "HandOverExecutionRole"
+      Sid       = "HandOverRoles"
       Effect    = "Allow"
       Action    = "iam:PassRole"
-      Resource  = aws_iam_role.execution.arn
+      Resource  = [aws_iam_role.execution.arn, aws_iam_role.api.arn]
       Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
     },
     {

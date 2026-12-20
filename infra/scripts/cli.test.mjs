@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const CLI = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 
 // Made-up values that stand for what must never reach a public log.
-const PRIVATE = ["000011112222", "made-up-password", "https://signed.example.com/?X-Amz-Signature=abc", "/home/someone/secret"];
+const PRIVATE = ["000011112222", "made-up-password", "https://signed.example.com/?X-Amz-Signature=abc", "/home/someone/secret", "database.example.com", "made-up-secret-name"];
 const NOISE = PRIVATE.join(" ");
 const ARN = "arn:aws:ecs:us-east-1:000011112222";
 const REPO = "000011112222.dkr.ecr.us-east-1.amazonaws.com/rainy-day-api";
@@ -43,7 +43,17 @@ function fakeAws({ args, arn, repo, images, state, save }) {
           family,
           status: "ACTIVE",
           executionRoleArn: "arn:aws:iam::000011112222:role/rainy-day-api-execution",
-          containerDefinitions: [{ name: "api", image: `${repo}:${images[number] ?? "set-by-release"}` }],
+          taskRoleArn: "arn:aws:iam::000011112222:role/rainy-day-api-task",
+          containerDefinitions: [
+            {
+              name: "api",
+              image: `${repo}:${images[number] ?? "set-by-release"}`,
+              environment: [
+                { name: "DATABASE_HOST", value: "database.example.com" },
+                { name: "DATABASE_SECRET_ARN", value: "made-up-secret-name" },
+              ],
+            },
+          ],
         },
         tags: [{ key: "Project", value: "rainy-day-insurance-platform" }],
       };

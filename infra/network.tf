@@ -142,7 +142,7 @@ resource "aws_vpc_security_group_ingress_rule" "api" {
 
 resource "aws_vpc_security_group_egress_rule" "https" {
   security_group_id = aws_security_group.api.id
-  description       = "HTTPS, to download the image and send logs"
+  description       = "HTTPS, to reach AWS for the image, the logs and the database password"
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "tcp"
   from_port         = 443

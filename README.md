@@ -19,16 +19,25 @@ flowchart TB
     subgraph private ["Private subnets"]
       api[Express API on ECS Fargate]
     end
+    subgraph data ["Database subnets, no internet route"]
+      production[(PostgreSQL, production)]
+      staging[(PostgreSQL, staging)]
+    end
     alb -->|port 4000| api
     api -->|outgoing HTTPS| nat
+    api -->|"encrypted, port 5432"| production
   end
   nat --> ecr[(ECR)]
   nat --> logs[CloudWatch Logs]
+  nat --> secrets[Secrets Manager]
 ```
 
 - The bucket is private. Only this CloudFront distribution can read it, with signed requests.
 - The container accepts traffic from the load balancer's security group and from nothing else.
-- The container runs in private subnets and has no public address. It reaches out only through the NAT gateway, to download its image and send logs.
+- The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs and read the database password. Traffic to the database stays inside the network.
+- Production and staging each have a PostgreSQL database on RDS. They are encrypted and have subnets of their own without a route to the internet. The production database accepts connections from the API container only, and the staging database accepts none from it.
+- No person and no file holds a database password. RDS makes it, keeps it in Secrets Manager and changes it every week. The API has a role that may read only the current password of the production database, and asks for it whenever it opens a connection. It checks the certificate of the database server.
+- `/health` says whether the API is alive, and `/api/health/database` whether it reaches its database. Only the first one decides whether a container is replaced, because a new container would not repair a database.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
 - HTTPS certificates come from AWS Certificate Manager, and Route 53 holds the domain's records.
 - The Terraform state is in a private, versioned S3 bucket with locking, so two Terraform runs cannot change AWS at the same time.
@@ -81,14 +90,15 @@ flowchart TB
 ```
 
 - The checks have no access to AWS. The Terraform tests run against a mocked provider.
-- The API image is built and started on ARM, like the container on AWS.
+- The API image is built and started on ARM, like the container on AWS. It first runs without a database and then has to reach a real PostgreSQL.
 
 ## Tech
 
 - Web: React 19, Vite, Tailwind CSS v4
 - API: Node 22, Express 5
+- Database: PostgreSQL 18 on RDS, and in Docker for local development
 - Language: TypeScript in strict mode
-- Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, Route 53, Certificate Manager, CloudWatch
+- Infrastructure: Terraform, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch
 - Linting: ESLint with typescript-eslint and the React hooks rules
 - Checks and releases: GitHub Actions, signed in to AWS with OpenID Connect
 - Tests: Vitest, Supertest, Node's test runner, Terraform tests with a mocked provider
@@ -102,7 +112,7 @@ apps/
   web/            React app
 packages/
   eslint-config/  Lint rules for the whole repository
-infra/            Terraform: network, API, load balancer, web app, DNS, release roles
+infra/            Terraform: network, API, databases, load balancer, web app, DNS, release roles
   scripts/        Release scripts
   state/          Terraform: the bucket that holds the state
 ```
