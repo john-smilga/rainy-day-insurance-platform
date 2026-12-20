@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CommandError } from "./common.mjs";
-import { buildEverything, destroyEverything, fillDatabase } from "./everything.mjs";
+import { buildEverything, destroyEverything } from "./everything.mjs";
 
 const COMMIT = "b".repeat(40);
 
@@ -82,6 +82,7 @@ function fakeSteps(done, { states = {}, withPage = [] } = {}) {
   return {
     stateOfApi: (_io, name) => states[name] ?? "missing",
     release: note("release", (name) => `version-of-${name}`),
+    migrateDatabase: note("migrate"),
     fillDatabase: note("fill"),
     hasPage: async (_io, name) => withPage.includes(name),
     deployWeb: note("web"),
@@ -101,8 +102,8 @@ test("up from nothing: databases, versions, the rest, then data and web app, sta
     "release staging",
     "release production",
     'api_task_definitions={"staging":"version-of-staging","production":"version-of-production"}',
-    "tell GitHub staging", "fill staging", "web staging",
-    "tell GitHub production", "fill production", "web production",
+    "tell GitHub staging", "migrate staging", "fill staging", "web staging",
+    "tell GitHub production", "migrate production", "fill production", "web production",
     "check staging", "check production",
   ]);
 });
@@ -119,33 +120,4 @@ test("up again goes on where something is missing", async () => {
   const applied = done.filter(([program, args]) => program === "terraform" && args.includes("apply"));
   assert.ok(applied.at(-1)[1].includes('-replace=aws_ecs_service.api["production"]'));
   assert.ok(applied.every(([, args]) => args.includes("staging_enabled=true")));
-});
-
-function fakeCluster(exitCode) {
-  const asked = [];
-  const network = { awsvpcConfiguration: { subnets: ["subnet-made-up"], assignPublicIp: "DISABLED" } };
-  let looks = 0;
-  const run = (_program, args) => {
-    asked.push(args);
-    if (args[1] === "describe-services") return JSON.stringify({ services: [{ taskDefinition: "api:7", networkConfiguration: network }] });
-    if (args[1] === "run-task") return JSON.stringify({ tasks: [{ taskArn: "task-made-up" }] });
-    looks += 1;
-    return JSON.stringify({ tasks: [looks < 3 ? { lastStatus: "RUNNING" } : { lastStatus: "STOPPED", containers: [{ exitCode }] }] });
-  };
-  return { asked, network, io: { run, now: () => 0, sleep: async () => {}, log: () => {} } };
-}
-
-test("the data comes from a container with the version and the private network of the API", async () => {
-  const { asked, network, io } = fakeCluster(0);
-  await fillDatabase(io, "staging");
-  const started = asked.find((args) => args[1] === "run-task");
-  const after = (name) => started[started.indexOf(name) + 1];
-  assert.equal(after("--task-definition"), "api:7");
-  assert.ok(started.includes("key=Environment,value=staging"));
-  assert.deepEqual(JSON.parse(after("--network-configuration")), network);
-  assert.deepEqual(JSON.parse(after("--overrides")).containerOverrides[0].command, ["node", "dist/seed.js"]);
-});
-
-test("a container that ends badly, or does not say how, is a failure", async () => {
-  for (const exitCode of [1, undefined]) await assert.rejects(fillDatabase(fakeCluster(exitCode).io, "staging"), /was not filled/);
 });

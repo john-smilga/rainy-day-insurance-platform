@@ -15,23 +15,51 @@ pnpm dev
 - API: http://localhost:4000/health
 - Database, as the API sees it: http://localhost:4000/api/health/database
 
-The API starts without a database too, and then says "unavailable" there. With Docker running, this starts a local PostgreSQL and waits until it answers. `pnpm db:stop` stops it and keeps its data:
+The API starts without a database too, and then says "unavailable" there. With Docker running, this starts a local PostgreSQL, waits until it answers and brings its tables up to date. `pnpm db:stop` stops it and keeps its data:
 
 ```
 pnpm db:start
 ```
 
-It is at `postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day`. This makes three tables and fills them with made-up insurance companies, policies and claims, which the start page shows. It empties them first. The second line makes half a million policies, to try out slow queries:
+It is at `127.0.0.1:5433`, database `rainy_day`. The API signs in as `rainy_day_api`, who can only read and write rows, and the migrations as `rainy_day`. Each password is the name of its user. This fills the tables with made-up insurance companies, policies and claims, which the start page shows. It empties them first. The second line makes half a million policies, to try out slow queries:
 
 ```
 pnpm db:seed
 POLICIES_PER_TENANT=100000 pnpm db:seed
 ```
 
-To use another local one, set `DATABASE_URL`. To start over with an empty database, which deletes the local data:
+To use another local one, set `DATABASE_URL`, and `MAIN_DATABASE_URL` for the migrations. To start over with an empty database, which deletes the local data:
 
 ```
 docker compose down --volumes
+pnpm db:start
+```
+
+A local database whose tables are older than the migrations needs this once, because Drizzle does not know its tables.
+
+## Change the tables
+
+1. Change `apps/api/src/schema.ts`.
+2. Write the migration, then read the new file in `apps/api/migrations`:
+
+   ```
+   pnpm db:generate
+   ```
+
+3. Run it on the local database:
+
+   ```
+   pnpm db:migrate
+   ```
+
+4. Commit both. The release runs it on staging and, after the approval, on production.
+
+The API that runs at that moment has to work with the tables before and after. So a migration adds things, and removes something only when no released version reads it any more. A file on `main` is never changed, because the databases have run it. A new one corrects it.
+
+When a migration fails in a release, the old API keeps running. The missing files run in one transaction, so either all of them count or none. The next release finishes what is missing. The log of the environment says why, as a PostgreSQL code:
+
+```
+aws logs tail /ecs/rainy-day-api-staging --region us-east-1 --since 15m --filter-pattern '"migration"'
 ```
 
 ## Checks
@@ -348,7 +376,7 @@ From then on merges release again. An old run cannot end the pause: production r
 aws logs tail /ecs/rainy-day-api --region us-east-1 --since 15m --filter-pattern '"database error"'
 ```
 
-- `28P01`: PostgreSQL refused the password. RDS is changing it, or the last change failed.
+- `28P01`: PostgreSQL refused the password, or the user of the API does not exist yet. The migrations make it.
 - `AccessDeniedException` or `ResourceNotFoundException`: the API may not read the secret, or its version names an old one. Plan with Terraform, then release the API by hand.
 - `ETIMEDOUT`, `ECONNREFUSED` or `Error`: the database does not answer.
 
@@ -358,8 +386,6 @@ The state of the database and of its secret:
 aws rds describe-db-instances --region us-east-1 --db-instance-identifier rainy-day-production \
   --query 'DBInstances[0].[DBInstanceStatus, MasterUserSecret.SecretStatus, PendingModifiedValues]'
 ```
-
-The production database refuses to be deleted. A Terraform plan that deletes or replaces it must never be applied without a reason everyone agrees on.
 
 ## Create the API's service again
 

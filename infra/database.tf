@@ -127,3 +127,29 @@ resource "aws_secretsmanager_tag" "database" {
   key       = "Project"
   value     = local.project
 }
+
+# The password of the user the API signs in with. Only made here: the state never holds it, and the first migration
+# makes the user with what the secret holds.
+ephemeral "aws_secretsmanager_random_password" "api_database" {
+  for_each = local.databases
+
+  password_length     = 40
+  exclude_punctuation = true
+}
+
+resource "aws_secretsmanager_secret" "api_database" {
+  for_each = local.databases
+
+  # AWS keeps the name of a deleted secret for a while, so each build gets a new one.
+  name_prefix             = "rainy-day-api-database-${each.key}-"
+  description             = "The user of the API in the ${each.key} database"
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "api_database" {
+  for_each = local.databases
+
+  secret_id                = aws_secretsmanager_secret.api_database[each.key].id
+  secret_string_wo         = jsonencode({ password = ephemeral.aws_secretsmanager_random_password.api_database[each.key].random_password })
+  secret_string_wo_version = 1
+}

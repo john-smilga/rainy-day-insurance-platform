@@ -5,8 +5,9 @@ export type DatabaseConfig =
 
 type Environment = Record<string, string | undefined>;
 
-// The database from compose.yaml. The password is made up and protects nothing.
-const LOCAL_URL = "postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day";
+// The database from compose.yaml. The passwords are made up and protect nothing.
+const LOCAL_URL = "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5433/rainy_day";
+const LOCAL_MAIN_URL = "postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day";
 
 // A local address uses no encryption, so it may only lead to the same computer or its Docker network.
 const LOCAL_HOSTS = ["127.0.0.1", "localhost"];
@@ -58,8 +59,7 @@ function readLocalUrl(value: string, inDocker: boolean): DatabaseConfig {
   };
 }
 
-/** Reads the settings once at the start, so a wrong one stops the API before it takes over from the old version. */
-export function readDatabaseConfig(env: Environment): DatabaseConfig {
+function read(env: Environment, localUrl: string): DatabaseConfig {
   const onAws = env.AWS_EXECUTION_ENV?.startsWith("AWS_ECS_") ?? false;
   const hasAwsValue = Object.keys(AWS_VALUES).some((name) => env[name] !== undefined);
 
@@ -67,7 +67,7 @@ export function readDatabaseConfig(env: Environment): DatabaseConfig {
     if (onAws || hasAwsValue) throw new Error("DATABASE_URL is only for a local database, not for AWS.");
     return readLocalUrl(env.DATABASE_URL, env.DATABASE_IN_DOCKER === "true");
   }
-  if (!onAws && !hasAwsValue && env.NODE_ENV !== "production") return readLocalUrl(LOCAL_URL, false);
+  if (!onAws && !hasAwsValue && env.NODE_ENV !== "production") return readLocalUrl(localUrl, false);
 
   return {
     kind: "aws",
@@ -76,4 +76,15 @@ export function readDatabaseConfig(env: Environment): DatabaseConfig {
     user: readAwsValue(env, "DATABASE_USER"),
     secretArn: readAwsValue(env, "DATABASE_SECRET_ARN"),
   };
+}
+
+/** Reads the settings once at the start, so a wrong one stops the API before it takes over from the old version. */
+export function readDatabaseConfig(env: Environment): DatabaseConfig {
+  return read(env, LOCAL_URL);
+}
+
+/** The same database with its main user, who may change tables. Only migrations use it. */
+export function readMainDatabaseConfig(env: Environment): DatabaseConfig {
+  const main = { DATABASE_URL: env.MAIN_DATABASE_URL, DATABASE_USER: env.MAIN_DATABASE_USER, DATABASE_SECRET_ARN: env.MAIN_DATABASE_SECRET_ARN };
+  return read({ ...env, ...main }, LOCAL_MAIN_URL);
 }

@@ -91,7 +91,7 @@ function fakeIo(answers = {}, environment = "production") {
     tags: TAGS,
     template: template({}, service),
     versions: { 5: { ...versionFrom({ ...template({}, service), tags: TAGS }, `${REPO}:${OLD}`, service), revision: 5, status: "ACTIVE" } },
-    service: { status: "ACTIVE", taskDefinition: `${ARN}/${service}:5`, deployments: [deployment(5, "COMPLETED", "PRIMARY", "deployment-5", service)] },
+    service: { status: "ACTIVE", taskDefinition: `${ARN}/${service}:5`, networkConfiguration: { awsvpcConfiguration: {} }, deployments: [deployment(5, "COMPLETED", "PRIMARY", "deployment-5", service)] },
     tasks: [container(5, OLD, "HEALTHY", service)],
     /** Every successful deployment, oldest first, with the number of containers that ran when it finished. */
     history: [{ number: 5, containers: 1 }],
@@ -188,7 +188,9 @@ function fakeIo(answers = {}, environment = "production") {
           };
         },
         "ecs list-tasks": () => ({ taskArns: io.tasks.map((task) => task.taskArn) }),
-        "ecs describe-tasks": () => ({ tasks: io.tasks }),
+        "ecs run-task": () => ({ tasks: [{ taskArn: "migration" }] }),
+        "ecs describe-tasks": () =>
+          after("--tasks") === "migration" ? { tasks: [{ lastStatus: "STOPPED", containers: [{ exitCode: io.migrationExit ?? 0 }] }] } : { tasks: io.tasks },
       };
       const answer = answers[key] ?? defaults[key];
       if (!answer) throw new Error(`unexpected command: ${key}`);
@@ -226,11 +228,34 @@ test("a release uploads, registers, updates and checks, in this order", async ()
     return answer();
   };
   await release(io);
-  const steps = io.calls.map((call) => call.args.find((word) => ["push", "register-task-definition", "update-service", "list-tasks"].includes(word)));
-  assert.deepEqual(steps.filter(Boolean), ["push", "register-task-definition", "update-service", "list-tasks"]);
+  const steps = io.calls.map((call) => call.args.find((word) => ["push", "register-task-definition", "run-task", "update-service", "list-tasks"].includes(word)));
+  assert.deepEqual(steps.filter(Boolean), ["push", "register-task-definition", "run-task", "update-service", "list-tasks"]);
   assert.ok(ran(io, "docker", "build")[0].args.includes("linux/arm64"));
   assert.deepEqual(addresses, ["https://staging.rainydayplatform.com/health", "https://api-staging.rainydayplatform.com/health"]);
   assert.match(output(io), new RegExp(`live on staging: rainy-day-api-staging:6 with image ${NEW}`));
+});
+
+test("the migration runs the new version, and the old one stays when it fails", async () => {
+  for (const environment of ["staging", "production"]) {
+    const io = fakeIo({}, environment);
+    io.migrationExit = 1;
+    await assert.rejects(release(io), /could not update the tables/);
+    const [{ args }] = ran(io, "aws", "run-task");
+    assert.equal(args[args.indexOf("--task-definition") + 1], `${ARN}/${SERVICES[environment]}:6`);
+    assert.equal(ran(io, "aws", "update-service").length, 0);
+  }
+});
+
+test("a release that someone overtook during the migration changes nothing more", async () => {
+  const io = fakeIo({}, "staging");
+  const { run } = io;
+  io.run = (program, args, options) => {
+    const answer = run(program, args, options);
+    if (args.includes("run-task")) io.service = { ...io.service, deployments: [deployment(9)] };
+    return answer;
+  };
+  await assert.rejects(release(io), /service changed meanwhile/);
+  assert.equal(ran(io, "aws", "update-service").length, 0);
 });
 
 test("a version is the template with another family and image, without what AWS added", async () => {
@@ -413,7 +438,8 @@ test("a deployment that ECS does not show at once is waited for", async () => {
 test("a container that ends while it is looked up is asked about again", async () => {
   let asked = 0;
   const io = fakeIo({
-    "ecs describe-tasks": () => {
+    "ecs describe-tasks": (args) => {
+      if (args.includes("migration")) return { tasks: [{ lastStatus: "STOPPED", containers: [{ exitCode: 0 }] }] };
       asked += 1;
       return asked === 1 ? { tasks: [], failures: [{ reason: "MISSING" }] } : { tasks: io.tasks };
     },

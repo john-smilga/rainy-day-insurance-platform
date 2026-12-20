@@ -97,6 +97,7 @@ All code here is written for this project. Nothing is copied from another codeba
 - A rollback (`pnpm api:rollback` with versions, or its workflow) changes AWS and needs a yes. Without versions it only reads. After one, automatic API releases to production are paused, and until the next release by hand every web app change is checked against the API that actually runs.
 - `pnpm aws:down` destroys both environments with their data, `pnpm aws:up` builds them again from the newest `main` and fills the databases. `infra/state` holds what stays. While everything is destroyed, a merge starts a release that fails, which does no harm.
 - A change must work in both orders: new API with old web app, and new web app with old API. If either would break, say so plainly before anything is built, and ship it as separate steps: the API serving old and new, then the web app switched over, then the old version removed.
+- The tables are in `apps/api/src/schema.ts`. `pnpm db:generate` writes the migration, and every release runs the missing ones before the new API starts. A migration on `main` is never changed, only followed by another one.
 - Database changes are additive first. A column or table is removed only in a later release, after nothing reads it.
 
 ## Code rules

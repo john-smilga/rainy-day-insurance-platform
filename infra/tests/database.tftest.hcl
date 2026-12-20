@@ -71,6 +71,16 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_secretsmanager_secret.api_database["production"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.api_database["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-staging" }
+    override_during = plan
+  }
+  override_resource {
     target = aws_db_instance.main["production"]
     values = {
       address            = "production.example.com"
@@ -198,17 +208,32 @@ run "the_database_subnets_are_cut_off" {
   }
 }
 
-run "each_api_may_read_one_password_only" {
+run "only_a_migration_reads_the_password_of_the_main_user" {
   command = plan
 
   assert {
     condition = length(aws_iam_role_policy.api) == 2 && alltrue([for name, right in aws_iam_role_policy.api : jsondecode(right.policy).Statement == [{
       Effect    = "Allow"
       Action    = "secretsmanager:GetSecretValue"
-      Resource  = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-${name}"
+      Resource  = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-${name}"
       Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
     }]])
-    error_message = "An API may read the current password of its own database and nothing else."
+    error_message = "An API may read the current password of its own user and nothing else."
+  }
+
+  assert {
+    condition = length(aws_iam_role_policy.migrate) == 2 && alltrue([for name, right in aws_iam_role_policy.migrate : jsondecode(right.policy).Statement == [{
+      Effect    = "Allow"
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = ["arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-${name}", "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-${name}"]
+      Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
+    }]])
+    error_message = "A migration may read the two passwords of its own database and nothing else."
+  }
+
+  assert {
+    condition     = alltrue([for name, secret in aws_secretsmanager_secret.api_database : secret.recovery_window_in_days == 0 && secret.name_prefix == "rainy-day-api-database-${name}-"])
+    error_message = "A secret must go at once and have a new name each time, so everything can be built again."
   }
 
   assert {

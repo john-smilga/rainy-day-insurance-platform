@@ -103,6 +103,16 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_secretsmanager_secret.api_database["production"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.api_database["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-staging" }
+    override_during = plan
+  }
+  override_resource {
     target = aws_db_instance.main["production"]
     values = {
       address            = "production.example.com"
@@ -210,8 +220,10 @@ run "the_staging_api_is_a_copy_that_uses_only_its_own_parts" {
       { name = "PORT", value = "4000" },
       { name = "DATABASE_HOST", value = "staging.example.com" },
       { name = "DATABASE_NAME", value = "rainy_day" },
-      { name = "DATABASE_USER", value = "rainy_day_admin" },
-      { name = "DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging" },
+      { name = "DATABASE_USER", value = "rainy_day_api" },
+      { name = "DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-staging" },
+      { name = "MAIN_DATABASE_USER", value = "rainy_day_admin" },
+      { name = "MAIN_DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging" },
       { name = "ENVIRONMENT_NAME", value = "staging" },
     ]
     error_message = "The staging API must get the staging database and the name of its environment."

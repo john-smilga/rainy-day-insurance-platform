@@ -21,6 +21,12 @@ export function logError(error: unknown): void {
   console.error(`database error: ${errorCode(error)}`);
 }
 
+/** The password as it is now. */
+export async function readPassword(config: DatabaseConfig, readSecret?: ReadSecret): Promise<string> {
+  if (config.kind === "local") return config.password;
+  return passwordFrom(await (readSecret ?? createSecretReader())(config.secretArn));
+}
+
 function connection(config: DatabaseConfig, readSecret: ReadSecret | undefined): PoolConfig {
   if (config.kind === "local") {
     const { host, port, database, user, password } = config;
@@ -32,8 +38,8 @@ function connection(config: DatabaseConfig, readSecret: ReadSecret | undefined):
     port: 5432,
     database: config.database,
     user: config.user,
-    // Asked for each new connection, because RDS changes the password every week.
-    password: async () => passwordFrom(await read(config.secretArn)),
+    // Asked for each new connection, because a password can change. RDS changes the main user's every week.
+    password: () => readPassword(config, read),
     ssl: { ca: readFileSync(RDS_CERTIFICATES, "utf8"), rejectUnauthorized: true },
   };
 }

@@ -2,17 +2,15 @@
 // Both can simply be run again when something failed. What stays is in infra/state.
 
 import { release, stateOfApi } from "./api.mjs";
-import { PublicError, REGION, currentCommit, refuseUncommitted, terraformOutput, waitFor } from "./common.mjs";
+import { PublicError, currentCommit, refuseUncommitted, terraformOutput } from "./common.mjs";
 import { ENVIRONMENTS } from "./environments.mjs";
 import { checkNewest, checkPromotion } from "./promotion.mjs";
+import { fillDatabase, migrateDatabase } from "./run-once.mjs";
 import { siteChecks } from "./site.mjs";
 import { commitOfPage, deployWeb } from "./web.mjs";
 
-const CLUSTER = "rainy-day";
-const PROJECT = "rainy-day-insurance-platform";
 const NAMES = Object.keys(ENVIRONMENTS);
 const TERRAFORM_TIMEOUT_MS = 2 * 60 * 60_000;
-const FILL_TIMEOUT_MS = 10 * 60_000;
 
 // What the versions of the API need before they can be registered. The databases come with them.
 const BEFORE_THE_VERSIONS = [
@@ -21,10 +19,6 @@ const BEFORE_THE_VERSIONS = [
   "aws_iam_role_policy.api",
   "aws_secretsmanager_tag.database",
 ].map((name) => `-target=${name}`);
-
-function aws(io, args) {
-  return JSON.parse(io.run("aws", [...args, "--region", REGION, "--output", "json", "--no-cli-pager"]));
-}
 
 /** Terraform shows its plan and asks for a yes itself, unless the person gave it before. */
 function terraform(io, command, args, yes) {
@@ -45,32 +39,6 @@ function refuseReleases(io) {
   }
 }
 
-/** Fills a database with made-up data. It cannot be reached from outside, so a container next to the API does it. */
-export async function fillDatabase(io, name) {
-  const { service: serviceName } = ENVIRONMENTS[name];
-  const { services: [service] = [] } = aws(io, ["ecs", "describe-services", "--cluster", CLUSTER, "--services", serviceName]);
-  if (!service?.networkConfiguration) throw new PublicError(`AWS shows no API of ${name}.`);
-  const overrides = { containerOverrides: [{ name: "api", command: ["node", "dist/seed.js"] }] };
-  const { tasks: [task] = [] } = aws(io, [
-    ...["ecs", "run-task", "--cluster", CLUSTER, "--launch-type", "FARGATE", "--task-definition", service.taskDefinition],
-    ...["--network-configuration", JSON.stringify(service.networkConfiguration), "--overrides", JSON.stringify(overrides)],
-    // The release roles tell the containers of the environments apart by the second one, as for the service.
-    ...["--tags", `key=Project,value=${PROJECT}`, ...(name === "production" ? [] : [`key=Environment,value=${name}`])],
-  ]);
-  if (!task?.taskArn) throw new PublicError(`AWS did not start the container that fills the database of ${name}.`);
-  const stopped = await waitFor(
-    io,
-    FILL_TIMEOUT_MS,
-    () => {
-      const { tasks: [now] = [] } = aws(io, ["ecs", "describe-tasks", "--cluster", CLUSTER, "--tasks", task.taskArn]);
-      return now?.lastStatus === "STOPPED" ? now : undefined;
-    },
-    () => `Filling the database of ${name} takes too long. Its log is in CloudWatch.`,
-  );
-  if (stopped.containers?.[0]?.exitCode !== 0) throw new PublicError(`The database of ${name} was not filled. Its log is in CloudWatch.`);
-  io.log(`The database of ${name} holds made-up data.`);
-}
-
 /** Whether visitors already get the page of this commit. */
 async function hasPage(io, name, commit) {
   try {
@@ -81,7 +49,7 @@ async function hasPage(io, name, commit) {
   }
 }
 
-const STEPS = { stateOfApi, release, fillDatabase, hasPage, deployWeb, siteChecks };
+const STEPS = { stateOfApi, release, migrateDatabase, fillDatabase, hasPage, deployWeb, siteChecks };
 
 /** Builds both environments with the newest main, fills their databases and checks both sites. */
 export async function buildEverything(io, { yes = false } = {}, steps = STEPS) {
@@ -109,6 +77,8 @@ export async function buildEverything(io, { yes = false } = {}, steps = STEPS) {
   for (const name of NAMES) {
     const bucket = terraformOutput(io, ENVIRONMENTS[name].bucketOutput);
     io.run("gh", ["variable", "set", "WEB_BUCKET", "--env", name, "--body", bucket]);
+    // The API already runs. Until now it only could not reach its database.
+    await steps.migrateDatabase(io, name);
     await steps.fillDatabase(io, name);
     if (!(await steps.hasPage(io, name, commit))) await steps.deployWeb(io, name, { withoutStaging: name === "production" });
   }
