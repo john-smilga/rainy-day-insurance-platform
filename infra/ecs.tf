@@ -57,7 +57,8 @@ resource "aws_iam_role_policy" "execution" {
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
         ]
-        Resource = data.aws_ecr_repository.api.arn
+        # The containers of the previews use the role of staging, with images from a store of their own.
+        Resource = concat([data.aws_ecr_repository.api.arn], [for name, store in aws_ecr_repository.preview : store.arn if name == each.key])
       },
       {
         Effect   = "Allow"

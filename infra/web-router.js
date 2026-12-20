@@ -11,8 +11,12 @@ function queryOf(querystring) {
   return parts.length > 0 ? "?" + parts.join("&") : "";
 }
 
+function isApi(uri) {
+  return uri === "/health" || uri.startsWith("/api/");
+}
+
 function isPage(uri) {
-  if (uri === "/health" || uri.startsWith("/api/") || uri.startsWith("/assets/")) return false;
+  if (isApi(uri) || uri.startsWith("/assets/")) return false;
   return !uri.slice(uri.lastIndexOf("/") + 1).includes(".");
 }
 
@@ -31,5 +35,9 @@ function handler(event) {
 
   // The React app decides what to show for a page address, so every page is the same file.
   if (isPage(request.uri)) request.uri = "/index.html";
+
+  // All previews share one bucket, where each has a folder with the name of its pull request.
+  var preview = /^(pr-[1-9][0-9]{0,4})\.preview\./.exec(host);
+  if (preview && !isApi(request.uri)) request.uri = "/" + preview[1] + request.uri;
   return request;
 }

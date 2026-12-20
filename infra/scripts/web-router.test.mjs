@@ -20,6 +20,20 @@ for (const uri of ["/assets/app.js", "/assets/missing", "/favicon.ico", "/index.
   test(`leaves ${uri} alone`, () => assert.equal(route(uri).uri, uri));
 }
 
+for (const [uri, file] of [["/", "/index.html"], ["/claims/12", "/index.html"], ["/assets/app.js", "/assets/app.js"], ["/favicon.ico", "/favicon.ico"]]) {
+  test(`a preview gets ${uri} from its own folder`, () => {
+    assert.equal(route(uri, { host: "pr-25.preview.example.com" }).uri, `/pr-25${file}`);
+  });
+}
+
+for (const uri of ["/health", "/api/claims"]) {
+  test(`a preview sends ${uri} to the API as it is`, () => assert.equal(route(uri, { host: "pr-25.preview.example.com" }).uri, uri));
+}
+
+for (const host of ["pr-0.preview.example.com", "pr-025.preview.example.com", "other.preview.example.com", "pr-25.example.com", "staging.example.com"]) {
+  test(`${host} has no folder of a preview`, () => assert.equal(route("/claims", { host }).uri, "/index.html"));
+}
+
 test("leaves the query of a normal request alone", () => {
   const querystring = { page: { value: "2" } };
   assert.deepEqual(route("/api/claims", { querystring }).querystring, querystring);

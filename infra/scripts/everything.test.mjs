@@ -6,7 +6,7 @@ import { buildEverything, destroyEverything } from "./everything.mjs";
 const COMMIT = "b".repeat(40);
 
 /** A computer on the newest main. Every command that changes something is written down. */
-function fakeComputer({ runs = [], failAt, onGitHub = false, branch = "main" } = {}) {
+function fakeComputer({ runs = [], previews = [], failAt, onGitHub = false, branch = "main" } = {}) {
   const done = [];
   let clock = 0;
   const answer = (program, args) => {
@@ -17,6 +17,7 @@ function fakeComputer({ runs = [], failAt, onGitHub = false, branch = "main" } =
       return args.includes("--abbrev-ref") ? branch : COMMIT;
     }
     if (program === "gh" && args[0] === "run") return JSON.stringify(runs);
+    if (program === "pulumi" && args[0] === "stack") return JSON.stringify(previews.map((name) => ({ name })));
     if (args.includes("output")) return "made-up-bucket";
     done.push([program, args]);
     if (failAt && `${program} ${words}`.includes(failAt)) throw new CommandError(program, args, "failed");
@@ -41,15 +42,27 @@ test("down lets Terraform ask, or answers for a person who said yes", () => {
   for (const [options, expected] of [[{}, ["-chdir=infra", "destroy"]], [{ yes: true }, ["-chdir=infra", "destroy", "-auto-approve"]]]) {
     const { io, done } = fakeComputer({ runs: [{ status: "completed" }] });
     destroyEverything(io, options);
-    assert.deepEqual(done, [["terraform", expected]]);
+    assert.deepEqual(done, [["gh", ["variable", "set", "STAGING_EXISTS", "--body", "false"]], ["terraform", expected]]);
   }
+});
+
+test("down removes the previews first, and stops when one cannot be removed", () => {
+  const world = fakeComputer({ previews: ["pr-25", "pr-26"] });
+  destroyEverything(world.io, { yes: true });
+  const steps = world.done.filter(([program]) => program !== "gh").map(([program, args]) => (program === "pulumi" ? args[args.indexOf("--stack") + 1] : program));
+  assert.deepEqual(steps, ["pr-25", "pr-26", "terraform"]);
+
+  const broken = fakeComputer({ previews: ["pr-25"], failAt: "pulumi destroy" });
+  assert.throws(() => destroyEverything(broken.io, { yes: true }), /pulumi destroy failed/);
+  assert.ok(!broken.done.some(([program]) => program === "terraform"));
+  assert.deepEqual(broken.done.at(-1), ["gh", ["variable", "set", "STAGING_EXISTS", "--body", "true"]]);
 });
 
 test("neither begins on GitHub or while a release runs or waits", async () => {
   for (const [world, message] of [
     [{ onGitHub: true }, /person's computer/],
-    [{ runs: [{ status: "completed" }, { status: "waiting" }] }, /release or a rollback/],
-    [{ runs: [{ status: "in_progress" }] }, /release or a rollback/],
+    [{ runs: [{ status: "completed" }, { status: "waiting" }] }, /runs or waits on GitHub/],
+    [{ runs: [{ status: "in_progress" }] }, /runs or waits on GitHub/],
   ]) {
     const { io, done } = fakeComputer(world);
     assert.throws(() => destroyEverything(io), message);
@@ -92,7 +105,7 @@ function fakeSteps(done, { states = {}, withPage = [] } = {}) {
 const shortened = (done) =>
   done
     .filter(([program, args]) => program !== "terraform" || args.includes("apply"))
-    .map(([program, args]) => (program === "terraform" ? args.find((word) => /^-target|^api_/.test(word)) : program === "gh" ? `tell GitHub ${args[4]}` : `${program} ${args}`));
+    .map(([program, args]) => (program === "terraform" ? args.find((word) => /^-target|^api_/.test(word)) : program === "gh" ? `tell GitHub ${args[2] === "STAGING_EXISTS" ? args.at(-1) : args[4]}` : `${program} ${args}`));
 
 test("up from nothing: databases, versions, the rest, then data and web app, staging first", async () => {
   const { io, done } = fakeComputer();
@@ -104,7 +117,7 @@ test("up from nothing: databases, versions, the rest, then data and web app, sta
     'api_task_definitions={"staging":"version-of-staging","production":"version-of-production"}',
     "tell GitHub staging", "migrate staging", "fill staging", "web staging",
     "tell GitHub production", "migrate production", "fill production", "web production",
-    "check staging", "check production",
+    "check staging", "check production", "tell GitHub true",
   ]);
 });
 

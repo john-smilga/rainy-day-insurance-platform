@@ -1,5 +1,8 @@
 packages:
   - "apps/*"
   - "packages/*"
+  - "infra/preview"
 allowBuilds:
   esbuild: true
+  # Pulumi works without what this one would run.
+  protobufjs: false
