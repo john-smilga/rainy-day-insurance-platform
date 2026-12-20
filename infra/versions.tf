@@ -14,6 +14,11 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+    # The passwords of the made-up people who can sign in.
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.7"
+    }
   }
 }
 

@@ -99,7 +99,8 @@ function fakeSteps(done, { states = {}, withPage = [] } = {}) {
     fillDatabase: note("fill"),
     hasPage: async (_io, name) => withPage.includes(name),
     deployWeb: note("web"),
-    siteChecks: (name) => [{ name: "made up", run: async () => done.push(["check", name]) }],
+    // A new build checks the sign-in too.
+    siteChecks: (name, _io, { signIn }) => [{ name: "made up", run: async () => done.push(["check", signIn ? name : "without sign-in"]) }],
   };
 }
 const shortened = (done) =>

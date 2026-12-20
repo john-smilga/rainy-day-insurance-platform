@@ -65,6 +65,7 @@ jobs:
       - run: node --test tests/site.test.mjs
         env:
           SITE: staging
+          SIGN_IN: "true"
 
   # Waits for an approval on GitHub, then releases exactly the commit that staging tested.
   production:

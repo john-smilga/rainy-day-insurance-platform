@@ -59,8 +59,13 @@ function readLocalUrl(value: string, inDocker: boolean): DatabaseConfig {
   };
 }
 
+/** Whether the API runs in a container on ECS. AWS sets this itself, so a computer never looks like it. */
+export function runsOnAws(env: Environment): boolean {
+  return env.AWS_EXECUTION_ENV?.startsWith("AWS_ECS_") ?? false;
+}
+
 function read(env: Environment, localUrl: string): DatabaseConfig {
-  const onAws = env.AWS_EXECUTION_ENV?.startsWith("AWS_ECS_") ?? false;
+  const onAws = runsOnAws(env);
   const hasAwsValue = Object.keys(AWS_VALUES).some((name) => env[name] !== undefined);
 
   if (env.DATABASE_URL !== undefined) {

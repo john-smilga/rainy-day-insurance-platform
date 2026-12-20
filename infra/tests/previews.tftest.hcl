@@ -175,6 +175,54 @@ mock_provider "aws" {
     values          = { id = "staging-api-headers" }
     override_during = plan
   }
+  override_resource {
+    target          = aws_iam_role.preview_execution["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/preview-execution" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.migrate["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/staging-migrate" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_ecs_cluster.main
+    values          = { arn = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_s3_bucket.preview["staging"]
+    values          = { arn = "arn:aws:s3:::made-up-previews", bucket = "made-up-previews", bucket_regional_domain_name = "previews.files.example.com" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private["staging"]
+    values          = { id = "subnet-private-a" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_subnet.private_b["staging"]
+    values          = { id = "subnet-private-b" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_vpc.main["staging"]
+    values          = { id = "vpc-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.sign_in_client["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-client-staging" }
+    override_during = plan
+  }
+  mock_resource "aws_cognito_user_pool" {
+    defaults        = { id = "us-east-1_MadeUp" }
+    override_during = plan
+  }
+  mock_resource "aws_cognito_user_pool_client" {
+    defaults        = { id = "madeupclient" }
+    override_during = plan
+  }
 }
 
 variables {
@@ -231,6 +279,50 @@ run "the_role_is_only_for_the_job_of_a_preview" {
   }
 }
 
+run "a_preview_has_no_sign_in_and_cannot_read_its_secret" {
+  command = plan
+
+  assert {
+    condition = (
+      !contains(keys(jsondecode(aws_s3_object.preview_settings["staging"].content).container), "secrets") &&
+      length([for variable in jsondecode(aws_s3_object.preview_settings["staging"].content).container.environment : variable
+      if startswith(variable.name, "COGNITO_") || variable.name == "SITE_ORIGIN"]) == 0 &&
+      length(jsondecode(aws_s3_object.preview_settings["staging"].content).container.environment) == 8
+    )
+    error_message = "The template of the previews must have the container of staging without its sign-in."
+  }
+
+  assert {
+    condition     = jsondecode(aws_s3_object.preview_settings["staging"].content).executionRoleArn == "arn:aws:iam::000000000000:role/preview-execution"
+    error_message = "The previews must start with an execution role of their own."
+  }
+
+  assert {
+    condition = [for statement in jsondecode(aws_iam_role_policy.preview["staging"].policy).Statement : statement.Resource if statement.Sid == "HandOverRoles"] == [[
+      "arn:aws:iam::000000000000:role/preview-execution",
+      "arn:aws:iam::000000000000:role/staging-api",
+      "arn:aws:iam::000000000000:role/staging-migrate",
+    ]]
+    error_message = "The preview role must no longer hand over the execution role of staging."
+  }
+
+  assert {
+    condition = [for statement in jsondecode(aws_iam_role_policy.preview_execution["staging"].policy).Statement : statement.Resource] == [
+      "*",
+      "arn:aws:ecr:us-east-1:000000000000:repository/previews",
+      "arn:aws:logs:us-east-1:000000000000:log-group:staging:log-stream:api/api/*",
+    ]
+    error_message = "The execution role of the previews may only pull their images and write to the log of staging."
+  }
+
+  assert {
+    condition = [for statement in jsondecode(aws_iam_role_policy.execution["staging"].policy).Statement : statement.Resource if contains(flatten([statement.Action]), "ecr:BatchGetImage")] == [
+      "arn:aws:ecr:us-east-1:000000000000:repository/example",
+    ]
+    error_message = "Staging's execution role no longer pulls the images of the previews."
+  }
+}
+
 run "without_staging_there_are_no_previews" {
   command = plan
 
@@ -240,7 +332,7 @@ run "without_staging_there_are_no_previews" {
   }
 
   assert {
-    condition     = length(aws_cloudfront_distribution.preview) + length(aws_iam_role.preview) + length(aws_s3_object.preview_settings) == 0
+    condition     = length(aws_cloudfront_distribution.preview) + length(aws_iam_role.preview) + length(aws_s3_object.preview_settings) + length(aws_iam_role.preview_execution) == 0
     error_message = "Previews need staging."
   }
 }

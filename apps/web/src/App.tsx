@@ -1,5 +1,6 @@
 import { CloudIcon, HomeIcon } from "@heroicons/react/20/solid";
 import { useEffect, useState } from "react";
+import { Account } from "./account";
 import { type ApiStatus, checkApi } from "./api-status";
 import { Badge } from "./components/badge";
 import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
@@ -10,6 +11,8 @@ import { SidebarLayout } from "./components/sidebar-layout";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./components/table";
 import { Text } from "./components/text";
 import { loadOverview, type Overview } from "./overview";
+import { signOut } from "./session";
+import { useSession } from "./use-session";
 
 const badgeColor = { checking: "zinc", up: "lime", down: "red" } as const;
 const claimColor: Record<string, "amber" | "sky" | "lime" | "red"> = { open: "amber", "in review": "sky", approved: "lime", rejected: "red" };
@@ -80,6 +83,16 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
 export function App() {
   const [api, setApi] = useState<ApiStatus | "checking">("checking");
   const [overview, setOverview] = useState<Overview | "loading" | undefined>("loading");
+  const session = useSession();
+  const [signOutFailed, setSignOutFailed] = useState(false);
+
+  const handleSignOut = () => {
+    setSignOutFailed(false);
+    void signOut().then((done) => {
+      if (done) window.location.assign("/");
+      else setSignOutFailed(true);
+    });
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -111,6 +124,7 @@ export function App() {
               </SidebarItem>
             </SidebarSection>
           </SidebarBody>
+          <Account session={session} onSignOut={handleSignOut} signOutFailed={signOutFailed} />
         </Sidebar>
       }
     >

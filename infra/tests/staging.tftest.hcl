@@ -170,6 +170,24 @@ mock_provider "aws" {
     values          = { id = "staging-api-headers" }
     override_during = plan
   }
+  mock_resource "aws_cognito_user_pool" {
+    defaults        = { id = "us-east-1_MadeUp" }
+    override_during = plan
+  }
+  mock_resource "aws_cognito_user_pool_client" {
+    defaults        = { id = "madeupclient" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.sign_in_client["production"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-client-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_secretsmanager_secret.sign_in_client["staging"]
+    values          = { arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-client-staging" }
+    override_during = plan
+  }
 }
 
 variables {
@@ -233,8 +251,18 @@ run "the_staging_api_is_a_copy_that_uses_only_its_own_parts" {
       { name = "MAIN_DATABASE_USER", value = "rainy_day_admin" },
       { name = "MAIN_DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging" },
       { name = "ENVIRONMENT_NAME", value = "staging" },
+      { name = "COGNITO_USER_POOL_ID", value = "us-east-1_MadeUp" },
+      { name = "COGNITO_CLIENT_ID", value = "madeupclient" },
     ]
-    error_message = "The staging API must get the staging database and the name of its environment."
+    error_message = "The staging API must get the staging database, the name of its environment and its own sign-in."
+  }
+
+  assert {
+    condition = { for name, template in aws_ecs_task_definition.api : name => jsondecode(template.container_definitions)[0].secrets } == {
+      production = [{ name = "COGNITO_CLIENT_SECRET", valueFrom = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-client-production" }]
+      staging    = [{ name = "COGNITO_CLIENT_SECRET", valueFrom = "arn:aws:secretsmanager:us-east-1:000000000000:secret:made-up-client-staging" }]
+    }
+    error_message = "Each API must get the secret of its own app client from ECS."
   }
 
   assert {
@@ -347,10 +375,15 @@ run "every_part_that_costs_money_names_its_environment" {
     condition = alltrue(flatten([for parts in [
       aws_nat_gateway.main, aws_eip.nat, aws_lb.api, aws_lb_target_group.api, aws_db_instance.main,
       aws_secretsmanager_secret.api_database, aws_ecs_service.api, aws_cloudwatch_log_group.api,
-      aws_cloudfront_distribution.web, aws_s3_bucket.web,
+      aws_cloudfront_distribution.web, aws_s3_bucket.web, aws_cognito_user_pool.main, aws_secretsmanager_secret.sign_in_client,
       ] : [for name, part in parts : part.tags["Environment"] == name]
     ]))
     error_message = "A part without its environment would count as shared on the bill."
+  }
+
+  assert {
+    condition     = alltrue([for key, secret in aws_secretsmanager_secret.sign_in_person : secret.tags["Environment"] == split(" ", key)[0]])
+    error_message = "The passwords of the made-up people are part of their environment."
   }
 
   assert {

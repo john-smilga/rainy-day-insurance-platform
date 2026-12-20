@@ -1,4 +1,6 @@
 import { createApp } from "./app.js";
+import { authRoutesFor } from "./auth/routes.js";
+import { readAuthMode } from "./auth/settings.js";
 import { readDatabaseConfig } from "./database-config.js";
 import { createDatabaseCheck, createPool, poolSettings } from "./database.js";
 import { readEnvironmentName } from "./environment-name.js";
@@ -8,15 +10,17 @@ import { createShutdown } from "./shutdown.js";
 import { configureTimeouts } from "./timeouts.js";
 
 const port = Number(process.env.PORT ?? 4000);
+const authMode = readAuthMode(process.env);
 const database = createPool(poolSettings(readDatabaseConfig(process.env)));
 const app = createApp({
   checkDatabase: createDatabaseCheck((sql) => database.query(sql)),
   loadOverview: createOverview((sql) => database.query(sql)),
   environmentName: readEnvironmentName(process.env),
+  auth: authRoutesFor(authMode, process.env),
 });
 
 const server = app.listen(port, () => {
-  log.info({ event: "started", port }, "api listening");
+  log.info({ event: "started", port, signIn: authMode.kind }, "api listening");
 });
 configureTimeouts(server);
 
