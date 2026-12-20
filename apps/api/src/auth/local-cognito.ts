@@ -14,7 +14,7 @@ export const LOCAL_POOL = { userPoolId: "us-east-1_LocalPool", clientId: "localc
 const ISSUER = `https://cognito-idp.us-east-1.amazonaws.com/${LOCAL_POOL.userPoolId}`;
 const LIFETIME_SECONDS = 15 * 60;
 
-export type MadeUpPerson = { key: string; name: string; email: string };
+export type MadeUpPerson = { key: string; name: string; email: string; organisationId: number };
 export const MADE_UP_PEOPLE: readonly MadeUpPerson[] = people;
 
 const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");

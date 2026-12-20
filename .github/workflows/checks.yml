@@ -129,12 +129,13 @@ jobs:
       - name: Fill the database twice with the same data
         run: |
           query() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "$1"; }
-          rows() { for table in tenants policies claims; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          rows() { for table in tenants people policies claims; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
           docker exec api node dist/seed.js
           first=$(rows)
           docker exec api node dist/seed.js
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
+          test "$(query "SELECT string_agg(email || ' ' || tenant_id, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1,riley@example.com 2'
           docker exec api node -e '
             fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
               const { companies, latestClaims } = await response.json();
@@ -147,6 +148,48 @@ jobs:
               process.exit(right && decided.length > 0 && dated ? 0 : 1);
             }).catch(() => process.exit(1));
           '
+      - name: Each made-up person sees only the data of its own organisation
+        run: |
+          # The lookup and the overview of the built API, against the database the seed filled above.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { createOrganisationOverview } from "/app/dist/overview.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          // Each message says what should hold, and is shown when it does not.
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          try {
+            const people = makePeople(tenants);
+            ensure(people.length === 2, "two made-up people");
+            for (const person of people) {
+              const organisation = await createOrganisationLookup(query)(person.email.toUpperCase());
+              const tenant = tenants.find(({ id }) => id === person.tenantId);
+              ensure(organisation?.id === tenant.id && organisation?.name === tenant.name, `${person.email} finds its own tenant`);
+              const { policies, claims } = makePolicies(tenant, size);
+              const numbers = new Set(policies.map(({ policyNumber }) => policyNumber));
+              const { companies, latestClaims } = await createOrganisationOverview(query)(tenant.id);
+              const cents = claims.reduce((sum, claim) => sum + claim.amountCents, 0);
+              const [company] = companies;
+              ensure(companies.length === 1 && company.name === tenant.name, `${person.email} sees only its company`);
+              ensure(company?.policies === policies.length && company?.claims === claims.length && company?.claimedCents === cents, `${person.email} sees the counts of the seed`);
+              ensure(latestClaims.length === 10 && latestClaims.every((claim) => claim.company === tenant.name && numbers.has(claim.policyNumber)), `${person.email} sees only its claims`);
+            }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
       - name: The user of the API cannot change tables
         run: |
           as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }

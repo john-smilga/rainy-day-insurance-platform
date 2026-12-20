@@ -4,7 +4,15 @@ import { api } from "./api";
  * Who is signed in, as the API says. "unavailable" when it cannot be known: the API has no sign-in, as an older API or a
  * preview, or Cognito is out. No sign-in is offered then.
  */
-export type Session = { kind: "signed-in"; name: string } | { kind: "signed-out" } | { kind: "unavailable" };
+export type Session = { kind: "signed-in"; name: string; organisation?: SessionOrganisation } | { kind: "signed-out" } | { kind: "unavailable" };
+
+export type Organisation = { id: number; name: string };
+
+/**
+ * The organisation of the person who is signed in: null when the person has none, "unavailable" when the API could not
+ * say. Missing only with an older API, which knows no organisations.
+ */
+export type SessionOrganisation = Organisation | null | "unavailable";
 
 const TIMEOUT_MS = 8_000;
 
@@ -15,14 +23,27 @@ function nameOf(body: unknown): string | undefined {
   return typeof body.name === "string" && body.name.trim() !== "" ? body.name : undefined;
 }
 
+/** The organisation as the API names it. Anything of another shape counts as one that cannot be known now. */
+function organisationOf(body: unknown): SessionOrganisation | undefined {
+  if (typeof body !== "object" || body === null || !("organisation" in body)) return undefined;
+  const { organisation } = body;
+  if (organisation === null || organisation === "unavailable") return organisation;
+  if (typeof organisation !== "object" || !("id" in organisation) || !("name" in organisation)) return "unavailable";
+  const { id, name } = organisation;
+  return typeof id === "number" && Number.isInteger(id) && id > 0 && typeof name === "string" ? { id, name } : "unavailable";
+}
+
 /** Asks the API who is signed in. The tokens stay in cookies that this code cannot read. */
 export async function loadSession(signal: AbortSignal): Promise<Session> {
   try {
     const response = await api("/api/v1/auth/me", { signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) });
     if (response.status === 401) return { kind: "signed-out" };
     if (!response.ok) return UNAVAILABLE;
-    const name = nameOf(await response.json());
-    return name === undefined ? UNAVAILABLE : { kind: "signed-in", name };
+    const body: unknown = await response.json();
+    const name = nameOf(body);
+    if (name === undefined) return UNAVAILABLE;
+    const organisation = organisationOf(body);
+    return organisation === undefined ? { kind: "signed-in", name } : { kind: "signed-in", name, organisation };
   } catch {
     return UNAVAILABLE;
   }

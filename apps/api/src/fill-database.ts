@@ -1,4 +1,4 @@
-import { makePolicies, makeTenants, type Size } from "./made-up-data.js";
+import { makePeople, makePolicies, makeTenants, type Size } from "./made-up-data.js";
 
 export type Query = (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
 
@@ -19,19 +19,28 @@ async function insert(query: Query, table: string, columns: Record<string, strin
 
 export interface Counts {
   tenants: number;
+  people: number;
   policies: number;
   claims: number;
 }
 
-/** Empties the three tables and fills them. All or nothing. */
+/** Empties the tables and fills them. All or nothing. */
 export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
-  const counts: Counts = { tenants: size.tenants, policies: 0, claims: 0 };
+  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0 };
   await query("BEGIN");
   try {
     // Not TRUNCATE, which the user of the API may not do.
-    for (const table of ["claims", "policies", "tenants"]) await query(`DELETE FROM ${table}`);
+    for (const table of ["claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
     await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
+    const people = makePeople(tenants);
+    await insert(
+      query,
+      "people",
+      { id: "integer", tenant_id: "integer", email: "text", name: "text" },
+      people.map((person) => ({ id: person.id, tenant_id: person.tenantId, email: person.email, name: person.name })),
+    );
+    counts.people = people.length;
     for (const tenant of tenants) {
       const { policies, claims } = makePolicies(tenant, size);
       await insert(

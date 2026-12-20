@@ -18,6 +18,34 @@ describe("loadSession", () => {
     expect(fake.mock.calls[0]?.[0]).toBe("/api/v1/auth/me");
   });
 
+  it("knows the organisation of the person", async () => {
+    answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com", organisation: { id: 1, name: "Umbrella & Sons" } }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", organisation: { id: 1, name: "Umbrella & Sons" } });
+  });
+
+  it.each([null, "unavailable"] as const)("knows the organisation %j", async (organisation) => {
+    answerWith(async () => Response.json({ name: "Riley Example", email: "riley@example.com", organisation }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Riley Example", organisation });
+  });
+
+  it("knows no organisation from an older API, which sends none", async () => {
+    answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com" }));
+    const session = await loadSession(open());
+    expect(session).toEqual({ kind: "signed-in", name: "Jordan Example" });
+    expect(session.kind === "signed-in" && "organisation" in session).toBe(false);
+  });
+
+  it.each([
+    ["an id that is not a number", { id: "1", name: "Umbrella & Sons" }],
+    ["an id of zero", { id: 0, name: "Umbrella & Sons" }],
+    ["no name", { id: 1 }],
+    ["another word", "Umbrella & Sons"],
+    ["a number", 1],
+  ])("counts an organisation with %s as unavailable", async (_name, organisation) => {
+    answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com", organisation }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", organisation: "unavailable" });
+  });
+
   it("is signed out on 401", async () => {
     answerWith(async () => Response.json({ status: "signed out" }, { status: 401 }));
     expect(await loadSession(open())).toEqual({ kind: "signed-out" });

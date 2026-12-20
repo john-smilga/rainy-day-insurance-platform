@@ -1,5 +1,7 @@
 /** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
 
+import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
+
 export interface Tenant {
   id: number;
   name: string;
@@ -25,6 +27,14 @@ export interface Claim {
   reportedOn: string;
   channel: "web" | "phone" | "agent";
   decidedOn: string | null;
+}
+
+/** Someone who signs in, in one organisation. */
+export interface Person {
+  id: number;
+  tenantId: number;
+  email: string;
+  name: string;
 }
 
 export interface Size {
@@ -96,4 +106,11 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { pol
     });
   }
   return { policies, claims };
+}
+
+/** The made-up people who sign in, numbered in the order of their file, each where its organisation exists. */
+export function makePeople(tenants: readonly Tenant[]): Person[] {
+  return madeUpPeople
+    .map((person, index) => ({ id: index + 1, tenantId: person.organisationId, email: person.email.toLowerCase(), name: person.name }))
+    .filter((person) => tenants.some((tenant) => tenant.id === person.tenantId));
 }

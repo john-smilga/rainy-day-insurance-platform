@@ -41,7 +41,10 @@ function fakeSite(environment, change = () => undefined) {
     // A preview has no sign-in.
     [`${site}/api/v1/auth/me`]: api ? { ...json({ status: "signed out" }, { "cache-control": "no-store" }), status: 401 } : { status: 404, body: PRIVATE },
   };
-  if (api) answers[`${site}/api/v1/auth/sign-in`] = { ...json({ status: "wrong email or password" }, { "cache-control": "no-store" }), status: 401 };
+  if (api) {
+    answers[`${site}/api/v1/auth/sign-in`] = { ...json({ status: "wrong email or password" }, { "cache-control": "no-store" }), status: 401 };
+    answers[`${site}/api/v1/organisations/1/overview`] = { ...json({ status: "signed out" }, { "cache-control": "no-store" }), status: 401 };
+  }
   for (const base of api ? [site, api] : [site]) {
     const headers = { ...label, ...(isCopy && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
     answers[`${base}/health`] = json({ status: "ok", service: "api" }, headers);
@@ -91,6 +94,7 @@ for (const environment of ["staging", "production"]) {
     const io = fakeSite(environment);
     for (const { run } of siteChecks(environment, io, { commit: COMMIT, signIn: true })) await run();
     assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/auth/sign-in`));
+    assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/organisations/1/overview`));
     assert.equal(io.slept, 0);
     const hosts = new Set([...io.asked].map((url) => new URL(url).host));
     const { site, api } = ENVIRONMENTS[environment];
@@ -184,9 +188,9 @@ test("a site that needs a moment passes", async () => {
 });
 
 test("the sign-in is checked only when it is asked for, so a web release before the API's passes", async () => {
-  const io = fakeSite("staging", (url) => (url.includes("/api/v1/auth/") ? { status: 404, body: PRIVATE } : undefined));
+  const io = fakeSite("staging", (url) => (/\/api\/v1\/(auth|organisations)\//.test(url) ? { status: 404, body: PRIVATE } : undefined));
   for (const { run } of siteChecks("staging", io, { commit: COMMIT })) await run();
-  assert.ok(![...io.asked].some((url) => url.includes("/api/v1/auth/")));
+  assert.ok(![...io.asked].some((url) => /\/api\/v1\/(auth|organisations)\//.test(url)));
 });
 
 test("a preview with a sign-in fails", async () => {
@@ -202,6 +206,8 @@ test("a preview with a sign-in fails", async () => {
     ["no sign-in", (url) => (url.includes("/api/v1/auth/") ? { status: 404, body: PRIVATE } : undefined), /nobody is signed in/],
     ["an answer about who is signed in that may be kept", at(`${site}/api/v1/auth/me`, { status: 401, body: "{}" }), /nobody is signed in/],
     ["Cognito out", at(signIn, { status: 503, body: PRIVATE }), /does not refuse a wrong password/],
+    ["the data of an organisation open to all", at(`${site}/api/v1/organisations/1/overview`, json({ companies: [], latestClaims: [] })), /organisation does not ask for a sign-in/],
+    ["no organisations on the API", at(`${site}/api/v1/organisations/1/overview`, { status: 404, body: PRIVATE }), /organisation does not ask for a sign-in/],
     ["a wrong password that works", at(signIn, { status: 204, headers: [["set-cookie", `__Host-rainy_day_access=${PRIVATE}`]] }), /does not refuse a wrong password/],
     ["a refusal that still sets a cookie", at(signIn, { status: 401, body: "{}", headers: [["set-cookie", `__Host-rainy_day_csrf=${PRIVATE}`]] }), /does not refuse a wrong password/],
   ]) {
