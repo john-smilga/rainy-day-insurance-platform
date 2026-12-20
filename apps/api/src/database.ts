@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { Client, Pool, type PoolConfig } from "pg";
 import type { DatabaseConfig } from "./database-config.js";
 import { createSecretReader, passwordFrom, type ReadSecret } from "./database-password.js";
+import { log, outsideRequest } from "./log.js";
 
 // The public certificates of the RDS servers in us-east-1, offered by AWS for download.
 const RDS_CERTIFICATES = new URL("../certs/rds-us-east-1.pem", import.meta.url);
@@ -18,7 +19,7 @@ export function errorCode(error: unknown): string {
 }
 
 export function logError(error: unknown): void {
-  console.error(`database error: ${errorCode(error)}`);
+  log.error({ event: "database_error", code: errorCode(error) }, "database error");
 }
 
 /** The password as it is now. */
@@ -77,7 +78,8 @@ class ClosingClient extends Client {
 export function createPool(settings: PoolConfig): Pool {
   const pool = new Pool({ Client: ClosingClient, ...settings });
   // Without a listener, a connection that breaks while nobody uses it would end the process.
-  pool.on("error", logError);
+  // It belongs to no request, although the one that opened the connection may have been long ago.
+  pool.on("error", (error) => outsideRequest(() => logError(error)));
   return pool;
 }
 

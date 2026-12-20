@@ -4,6 +4,7 @@ import type { PoolConfig } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseConfig } from "./database-config.js";
 import { CHECK_LIFETIME_MS, createDatabaseCheck, createPool, errorCode, poolSettings } from "./database.js";
+import { duringRequest } from "./log.js";
 
 const AWS: DatabaseConfig = {
   kind: "aws",
@@ -21,10 +22,13 @@ const LOCAL: DatabaseConfig = {
   password: "made-up",
 };
 
-let logged: string[] = [];
+let logged: unknown[] = [];
 beforeEach(() => {
   logged = [];
-  vi.spyOn(console, "error").mockImplementation((line: string) => void logged.push(line));
+  vi.spyOn(process.stdout, "write").mockImplementation((line) => {
+    logged.push(JSON.parse(String(line)));
+    return true;
+  });
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -137,8 +141,10 @@ describe("createPool", () => {
   it("survives a connection that breaks while idle, and logs no address", () => {
     const pool = createPool(poolSettings(LOCAL));
     const error = Object.assign(new Error("lost made-up.example.com"), { code: "ECONNRESET" });
-    pool.emit("error", error, undefined as never);
-    expect(logged).toEqual(["database error: ECONNRESET"]);
+    duringRequest("made-up-request", () => pool.emit("error", error, undefined as never));
+    expect(logged).toEqual([expect.objectContaining({ level: "error", event: "database_error", code: "ECONNRESET", message: "database error" })]);
+    expect(JSON.stringify(logged)).not.toContain("made-up.example.com");
+    expect(JSON.stringify(logged)).not.toContain("made-up-request");
   });
 });
 
@@ -174,7 +180,8 @@ describe("createDatabaseCheck", () => {
     query.mockRejectedValueOnce(Object.assign(new Error("connect made-up.example.com"), { code: "ECONNREFUSED" }));
     const check = createDatabaseCheck(query, () => time);
     expect(await check()).toBe(false);
-    expect(logged).toEqual(["database error: ECONNREFUSED"]);
+    expect(logged).toEqual([expect.objectContaining({ level: "error", event: "database_error", code: "ECONNREFUSED", message: "database error" })]);
+    expect(JSON.stringify(logged)).not.toContain("made-up.example.com");
     time = CHECK_LIFETIME_MS;
     expect(await check()).toBe(true);
   });

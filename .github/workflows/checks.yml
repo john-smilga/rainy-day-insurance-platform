@@ -116,6 +116,8 @@ jobs:
           done
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
           wait_for /health 200 "$healthy"
+          # Every line is JSON, and none names the host, which is private on AWS.
+          docker logs api 2>&1 | jq --exit-status --slurp 'length > 0 and all(.level and .message and .environment and (has("hostname") | not))'
 
           # The same image as a copy of production, which names itself in every answer.
           docker rm --force api

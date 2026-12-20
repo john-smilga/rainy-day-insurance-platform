@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import { type CheckDatabase, logError } from "./database.js";
 import type { EnvironmentName } from "./environment-name.js";
 import type { LoadOverview } from "./overview.js";
+import { answerError, requestLog } from "./request-log.js";
 
 interface AppParts {
   checkDatabase: CheckDatabase;
@@ -13,6 +14,7 @@ export function createApp({ checkDatabase, loadOverview, environmentName }: AppP
   const app = express();
 
   app.disable("x-powered-by");
+  app.use(requestLog);
 
   if (environmentName) {
     app.use((_req, res, next) => {
@@ -48,6 +50,8 @@ export function createApp({ checkDatabase, loadOverview, environmentName }: AppP
   app.get("/api/hello", (_req, res) => {
     res.json({ message: "Rainy Day Insurance Platform API" });
   });
+
+  app.use(answerError);
 
   return app;
 }
