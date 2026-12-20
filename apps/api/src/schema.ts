@@ -40,6 +40,8 @@ export const claims = pgTable(
     reportedOn: date("reported_on").notNull(),
     // How it was reported. Claims from before this column count as reported on the web.
     channel: text().notNull().default("web"),
+    // Empty while nobody has decided, and for claims from before this column.
+    decidedOn: date("decided_on"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
@@ -47,6 +49,7 @@ export const claims = pgTable(
     index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
     check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
     check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
+    check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
   ],
 );

@@ -2,7 +2,7 @@ import type { Query } from "./fill-database.js";
 
 export interface Overview {
   companies: { name: string; policies: number; claims: number; claimedCents: number }[];
-  latestClaims: { policyNumber: string; company: string; description: string; status: string; amountCents: number; reportedOn: string; channel: string }[];
+  latestClaims: { policyNumber: string; company: string; description: string; status: string; amountCents: number; reportedOn: string; channel: string; decidedOn: string | null }[];
 }
 
 export type LoadOverview = () => Promise<Overview>;
@@ -27,7 +27,8 @@ const LATEST_CLAIMS = `
          claims.status,
          claims.amount_cents AS "amountCents",
          claims.reported_on::text AS "reportedOn",
-         claims.channel
+         claims.channel,
+         claims.decided_on::text AS "decidedOn"
   FROM claims
   JOIN policies ON policies.tenant_id = claims.tenant_id AND policies.id = claims.policy_id
   JOIN tenants ON tenants.id = claims.tenant_id

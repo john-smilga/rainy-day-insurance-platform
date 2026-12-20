@@ -24,6 +24,7 @@ export interface Claim {
   amountCents: number;
   reportedOn: string;
   channel: "web" | "phone" | "agent";
+  decidedOn: string | null;
 }
 
 export interface Size {
@@ -79,16 +80,19 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { pol
       startsOn: day(id % 180),
     });
     if (index % 3 !== 0) continue;
+    const status = pick(STATUSES, Math.floor(index / 3));
+    const reported = 180 + (id % 150);
     claims.push({
       // Every policy has room for one claim, so the numbers never meet.
       id,
       tenantId: tenant.id,
       policyId: id,
-      status: pick(STATUSES, Math.floor(index / 3)),
+      status,
       description: pick(DAMAGES[product], Math.floor(id / 4)),
       amountCents: 10_000 + ((id * 7_919) % 900_000),
-      reportedOn: day(180 + (id % 150)),
+      reportedOn: day(reported),
       channel: pick(CHANNELS, Math.floor(index / 3)),
+      decidedOn: status === "approved" || status === "rejected" ? day(reported + 3 + (id % 20)) : null,
     });
   }
   return { policies, claims };

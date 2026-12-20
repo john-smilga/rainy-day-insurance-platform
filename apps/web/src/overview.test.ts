@@ -23,11 +23,17 @@ it("also takes the channel of a claim, which an older API does not send", async 
   expect(await load(async () => Response.json(answer))).toEqual(answer);
 });
 
+it.each(["2026-07-09", null])("takes %j as the day of decision", async (decidedOn) => {
+  const answer = { ...overview, latestClaims: overview.latestClaims.map((claim) => ({ ...claim, decidedOn })) };
+  expect(await load(async () => Response.json(answer))).toEqual(answer);
+});
+
 it.each([
   ["an error", () => Response.json(overview, { status: 503 })],
   ["a web page", () => new Response("<!doctype html>")],
   ["an answer without claims", () => Response.json({ companies: [] })],
   ["a channel that is no text", () => Response.json({ ...overview, latestClaims: overview.latestClaims.map((claim) => ({ ...claim, channel: 1 })) })],
+  ["a day of decision that is no text", () => Response.json({ ...overview, latestClaims: overview.latestClaims.map((claim) => ({ ...claim, decidedOn: 1 })) })],
   ["a company without numbers", () => Response.json({ ...overview, companies: [{ name: "Puddle Mutual" }] })],
 ])("gives nothing for %s", async (_name, answer) => {
   expect(await load(async () => answer())).toBeUndefined();

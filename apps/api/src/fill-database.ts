@@ -59,7 +59,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       await insert(
         query,
         "claims",
-        { id: "integer", tenant_id: "integer", policy_id: "integer", status: "text", description: "text", amount_cents: "integer", reported_on: "date", channel: "text" },
+        { id: "integer", tenant_id: "integer", policy_id: "integer", status: "text", description: "text", amount_cents: "integer", reported_on: "date", channel: "text", decided_on: "date" },
         claims.map((claim) => ({
           id: claim.id,
           tenant_id: claim.tenantId,
@@ -69,6 +69,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           amount_cents: claim.amountCents,
           reported_on: claim.reportedOn,
           channel: claim.channel,
+          decided_on: claim.decidedOn,
         })),
       );
       counts.policies += policies.length;
