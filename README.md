@@ -58,6 +58,8 @@ The two environments share the AWS account, the image store, the domain and the 
 - Production and staging each have a PostgreSQL database on RDS. They are encrypted and have subnets of their own without a route to the internet. Each accepts connections only from the API of its own environment.
 - Each database has two users. The main one may change tables, and only the short-lived container that runs the migrations signs in with it. The API has a user that can read and write rows and nothing else.
 - No person and no file holds a database password. Secrets Manager keeps both, and RDS changes the one of the main user every week. The role of the API may read only the password of its own user, and asks for it whenever it opens a connection. It checks the certificate of the database server.
+- Every request leaves one line in the logs, as JSON: the pattern of its route, its status, how long it took and an id. The answer carries the same id in `X-Request-Id`, so one request can be found again. Only a health check that went well leaves no line. The address, the query, the headers and the address of the visitor are never written, and of an error only its code.
+- Each environment has a dashboard in CloudWatch, with the traffic, the response times, the container, the database, the newest errors and the slowest routes.
 - `/health` says whether the API is alive, and `/api/health/database` whether it reaches its database. Only the first one decides whether a container is replaced, because a new container would not repair a database.
 - The staging API names its environment in every answer, so a test notices if the staging site ever reaches the wrong API. Staging asks search engines not to list it.
 - A small CloudFront function redirects `www` and returns the React app for page addresses.
@@ -185,6 +187,7 @@ flowchart TB
 - Database: PostgreSQL 18 on RDS, and in Docker for local development, with Drizzle for the tables and migrations
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, Pulumi for the previews, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, CloudWatch
+- Logs: pino, as JSON lines in CloudWatch, with dashboards made by Terraform
 - Linting: ESLint with typescript-eslint and the React hooks rules
 - Checks and releases: GitHub Actions, signed in to AWS with OpenID Connect
 - Tests: Vitest, Supertest, Node's test runner, Terraform and Pulumi tests without AWS

@@ -12,3 +12,8 @@ output "web_url" {
   description = "The web app's address."
   value       = "https://${local.domain}"
 }
+
+output "dashboards" {
+  description = "Where to see whether each environment is well. AWS asks for a sign-in."
+  value       = { for name, board in aws_cloudwatch_dashboard.main : name => "https://${local.region}.console.aws.amazon.com/cloudwatch/home?region=${local.region}#dashboards/dashboard/${board.dashboard_name}" }
+}

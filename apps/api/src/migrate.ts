@@ -7,6 +7,7 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { readDatabaseConfig, readMainDatabaseConfig } from "./database-config.js";
 import { errorCode, poolSettings, readPassword } from "./database.js";
+import { log } from "./log.js";
 import { checkSameDatabase, originalError, prepareApiUser } from "./migrations.js";
 
 const TIME_LIMIT_MS = 5 * 60_000;
@@ -14,7 +15,7 @@ const FOLDER = fileURLToPath(new URL("../migrations", import.meta.url));
 
 // The release waits longer than this, so nothing still runs when it gives up.
 setTimeout(() => {
-  console.error("the migration took too long");
+  log.error({ event: "migration" }, "the migration took too long");
   process.exit(1);
 }, TIME_LIMIT_MS).unref();
 
@@ -37,10 +38,9 @@ try {
   } finally {
     await asApi.end().catch(() => undefined);
   }
-  // eslint-disable-next-line no-console -- the result of the command
-  console.log("the tables are up to date");
+  log.info({ event: "migration" }, "the tables are up to date");
 } catch (error) {
-  console.error(`the migration failed: ${errorCode(originalError(error))}`);
+  log.error({ event: "migration", code: errorCode(originalError(error)) }, "the migration failed");
   process.exitCode = 1;
 } finally {
   await client.end().catch(() => undefined);

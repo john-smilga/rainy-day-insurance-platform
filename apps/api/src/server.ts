@@ -2,6 +2,7 @@ import { createApp } from "./app.js";
 import { readDatabaseConfig } from "./database-config.js";
 import { createDatabaseCheck, createPool, poolSettings } from "./database.js";
 import { readEnvironmentName } from "./environment-name.js";
+import { log } from "./log.js";
 import { createOverview } from "./overview.js";
 import { createShutdown } from "./shutdown.js";
 import { configureTimeouts } from "./timeouts.js";
@@ -15,8 +16,7 @@ const app = createApp({
 });
 
 const server = app.listen(port, () => {
-  // eslint-disable-next-line no-console -- shows in the logs that the API started
-  console.log(`api listening on port ${port}`);
+  log.info({ event: "started", port }, "api listening");
 });
 configureTimeouts(server);
 
@@ -25,8 +25,7 @@ const shutdown = createShutdown({ server, closeDatabase: () => database.end(), e
 // ECS sends SIGTERM before it stops a container.
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.once(signal, () => {
-    // eslint-disable-next-line no-console -- shows in the logs why the API stopped
-    console.log(`${signal} received, shutting down`);
+    log.info({ event: "stopping", signal }, "shutting down");
     shutdown();
   });
 }

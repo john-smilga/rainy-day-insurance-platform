@@ -41,12 +41,23 @@ describe("api", () => {
   it("gives the overview, or says that it is unavailable without the reason", async () => {
     const good = await request(withDatabase(true)).get("/api/overview");
     expect([good.status, good.body, good.headers["cache-control"]]).toEqual([200, empty, "no-store"]);
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const failing = createApp({ checkDatabase: async () => true, loadOverview: () => Promise.reject(new Error("made-up-reason")) });
     const bad = await request(failing).get("/api/overview");
     expect([bad.status, bad.body]).toEqual([503, { status: "unavailable" }]);
-    expect(inspect(logged.mock.calls)).not.toContain("made-up-reason");
+    const output = inspect(logged.mock.calls, { depth: null });
     logged.mockRestore();
+    expect(output).toContain("database_error");
+    expect(output).not.toContain("made-up-reason");
+  });
+
+  it("logs a request with the id of its answer", async () => {
+    const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const res = await request(withDatabase(false)).get("/api/health/database");
+    await vi.waitFor(() => expect(logged).toHaveBeenCalledTimes(1));
+    const line: unknown = JSON.parse(String(logged.mock.calls[0]?.[0]));
+    logged.mockRestore();
+    expect(line).toMatchObject({ event: "request", route: "/api/health/database", status: 503, requestId: res.headers["x-request-id"] });
   });
 
   it("returns 404 for an unknown route", async () => {
@@ -55,7 +66,8 @@ describe("api", () => {
   });
 
   it("keeps the body of a malformed request out of the logs", async () => {
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const byExpress = vi.spyOn(console, "error").mockImplementation(() => {});
     const app = withDatabase(true);
     // Express logs no errors when its env is "test".
     app.set("env", "production");
@@ -67,8 +79,9 @@ describe("api", () => {
     // Express logs an error just after it has answered.
     await new Promise((resolve) => setImmediate(resolve));
 
-    const output = inspect(logged.mock.calls, { depth: null });
+    const output = inspect([logged.mock.calls, byExpress.mock.calls], { depth: null });
     logged.mockRestore();
+    byExpress.mockRestore();
     expect(output).not.toContain("made-up-text");
     expect(res.status).toBe(404);
   });

@@ -387,6 +387,21 @@ gh workflow run release-api.yml --ref main
 
 From then on merges release again. An old run cannot end the pause: production refuses a retry that did not go through staging again.
 
+## See how it is doing
+
+The addresses of both dashboards:
+
+```
+terraform -chdir=infra output dashboards
+```
+
+To find one request, take the id from the header `X-Request-Id` of its answer. For staging and the previews, use the log `/ecs/rainy-day-api-staging`:
+
+```
+curl -sI https://rainydayplatform.com/api/hello | grep -i x-request-id
+aws logs tail /ecs/rainy-day-api --region us-east-1 --since 15m --filter-pattern '"<id>"'
+```
+
 ## When the API does not reach its database
 
 `https://rainydayplatform.com/api/health/database` answers "unavailable". The site itself stays up. For staging, use `staging.rainydayplatform.com`, the log `/ecs/rainy-day-api-staging` and the database `rainy-day-staging`. Look for the reason in the log, which names only a code:

@@ -4,6 +4,7 @@
 import pg from "pg";
 import { readMainDatabaseConfig } from "./database-config.js";
 import { errorCode, poolSettings } from "./database.js";
+import { log } from "./log.js";
 import { changePreviewDatabase, readPreviewAction, serverOf } from "./preview-databases.js";
 
 // Outside the block below: these errors never hold a private value.
@@ -14,10 +15,9 @@ const client = new pg.Client({ ...poolSettings(serverOf(preview)), query_timeout
 try {
   await client.connect();
   await changePreviewDatabase((sql, values) => client.query(sql, values), preview.database, action);
-  // eslint-disable-next-line no-console -- the result of the command
-  console.log(action === "create" ? "the database of the preview is new" : "the database of the preview is gone");
+  log.info({ event: "preview_database", action }, action === "create" ? "the database of the preview is new" : "the database of the preview is gone");
 } catch (error) {
-  console.error(`the database of the preview was not changed: ${errorCode(error)}`);
+  log.error({ event: "preview_database", action, code: errorCode(error) }, "the database of the preview was not changed");
   process.exitCode = 1;
 } finally {
   await client.end().catch(() => undefined);
