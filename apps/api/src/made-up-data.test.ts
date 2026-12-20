@@ -30,3 +30,12 @@ test("every claim belongs to a policy of the same tenant", () => {
 test("every tenant has claims of every channel", () => {
   for (const { claims } of everything()) expect(new Set(claims.map(({ channel }) => channel))).toEqual(new Set(["web", "phone", "agent"]));
 });
+
+test("exactly the approved and rejected claims have a day of decision, after the report", () => {
+  for (const { claims } of everything()) {
+    for (const { status, reportedOn, decidedOn } of claims) {
+      expect(decidedOn !== null).toBe(status === "approved" || status === "rejected");
+      if (decidedOn) expect(decidedOn > reportedOn).toBe(true);
+    }
+  }
+});

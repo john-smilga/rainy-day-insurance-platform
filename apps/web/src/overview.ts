@@ -14,6 +14,8 @@ export interface Claim {
   reportedOn: string;
   /** Missing while an older API still runs. */
   channel?: string;
+  /** Nothing while the claim is open, and missing while an older API still runs. */
+  decidedOn?: string | null;
 }
 
 export interface Overview {
@@ -33,9 +35,19 @@ function hasFields(value: unknown, fields: Record<string, "string" | "number">):
 const isCompany = (value: unknown): value is Company =>
   hasFields(value, { name: "string", policies: "number", claims: "number", claimedCents: "number" });
 
+/** Whether a field that an older API does not send is missing or has one of these types. */
+function mayHave(value: unknown, name: string, isRight: (field: unknown) => boolean): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const field = new Map<string, unknown>(Object.entries(value)).get(name);
+  return field === undefined || isRight(field);
+}
+
+const isText = (field: unknown) => typeof field === "string";
+
 const isClaim = (value: unknown): value is Claim =>
   hasFields(value, { policyNumber: "string", company: "string", description: "string", status: "string", amountCents: "number", reportedOn: "string" }) &&
-  (typeof value === "object" && value !== null && "channel" in value ? typeof value.channel === "string" : true);
+  mayHave(value, "channel", isText) &&
+  mayHave(value, "decidedOn", (field) => field === null || isText(field));
 
 function isOverview(body: unknown): body is Overview {
   if (typeof body !== "object" || body === null || !("companies" in body) || !("latestClaims" in body)) return false;
