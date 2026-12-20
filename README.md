@@ -68,6 +68,9 @@ The two environments share the AWS account, the image store, the domain and the 
 - Tokens are checked offline, against the keys of the user pool, so a copied cookie stays valid until its access token runs out: at most 15 minutes after the sign-out. Revoking the refresh token at Cognito is best effort: if that call fails, the cookies are still cleared, but a copied refresh token keeps working until it expires.
 - Sign-in tries are limited per email, and Cognito locks an account for a while after repeated wrong passwords.
 - When Cognito cannot be reached, the API says so and the web app offers no sign-in, instead of treating everyone as signed out.
+- Each person belongs to one organisation, an insurance company of the database. The API keeps its own table of people, and finds the person by the email of the checked ID token, which nobody can change. Who is signed in is answered with the organisation: none when the person has no organisation, and a note when the database cannot be read right now.
+- The data of an organisation is asked for at an address that names it, such as `/api/v1/organisations/1/overview`. It needs a session, and the organisation in the address must be the person's own. The id of another organisation gets the same answer as one that does not exist. The organisation never comes from the body or a query string.
+- Signed in, the start page shows the person's organisation with only its own policies and claims, or a message when the person has no organisation or its data cannot be loaded. A signed-in person never sees the overview of every company, which is shown only without a sign-in. While the session is being checked again, the organisation's data is hidden, and an answer that arrives late for an earlier session is never shown.
 - On a computer the API signs in through a stand-in for Cognito. It makes tokens of the same shape with a key made at the start, checks them the same way, and knows the same two made-up people. It refuses to start on AWS.
 - Each database has two users. The main one may change tables, and only the short-lived container that runs the migrations signs in with it. The API has a user that can read and write rows and nothing else.
 - No person and no file holds a database password. Secrets Manager keeps both, and RDS changes the one of the main user every week. The role of the API may read only the password of its own user, and asks for it whenever it opens a connection. It checks the certificate of the database server.
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 - Three things outlive it, kept in a Terraform folder of their own: the state, the zone of the domain with its name servers, and the images of the API.
-- The databases cannot be reached from outside. For a moment, one more container from the API's own image runs in the private network. The first time it makes three tables with the migrations, the second time it fills them: insurance companies, their policies and the claims. The same scripts work on the local database.
+- The databases cannot be reached from outside. For a moment, one more container from the API's own image runs in the private network. The first time it makes the tables with the migrations, the second time it fills them: insurance companies, the two made-up people who sign in, each in one of the companies, the policies and the claims. The same scripts work on the local database.
 
 ## What a pull request goes through
 

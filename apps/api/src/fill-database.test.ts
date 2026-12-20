@@ -11,15 +11,15 @@ function fakeDatabase(failAt?: string) {
   return { done, query };
 }
 
-test("fills the three tables in one go and counts the rows", async () => {
+test("fills the tables in one go and counts the rows", async () => {
   const { done, query } = fakeDatabase();
-  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, policies: 60, claims: 20 });
+  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 2, policies: 60, claims: 20 });
   expect(done[0]).toBe("BEGIN");
-  expect(done.slice(1, 4)).toEqual(["DELETE FROM claims", "DELETE FROM policies", "DELETE FROM tenants"]);
+  expect(done.slice(1, 5)).toEqual(["DELETE FROM claims", "DELETE FROM policies", "DELETE FROM people", "DELETE FROM tenants"]);
   expect(done.at(-1)).toBe("COMMIT");
-  expect(new Set(done.filter((sql) => sql.startsWith("INSERT")))).toEqual(
-    new Set(["INSERT INTO tenants", "INSERT INTO policies", "INSERT INTO claims"]),
-  );
+  const inserts = done.filter((sql) => sql.startsWith("INSERT"));
+  expect(new Set(inserts)).toEqual(new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims"]));
+  expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
 });
 
 test("a failure leaves the tables as they were", async () => {

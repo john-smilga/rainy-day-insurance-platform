@@ -53,3 +53,17 @@ export const claims = pgTable(
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
   ],
 );
+
+/** The people who sign in, each in one organisation. The email is the one of their ID token, in lower case. */
+export const people = pgTable(
+  "people",
+  {
+    id: integer().primaryKey(),
+    tenantId: integer("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    email: text().notNull().unique(),
+    name: text().notNull(),
+  },
+  (table) => [check("people_email", sql`${table.email} = lower(${table.email})`)],
+);

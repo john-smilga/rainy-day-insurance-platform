@@ -1,4 +1,4 @@
 [
-  { "key": "jordan", "name": "Jordan Example", "email": "jordan@example.com" },
-  { "key": "riley", "name": "Riley Example", "email": "riley@example.com" }
+  { "key": "jordan", "name": "Jordan Example", "email": "jordan@example.com", "organisationId": 1 },
+  { "key": "riley", "name": "Riley Example", "email": "riley@example.com", "organisationId": 2 }
 ]

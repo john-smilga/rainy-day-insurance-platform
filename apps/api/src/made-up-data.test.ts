@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { makePolicies, makeTenants } from "./made-up-data.js";
+import { makePeople, makePolicies, makeTenants } from "./made-up-data.js";
 
 const size = { tenants: 7, policiesPerTenant: 20 };
 const everything = () => makeTenants(size).map((tenant) => ({ tenant, ...makePolicies(tenant, size) }));
@@ -37,5 +38,20 @@ test("exactly the approved and rejected claims have a day of decision, after the
       expect(decidedOn !== null).toBe(status === "approved" || status === "rejected");
       if (decidedOn) expect(decidedOn > reportedOn).toBe(true);
     }
+  }
+});
+
+test("the two made-up people belong to the first two organisations", () => {
+  expect(makePeople(makeTenants(size))).toEqual([
+    { id: 1, tenantId: 1, email: "jordan@example.com", name: "Jordan Example" },
+    { id: 2, tenantId: 2, email: "riley@example.com", name: "Riley Example" },
+  ]);
+  expect(makePeople(makeTenants({ tenants: 1, policiesPerTenant: 1 })).map(({ email }) => email)).toEqual(["jordan@example.com"]);
+});
+
+test("the migration that adds the people gives databases that are already filled the same people", () => {
+  const migration = readFileSync(new URL("../migrations/0003_people.sql", import.meta.url), "utf8");
+  for (const person of makePeople(makeTenants(size))) {
+    expect(migration).toContain(`SELECT ${person.id}, "id", '${person.email}', '${person.name}' FROM "tenants" WHERE "id" = ${person.tenantId} ON CONFLICT DO NOTHING;`);
   }
 });

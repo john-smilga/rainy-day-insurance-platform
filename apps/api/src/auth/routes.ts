@@ -1,22 +1,31 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Request, RequestHandler, Response } from "express";
+import { logError } from "../database.js";
 import { log } from "../log.js";
+import type { FindOrganisation, Organisation } from "../organisations.js";
 import { type AttemptLimiter, createAttemptLimiter } from "./attempts.js";
 import { createCognitoProvider } from "./cognito.js";
 import { type CookieKind, cookieSetup, REFRESH_SECONDS } from "./cookies.js";
 import { type IdentityProvider, isToken, SignInRefused, type SignInTokens, type Tokens } from "./identity.js";
 import { createLocalCognito } from "./local-cognito.js";
-import { readUser } from "./session.js";
+import { readUser, type User } from "./session.js";
 import type { AuthMode } from "./settings.js";
 import { createTokenChecks, type TokenChecks } from "./token-checks.js";
 
-/** The handlers of /api/v1/auth. `requireCsrf` comes before every route that changes something, except the sign-in. */
+/** What a route does for a signed-in person. */
+export type PersonHandler = (req: Request, res: Response, user: User) => Promise<void>;
+
+/**
+ * The handlers of /api/v1/auth. `requireCsrf` comes before every route that changes something, except the sign-in.
+ * `withPerson` makes a route for signed-in people only, with the same checks of the cookies and tokens as `me`.
+ */
 export type AuthRoutes = {
   signIn: RequestHandler;
   me: RequestHandler;
   refresh: RequestHandler;
   signOut: RequestHandler;
   requireCsrf: RequestHandler;
+  withPerson: (handler: PersonHandler) => RequestHandler;
 };
 
 export type AuthParts = {
@@ -29,6 +38,8 @@ export type AuthParts = {
   now?: () => number;
   /** How long a sign-out waits for Cognito to revoke the refresh token before it ends anyway. */
   revokeLimitMs?: number;
+  /** The organisation of a person, which `me` names. Without it, `me` names none. */
+  findOrganisation?: FindOrganisation;
 };
 
 const WINDOW_MS = 15 * 60_000;
@@ -66,6 +77,7 @@ export function createAuthRoutes({
   perEmail = createAttemptLimiter({ limit: 5, windowMs: WINDOW_MS }),
   now = Date.now,
   revokeLimitMs = 3_000,
+  findOrganisation,
 }: AuthParts): AuthRoutes {
   const cookies = cookieSetup(secureCookies);
 
@@ -116,7 +128,36 @@ export function createAuthRoutes({
   const logFailure = (event: string, error: unknown) =>
     log.warn({ event, reason: error instanceof Error ? error.constructor.name : "unknown" }, "sign-in step failed");
 
+  const withPerson =
+    (handler: PersonHandler): RequestHandler =>
+    async (req, res) => {
+      const session = sessionOf(req);
+      if (session === undefined) return endSession(req, res);
+      // Tokens that ran out are mended by a refresh, so the rest of the session stays.
+      if (session.access === undefined || session.id === undefined) return signedOut(res);
+      const user = await readUser(checks, session.access, session.id);
+      if (user === "unavailable") return unavailable(res);
+      if (user === "expired") return signedOut(res);
+      if (user === undefined || user.sub !== session.person) return endSession(req, res);
+      await handler(req, res, user);
+    };
+
+  /**
+   * The organisation, null for a person without one, or "unavailable" when the database cannot say. Who is signed in
+   * is still answered then.
+   */
+  const organisationOf = async (find: FindOrganisation, email: string): Promise<Organisation | null | "unavailable"> => {
+    try {
+      return (await find(email)) ?? null;
+    } catch (error) {
+      logError(error);
+      return "unavailable";
+    }
+  };
+
   return {
+    withPerson,
+
     signIn: async (req, res) => {
       // A JSON body cannot be sent from another site without the API's consent, so the sign-in needs no CSRF token.
       const input = req.is("application/json") ? readSignIn(req.body) : undefined;
@@ -143,17 +184,13 @@ export function createAuthRoutes({
       answer(res, 204);
     },
 
-    me: async (req, res) => {
-      const session = sessionOf(req);
-      if (session === undefined) return endSession(req, res);
-      // Tokens that ran out are mended by a refresh, so the rest of the session stays.
-      if (session.access === undefined || session.id === undefined) return signedOut(res);
-      const user = await readUser(checks, session.access, session.id);
-      if (user === "unavailable") return unavailable(res);
-      if (user === "expired") return signedOut(res);
-      if (user === undefined || user.sub !== session.person) return endSession(req, res);
-      res.json({ name: user.name, email: user.email });
-    },
+    me: withPerson(async (_req, res, user) => {
+      const person = { name: user.name, email: user.email };
+      if (findOrganisation === undefined) return void res.json(person);
+      const organisation = await organisationOf(findOrganisation, user.email);
+      const named = organisation === null || organisation === "unavailable" ? organisation : { id: organisation.id, name: organisation.name };
+      res.json({ ...person, organisation: named });
+    }),
 
     refresh: async (req, res) => {
       const refreshToken = cookieOf(req, "refresh");
@@ -216,11 +253,11 @@ export function createAuthRoutes({
 }
 
 /** The sign-in for this mode. Without one there are no routes, so every /api/v1/auth address answers 404. */
-export function authRoutesFor(mode: AuthMode, env: Record<string, string | undefined>): AuthRoutes | undefined {
+export function authRoutesFor(mode: AuthMode, env: Record<string, string | undefined>, findOrganisation?: FindOrganisation): AuthRoutes | undefined {
   if (mode.kind === "off") return undefined;
   if (mode.kind === "local") {
     const local = createLocalCognito(env);
-    return createAuthRoutes({ provider: local.provider, checks: createTokenChecks(local.pool, local.keys), secureCookies: false });
+    return createAuthRoutes({ provider: local.provider, checks: createTokenChecks(local.pool, local.keys), secureCookies: false, findOrganisation });
   }
-  return createAuthRoutes({ provider: createCognitoProvider(mode.settings), checks: createTokenChecks(mode.settings), secureCookies: true });
+  return createAuthRoutes({ provider: createCognitoProvider(mode.settings), checks: createTokenChecks(mode.settings), secureCookies: true, findOrganisation });
 }

@@ -10,7 +10,8 @@ import { Sidebar, SidebarBody, SidebarHeader, SidebarItem, SidebarLabel, Sidebar
 import { SidebarLayout } from "./components/sidebar-layout";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./components/table";
 import { Text } from "./components/text";
-import { loadOverview, type Overview } from "./overview";
+import { createOverviewView, loadOverview, type Overview, type OverviewView } from "./overview";
+import type { Session } from "./session";
 import { signOut } from "./session";
 import { useSession } from "./use-session";
 
@@ -80,10 +81,26 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
   );
 }
 
+/** The overview, or what stands in its place. */
+export function OverviewArea({ view }: { view: OverviewView }) {
+  if (view.kind === "shown") return <DatabaseContent {...view.overview} />;
+  const message = {
+    loading: "Loading…",
+    failed: "The data cannot be loaded.",
+    "no-organisation": "Your account has no organisation yet.",
+    "organisation-unavailable": "Your organisation's data cannot be loaded right now.",
+  }[view.kind];
+  return <Text className="mt-2">{message}</Text>;
+}
+
 export function App() {
   const [api, setApi] = useState<ApiStatus | "checking">("checking");
-  const [overview, setOverview] = useState<Overview | "loading" | undefined>("loading");
   const session = useSession();
+  const [shown, setShown] = useState<{ session: Session | "loading"; view: OverviewView }>();
+  const [overviews] = useState(() => createOverviewView(loadOverview, (forSession, view) => setShown({ session: forSession, view })));
+  // Only what belongs to the session of this moment counts, so nothing of an earlier one shows even for one frame.
+  const view: OverviewView = shown?.session === session ? shown.view : { kind: "loading" };
+  const organisation = session !== "loading" && session.kind === "signed-in" && typeof session.organisation === "object" ? session.organisation : null;
   const [signOutFailed, setSignOutFailed] = useState(false);
 
   const handleSignOut = () => {
@@ -99,11 +116,14 @@ export function App() {
     void checkApi(controller.signal).then((status) => {
       if (!controller.signal.aborted) setApi(status);
     });
-    void loadOverview(controller.signal).then((answer) => {
-      if (!controller.signal.aborted) setOverview(answer);
-    });
     return () => controller.abort();
   }, []);
+
+  // Every answer about the session, even the same one again, loads the overview again.
+  useEffect(() => {
+    overviews.sessionChanged(session);
+    return () => overviews.stop();
+  }, [overviews, session]);
 
   return (
     <SidebarLayout
@@ -128,7 +148,7 @@ export function App() {
         </Sidebar>
       }
     >
-      <Heading>Rainy Day Insurance Platform</Heading>
+      <Heading>{organisation?.name ?? "Rainy Day Insurance Platform"}</Heading>
       <Subheading className="mt-8">System status</Subheading>
       <DescriptionList className="mt-2">
         <DescriptionTerm>API</DescriptionTerm>
@@ -137,9 +157,7 @@ export function App() {
         </DescriptionDetails>
       </DescriptionList>
       <Subheading className="mt-10">Insurance companies</Subheading>
-      {overview === "loading" && <Text className="mt-2">Loading…</Text>}
-      {overview === undefined && <Text className="mt-2">The data cannot be loaded.</Text>}
-      {typeof overview === "object" && <DatabaseContent {...overview} />}
+      <OverviewArea view={view} />
     </SidebarLayout>
   );
 }

@@ -2,6 +2,8 @@ import { inspect } from "node:util";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../app.js";
+import type { FindOrganisation } from "../organisations.js";
+import type { LoadOrganisationOverview } from "../overview.js";
 import { createAttemptLimiter } from "./attempts.js";
 import { type CognitoCalls, createCognitoProvider } from "./cognito.js";
 import { type IdentityProvider, SignInUnavailable } from "./identity.js";
@@ -12,11 +14,27 @@ import { createTokenChecks, TokenCheckUnavailable, type TokenChecks } from "./to
 const JORDAN = { email: "jordan@example.com", password: LOCAL_PASSWORD };
 const overview = async () => ({ companies: [], latestClaims: [] });
 
+/** Made-up organisations, each with one company and one claim of its own. */
+const ORGANISATIONS = [
+  { id: 1, name: "Umbrella & Sons" },
+  { id: 2, name: "Puddle Mutual" },
+];
+/** Jordan is in the first organisation; Riley is in no organisation here. */
+const findOrganisation: FindOrganisation = async (email) => (email === "jordan@example.com" ? ORGANISATIONS[0] : undefined);
+const organisationOverview: LoadOrganisationOverview = async (id) => {
+  const name = ORGANISATIONS.find((item) => item.id === id)?.name ?? "";
+  return {
+    companies: [{ name, policies: 1, claims: 1, claimedCents: 100 }],
+    latestClaims: [{ policyNumber: `RD-${id}`, company: name, description: "Made up", status: "open", amountCents: 100, reportedOn: "2026-07-01", channel: "web", decidedOn: null }],
+  };
+};
+
 /** An app with the local stand-in, which signs real tokens, and parts replaced where a test needs it. */
 function appWith(change: Partial<AuthParts> = {}, wrap: (provider: IdentityProvider) => IdentityProvider = (provider) => provider) {
   const local = createLocalCognito({});
   const parts: AuthParts = { provider: wrap(local.provider), checks: createTokenChecks(local.pool, local.keys), secureCookies: true, ...change };
-  return { app: createApp({ checkDatabase: async () => true, loadOverview: overview, auth: createAuthRoutes(parts) }), local };
+  const organisations = { find: parts.findOrganisation ?? findOrganisation, loadOverview: organisationOverview };
+  return { app: createApp({ checkDatabase: async () => true, loadOverview: overview, auth: createAuthRoutes(parts), organisations }), local };
 }
 
 /** The cookies an answer sets, by name, with their options. */
@@ -309,6 +327,84 @@ describe("refresh and sign-out", () => {
     const res = await request(app).post("/api/v1/auth/refresh").set("Cookie", cookies.header()).set("X-CSRF-Token", cookies.csrf());
     expect(res.status).toBe(401);
     expect(refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe("organisations", () => {
+  const path = (id: string | number) => `/api/v1/organisations/${id}/overview`;
+
+  it("names the organisation of the person in me", async () => {
+    const { app } = appWith({ findOrganisation });
+    const { cookies } = await signIn(app);
+    const me = await request(app).get("/api/v1/auth/me").set("Cookie", cookies.header());
+    expect(me.body).toEqual({ name: "Jordan Example", email: "jordan@example.com", organisation: { id: 1, name: "Umbrella & Sons" } });
+  });
+
+  it("names null as the organisation of someone without one", async () => {
+    const { app } = appWith({ findOrganisation });
+    const riley = await signIn(app, { email: "riley@example.com", password: LOCAL_PASSWORD });
+    const me = await request(app).get("/api/v1/auth/me").set("Cookie", riley.cookies.header());
+    expect([me.status, me.body]).toEqual([200, { name: "Riley Example", email: "riley@example.com", organisation: null }]);
+  });
+
+  it("says the organisation is unavailable while the database is out, logs it, and still names the person", async () => {
+    const out = appWith({ findOrganisation: () => Promise.reject(Object.assign(new Error("made up"), { code: "ECONNREFUSED" })) }).app;
+    const jordan = await signIn(out);
+    const me = await request(out).get("/api/v1/auth/me").set("Cookie", jordan.cookies.header());
+    expect([me.status, me.body]).toEqual([200, { name: "Jordan Example", email: "jordan@example.com", organisation: "unavailable" }]);
+    await vi.waitFor(() => expect(output.join("")).toContain('"code":"ECONNREFUSED"'));
+  });
+
+  it("answers 401 to someone who is not signed in", async () => {
+    const res = await request(appWith().app).get(path(1));
+    expect([res.status, res.body, res.headers["cache-control"]]).toEqual([401, { status: "signed out" }, "no-store"]);
+  });
+
+  it("gives the person's own organisation, with only its rows", async () => {
+    const { app } = appWith();
+    const { cookies } = await signIn(app);
+    const res = await request(app).get(path(1)).set("Cookie", cookies.header());
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body.companies.map((company: { name: string }) => company.name)).toEqual(["Umbrella & Sons"]);
+    expect(res.body.latestClaims.map((claim: { company: string }) => claim.company)).toEqual(["Umbrella & Sons"]);
+  });
+
+  it.each([
+    ["another organisation", 2],
+    ["one that does not exist", 99],
+    ["an id that is not a number", "abc"],
+    ["an id of zero", 0],
+  ])("answers 404 for %s", async (_name, id) => {
+    const { app } = appWith();
+    const { cookies } = await signIn(app);
+    const res = await request(app).get(path(id)).set("Cookie", cookies.header());
+    expect([res.status, res.body]).toEqual([404, { status: "not found" }]);
+  });
+
+  it("never takes the organisation from the query string", async () => {
+    const { app } = appWith();
+    const { cookies } = await signIn(app);
+    const res = await request(app).get(`${path(2)}?organisationId=1`).set("Cookie", cookies.header());
+    expect(res.status).toBe(404);
+  });
+
+  it("answers 403 to someone without an organisation", async () => {
+    const { app } = appWith();
+    const { cookies } = await signIn(app, { email: "riley@example.com", password: LOCAL_PASSWORD });
+    const res = await request(app).get(path(2)).set("Cookie", cookies.header());
+    expect([res.status, res.body]).toEqual([403, { status: "no_organisation" }]);
+  });
+
+  it("answers 503 when the database is out", async () => {
+    const { app } = appWith({ findOrganisation: () => Promise.reject(new Error("made up")) });
+    const { cookies } = await signIn(app);
+    const res = await request(app).get(path(1)).set("Cookie", cookies.header());
+    expect([res.status, res.body]).toEqual([503, { status: "unavailable" }]);
+  });
+
+  it("answers 404 when the sign-in is off", async () => {
+    const app = createApp({ checkDatabase: async () => true, loadOverview: overview, auth: undefined, organisations: { find: findOrganisation, loadOverview: organisationOverview } });
+    expect((await request(app).get(path(1))).status).toBe(404);
   });
 });
 
