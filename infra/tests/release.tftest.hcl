@@ -16,7 +16,7 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_iam_role.execution
+    target          = aws_iam_role.execution["production"]
     values          = { arn = "arn:aws:iam::000000000000:role/execution" }
     override_during = plan
   }
@@ -31,7 +31,7 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_s3_bucket.web
+    target          = aws_s3_bucket.web["production"]
     values          = { arn = "arn:aws:s3:::made-up-bucket" }
     override_during = plan
   }
@@ -62,7 +62,7 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_iam_role.api
+    target          = aws_iam_role.api["production"]
     values          = { arn = "arn:aws:iam::000000000000:role/api" }
     override_during = plan
   }
@@ -84,7 +84,7 @@ run "only_the_release_workflow_on_main_gets_in" {
   }
 
   assert {
-    condition = jsondecode(aws_iam_role.release.assume_role_policy).Statement == [{
+    condition = jsondecode(aws_iam_role.release["production"].assume_role_policy).Statement == [{
       Effect    = "Allow"
       Action    = "sts:AssumeRoleWithWebIdentity"
       Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
@@ -100,7 +100,7 @@ run "only_the_release_workflow_on_main_gets_in" {
   }
 
   assert {
-    condition     = aws_iam_role.release.max_session_duration == 3600
+    condition     = aws_iam_role.release["production"].max_session_duration == 3600
     error_message = "The access must end after an hour."
   }
 }
@@ -109,7 +109,7 @@ run "the_release_role_can_only_release_the_api" {
   command = plan
 
   assert {
-    condition = { for s in jsondecode(aws_iam_role_policy.release.policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
+    condition = { for s in jsondecode(aws_iam_role_policy.release["production"].policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
       SignInToRegistryAndReadTaskDefinitions = ["Allow", ["ecr:GetAuthorizationToken", "ecs:DescribeTaskDefinition"], "*"]
       UploadImage = ["Allow", [
         "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:DescribeImages",
@@ -133,7 +133,7 @@ run "the_release_role_can_only_release_the_api" {
   }
 
   assert {
-    condition = { for s in jsondecode(aws_iam_role_policy.release.policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
+    condition = { for s in jsondecode(aws_iam_role_policy.release["production"].policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
       SignInToRegistryAndReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
       UploadImage                            = "null"
       RegisterVersion = jsonencode({
@@ -171,7 +171,7 @@ run "only_the_web_workflow_on_main_uploads_the_web_app" {
   command = plan
 
   assert {
-    condition = jsondecode(aws_iam_role.release_web.assume_role_policy).Statement == [{
+    condition = jsondecode(aws_iam_role.release_web["production"].assume_role_policy).Statement == [{
       Effect    = "Allow"
       Action    = "sts:AssumeRoleWithWebIdentity"
       Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
@@ -187,12 +187,12 @@ run "only_the_web_workflow_on_main_uploads_the_web_app" {
   }
 
   assert {
-    condition     = aws_iam_role.release_web.max_session_duration == 3600
+    condition     = aws_iam_role.release_web["production"].max_session_duration == 3600
     error_message = "The access must end after an hour."
   }
 
   assert {
-    condition = jsonencode(jsondecode(aws_iam_role_policy.release_web.policy).Statement) == jsonencode([
+    condition = jsonencode(jsondecode(aws_iam_role_policy.release_web["production"].policy).Statement) == jsonencode([
       { Sid = "UploadFiles", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::made-up-bucket/*" },
       {
         Sid       = "NeverReplaceAnAsset"
@@ -277,7 +277,7 @@ run "only_the_rollback_workflow_on_main_goes_back" {
   }
 
   assert {
-    condition     = aws_ecs_service.api.propagate_tags == "SERVICE"
+    condition     = aws_ecs_service.api["production"].propagate_tags == "SERVICE"
     error_message = "Both roles read only containers with the project tag, so the service must pass it on."
   }
 }

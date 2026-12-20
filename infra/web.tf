@@ -1,12 +1,16 @@
 # The web app's files. Only CloudFront can read them.
 resource "aws_s3_bucket" "web" {
-  bucket_prefix = "${local.web_name}-"
+  for_each = local.environments
+
+  bucket_prefix = "${each.value.web_name}-"
   # Every file can be built again, so the bucket can be removed with its content.
   force_destroy = true
 }
 
 resource "aws_s3_bucket_public_access_block" "web" {
-  bucket                  = aws_s3_bucket.web.id
+  for_each = local.environments
+
+  bucket                  = aws_s3_bucket.web[each.key].id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -14,7 +18,9 @@ resource "aws_s3_bucket_public_access_block" "web" {
 }
 
 resource "aws_s3_bucket_policy" "web" {
-  bucket = aws_s3_bucket.web.id
+  for_each = local.environments
+
+  bucket = aws_s3_bucket.web[each.key].id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -22,8 +28,8 @@ resource "aws_s3_bucket_policy" "web" {
       Effect    = "Allow"
       Principal = { Service = "cloudfront.amazonaws.com" }
       Action    = "s3:GetObject"
-      Resource  = "${aws_s3_bucket.web.arn}/*"
-      Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.web.arn } }
+      Resource  = "${aws_s3_bucket.web[each.key].arn}/*"
+      Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.web[each.key].arn } }
     }]
   })
 
@@ -31,12 +37,15 @@ resource "aws_s3_bucket_policy" "web" {
 }
 
 locals {
-  web_hosts = toset([local.domain, "www.${local.domain}"])
+  # The environment of every name the web app answers to.
+  web_hosts = merge([for name, environment in local.environments : { for host in environment.web_hosts : host => name }]...)
 }
 
 resource "aws_acm_certificate" "web" {
-  domain_name               = local.domain
-  subject_alternative_names = ["www.${local.domain}"]
+  for_each = local.environments
+
+  domain_name               = each.value.host
+  subject_alternative_names = [for host in each.value.web_hosts : host if host != each.value.host]
   validation_method         = "DNS"
 
   lifecycle {
@@ -49,16 +58,18 @@ resource "aws_route53_record" "web_certificate" {
   for_each = local.web_hosts
 
   zone_id         = aws_route53_zone.main.zone_id
-  name            = { for check in aws_acm_certificate.web.domain_validation_options : check.domain_name => check.resource_record_name }[each.key]
-  type            = { for check in aws_acm_certificate.web.domain_validation_options : check.domain_name => check.resource_record_type }[each.key]
-  records         = [{ for check in aws_acm_certificate.web.domain_validation_options : check.domain_name => check.resource_record_value }[each.key]]
+  name            = { for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_name }[each.key]
+  type            = { for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_type }[each.key]
+  records         = [{ for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_value }[each.key]]
   ttl             = 300
   allow_overwrite = true
 }
 
 resource "aws_acm_certificate_validation" "web" {
-  certificate_arn         = aws_acm_certificate.web.arn
-  validation_record_fqdns = [for record in aws_route53_record.web_certificate : record.fqdn]
+  for_each = local.environments
+
+  certificate_arn         = aws_acm_certificate.web[each.key].arn
+  validation_record_fqdns = [for host in each.value.web_hosts : aws_route53_record.web_certificate[host].fqdn]
 }
 
 resource "aws_cloudfront_origin_access_control" "web" {
@@ -113,23 +124,25 @@ resource "aws_cloudfront_function" "web_router" {
 }
 
 resource "aws_cloudfront_distribution" "web" {
-  comment         = local.web_name
+  for_each = local.environments
+
+  comment         = each.value.web_name
   enabled         = true
   is_ipv6_enabled = true
   http_version    = "http2and3"
   price_class     = "PriceClass_100"
-  aliases         = local.web_hosts
+  aliases         = each.value.web_hosts
 
   origin {
     origin_id                = "files"
-    domain_name              = aws_s3_bucket.web.bucket_regional_domain_name
+    domain_name              = aws_s3_bucket.web[each.key].bucket_regional_domain_name
     origin_access_control_id = aws_cloudfront_origin_access_control.web.id
   }
 
   # One short attempt, so a page learns quickly when the API cannot be reached.
   origin {
     origin_id           = "api"
-    domain_name         = local.api_host
+    domain_name         = each.value.api_host
     connection_attempts = 1
     connection_timeout  = 3
 
@@ -183,7 +196,7 @@ resource "aws_cloudfront_distribution" "web" {
   }
 
   viewer_certificate {
-    acm_certificate_arn      = aws_acm_certificate_validation.web.certificate_arn
+    acm_certificate_arn      = aws_acm_certificate_validation.web[each.key].certificate_arn
     ssl_support_method       = "sni-only"
     minimum_protocol_version = "TLSv1.2_2021"
   }
@@ -191,7 +204,7 @@ resource "aws_cloudfront_distribution" "web" {
 
 resource "aws_route53_record" "web" {
   for_each = {
-    for pair in setproduct(local.web_hosts, ["A", "AAAA"]) : "${pair[0]} ${pair[1]}" => { name = pair[0], type = pair[1] }
+    for pair in setproduct(keys(local.web_hosts), ["A", "AAAA"]) : "${pair[0]} ${pair[1]}" => { name = pair[0], type = pair[1], environment = local.web_hosts[pair[0]] }
   }
 
   zone_id = aws_route53_zone.main.zone_id
@@ -199,8 +212,8 @@ resource "aws_route53_record" "web" {
   type    = each.value.type
 
   alias {
-    name                   = aws_cloudfront_distribution.web.domain_name
-    zone_id                = aws_cloudfront_distribution.web.hosted_zone_id
+    name                   = aws_cloudfront_distribution.web[each.value.environment].domain_name
+    zone_id                = aws_cloudfront_distribution.web[each.value.environment].hosted_zone_id
     evaluate_target_health = false
   }
 }

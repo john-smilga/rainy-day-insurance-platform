@@ -3,8 +3,10 @@ resource "aws_route53_zone" "main" {
 }
 
 resource "aws_route53_record" "api" {
+  for_each = local.environments
+
   zone_id = aws_route53_zone.main.zone_id
-  name    = local.api_host
+  name    = each.value.api_host
   type    = "A"
 
   alias {
@@ -15,7 +17,9 @@ resource "aws_route53_record" "api" {
 }
 
 resource "aws_acm_certificate" "api" {
-  domain_name       = local.api_host
+  for_each = local.environments
+
+  domain_name       = each.value.api_host
   validation_method = "DNS"
 
   lifecycle {
@@ -24,22 +28,26 @@ resource "aws_acm_certificate" "api" {
 }
 
 locals {
-  certificate_check = tolist(aws_acm_certificate.api.domain_validation_options)[0]
+  certificate_checks = { for name, certificate in aws_acm_certificate.api : name => tolist(certificate.domain_validation_options)[0] }
 }
 
 # Proves to AWS that the domain is ours. It stays, so the certificate can be renewed.
 resource "aws_route53_record" "certificate" {
+  for_each = local.environments
+
   zone_id         = aws_route53_zone.main.zone_id
-  name            = local.certificate_check.resource_record_name
-  type            = local.certificate_check.resource_record_type
-  records         = [local.certificate_check.resource_record_value]
+  name            = local.certificate_checks[each.key].resource_record_name
+  type            = local.certificate_checks[each.key].resource_record_type
+  records         = [local.certificate_checks[each.key].resource_record_value]
   ttl             = 300
   allow_overwrite = true
 }
 
 resource "aws_acm_certificate_validation" "api" {
-  certificate_arn         = aws_acm_certificate.api.arn
-  validation_record_fqdns = [aws_route53_record.certificate.fqdn]
+  for_each = local.environments
+
+  certificate_arn         = aws_acm_certificate.api[each.key].arn
+  validation_record_fqdns = [aws_route53_record.certificate[each.key].fqdn]
 }
 
 # The domain sends no mail. These two tell receivers to reject anything that claims to come from it.

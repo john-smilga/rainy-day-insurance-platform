@@ -124,15 +124,19 @@ resource "aws_route_table_association" "private_b" {
 }
 
 resource "aws_security_group" "api" {
-  name        = local.api_name
+  for_each = local.environments
+
+  name        = each.value.api_name
   description = "API container"
   vpc_id      = aws_vpc.main.id
 
-  tags = { Name = local.api_name }
+  tags = { Name = each.value.api_name }
 }
 
 resource "aws_vpc_security_group_ingress_rule" "api" {
-  security_group_id            = aws_security_group.api.id
+  for_each = local.environments
+
+  security_group_id            = aws_security_group.api[each.key].id
   description                  = "API port, from the load balancer only"
   referenced_security_group_id = aws_security_group.load_balancer.id
   ip_protocol                  = "tcp"
@@ -141,7 +145,9 @@ resource "aws_vpc_security_group_ingress_rule" "api" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "https" {
-  security_group_id = aws_security_group.api.id
+  for_each = local.environments
+
+  security_group_id = aws_security_group.api[each.key].id
   description       = "HTTPS, to reach AWS for the image, the logs and the database password"
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "tcp"
@@ -169,9 +175,11 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "load_balancer" {
+  for_each = local.environments
+
   security_group_id            = aws_security_group.load_balancer.id
   description                  = "To the API container only"
-  referenced_security_group_id = aws_security_group.api.id
+  referenced_security_group_id = aws_security_group.api[each.key].id
   ip_protocol                  = "tcp"
   from_port                    = local.api_port
   to_port                      = local.api_port

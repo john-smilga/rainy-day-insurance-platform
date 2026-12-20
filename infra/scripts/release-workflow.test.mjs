@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const terraform = read("infra/release.tf");
+const environments = read("infra/environments.tf");
 const pathsOf = (workflow) => [...workflow.matchAll(/^ {6}- ([^\s:]+)$/gm)].map(([, path]) => path);
 
 const SHARED = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json"];
@@ -14,7 +15,7 @@ const RELEASES = [
     key: "api",
     name: "Release the API",
     resource: "release",
-    roleName: '"${local.api_name}-release"',
+    roleName: '"${each.value.api_name}-release"',
     role: "rainy-day-api-release",
     command: "release",
     paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs"],
@@ -23,7 +24,7 @@ const RELEASES = [
     key: "web",
     name: "Release the web app",
     resource: "release_web",
-    roleName: '"rainy-day-web-release"',
+    roleName: "each.value.web_release_role",
     role: "rainy-day-web-release",
     command: "web",
     paths: [...SHARED, ...SCRIPTS, "apps/web/**", ".nvmrc", "infra/scripts/web.mjs"],
@@ -66,6 +67,12 @@ for (const { key, name, resource, roleName, role, command, paths } of RELEASES) 
     assert.ok(workflow.includes(`\n${queue}`));
   });
 }
+
+test("the production environment holds the names the workflows use", () => {
+  assert.match(environments, /^ {6}api_name += local\.api_name$/m);
+  assert.match(environments, /^ {6}web_release_role = "rainy-day-web-release"$/m);
+  assert.match(read("infra/versions.tf"), /^ {2}api_name = "rainy-day-api"$/m);
+});
 
 test("the web app's packages are installed before the sign-in", () => {
   const workflow = read(".github/workflows/release-web.yml");

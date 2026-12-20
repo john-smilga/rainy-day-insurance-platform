@@ -9,9 +9,6 @@ locals {
     production = { backup_days = 7, protected = true, last_copy = "rainy-day-production-final" }
     staging    = { backup_days = 1, protected = false, last_copy = null }
   }
-
-  # Only the API that visitors use reaches a database, and only the production one.
-  databases_of_the_api = toset([for name in keys(local.databases) : name if name == "production"])
 }
 
 # No route leads out of these subnets or into them, except inside the network itself.
@@ -55,21 +52,22 @@ resource "aws_security_group" "database" {
   tags = { Name = "rainy-day-database-${each.key}" }
 }
 
+# An API reaches the database of its own environment and no other.
 resource "aws_vpc_security_group_ingress_rule" "database" {
-  for_each = local.databases_of_the_api
+  for_each = local.environments
 
   security_group_id            = aws_security_group.database[each.key].id
   description                  = "PostgreSQL, from the API container only"
-  referenced_security_group_id = aws_security_group.api.id
+  referenced_security_group_id = aws_security_group.api[each.key].id
   ip_protocol                  = "tcp"
   from_port                    = local.database_port
   to_port                      = local.database_port
 }
 
 resource "aws_vpc_security_group_egress_rule" "database" {
-  for_each = local.databases_of_the_api
+  for_each = local.environments
 
-  security_group_id            = aws_security_group.api.id
+  security_group_id            = aws_security_group.api[each.key].id
   description                  = "PostgreSQL, to the ${each.key} database"
   referenced_security_group_id = aws_security_group.database[each.key].id
   ip_protocol                  = "tcp"

@@ -143,7 +143,7 @@ terraform -chdir=infra plan -target=aws_ecs_task_definition.api
 terraform -chdir=infra apply -target=aws_ecs_task_definition.api
 ```
 
-Run `pnpm api:release --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace=aws_ecs_service.api`.
+Run `pnpm api:release --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace='aws_ecs_service.api["production"]'`.
 
 ## Release the API
 

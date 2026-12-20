@@ -6,25 +6,25 @@ locals {
   github_claims     = "token.actions.githubusercontent.com"
 
   ecs_arn     = "arn:aws:ecs:${local.region}:${data.aws_caller_identity.current.account_id}"
-  api_family  = "${local.ecs_arn}:task-definition/${local.api_name}:*"
-  api_service = "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${local.api_name}"
+  api_family  = { for name, environment in local.environments : name => "${local.ecs_arn}:task-definition/${environment.api_name}:*" }
+  api_service = { for name, environment in local.environments : name => "${local.ecs_arn}:service/${aws_ecs_cluster.main.name}/${environment.api_name}" }
 
   # What a release and a rollback both do: read the service and choose which version it runs.
-  switch_version = [
+  switch_version = { for name, environment in local.environments : name => [
     {
       Sid      = "ReadService"
       Effect   = "Allow"
       Action   = "ecs:DescribeServices"
-      Resource = local.api_service
+      Resource = local.api_service[name]
     },
     {
       # "IfExists" lets an update through that does not mention the setting, as a release or a rollback does.
       Sid      = "RunVersion"
       Effect   = "Allow"
       Action   = "ecs:UpdateService"
-      Resource = local.api_service
+      Resource = local.api_service[name]
       Condition = {
-        ArnLike                     = { "ecs:task-definition" = local.api_family }
+        ArnLike                     = { "ecs:task-definition" = local.api_family[name] }
         "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
         Null                        = { "ecs:capacity-provider" = "true" }
         BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
@@ -42,7 +42,7 @@ locals {
       Sid       = "HandOverRoles"
       Effect    = "Allow"
       Action    = "iam:PassRole"
-      Resource  = [aws_iam_role.execution.arn, aws_iam_role.api.arn]
+      Resource  = [aws_iam_role.execution[name].arn, aws_iam_role.api[name].arn]
       Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
     },
     {
@@ -65,19 +65,19 @@ locals {
       Sid      = "ListDeployments"
       Effect   = "Allow"
       Action   = "ecs:ListServiceDeployments"
-      Resource = local.api_service
+      Resource = local.api_service[name]
     },
     {
       Sid    = "ReadDeployments"
       Effect = "Allow"
       Action = ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"]
       Resource = [
-        local.api_service,
-        "${local.ecs_arn}:service-deployment/${aws_ecs_cluster.main.name}/${local.api_name}/*",
-        "${local.ecs_arn}:service-revision/${aws_ecs_cluster.main.name}/${local.api_name}/*",
+        local.api_service[name],
+        "${local.ecs_arn}:service-deployment/${aws_ecs_cluster.main.name}/${environment.api_name}/*",
+        "${local.ecs_arn}:service-revision/${aws_ecs_cluster.main.name}/${environment.api_name}/*",
       ]
     },
-  ]
+  ] }
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -86,7 +86,9 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 
 resource "aws_iam_role" "release" {
-  name                 = "${local.api_name}-release"
+  for_each = local.environments
+
+  name                 = "${each.value.api_name}-release"
   description          = "Used by the GitHub workflow that releases the API"
   max_session_duration = 3600
 
@@ -108,12 +110,14 @@ resource "aws_iam_role" "release" {
 }
 
 resource "aws_iam_role_policy" "release" {
+  for_each = local.environments
+
   name = "release-the-api"
-  role = aws_iam_role.release.id
+  role = aws_iam_role.release[each.key].id
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = concat(local.switch_version, [
+    Statement = concat(local.switch_version[each.key], [
       {
         # AWS does not allow a narrower resource for these two actions.
         Sid       = "SignInToRegistryAndReadTaskDefinitions"
@@ -142,7 +146,7 @@ resource "aws_iam_role_policy" "release" {
         Sid      = "RegisterVersion"
         Effect   = "Allow"
         Action   = "ecs:RegisterTaskDefinition"
-        Resource = local.api_family
+        Resource = local.api_family[each.key]
         Condition = {
           "ForAllValues:StringEquals" = {
             "ecs:compute-compatibility" = ["FARGATE"]
@@ -150,14 +154,14 @@ resource "aws_iam_role_policy" "release" {
           }
           Null          = { "ecs:compute-compatibility" = "false" }
           StringEquals  = { "aws:RequestTag/Project" = local.project }
-          NumericEquals = { "ecs:task-cpu" = aws_ecs_task_definition.api.cpu, "ecs:task-memory" = aws_ecs_task_definition.api.memory }
+          NumericEquals = { "ecs:task-cpu" = aws_ecs_task_definition.api[each.key].cpu, "ecs:task-memory" = aws_ecs_task_definition.api[each.key].memory }
         }
       },
       {
         Sid       = "TagVersionWhileRegistering"
         Effect    = "Allow"
         Action    = "ecs:TagResource"
-        Resource  = local.api_family
+        Resource  = local.api_family[each.key]
         Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
       },
     ])
@@ -192,7 +196,7 @@ resource "aws_iam_role_policy" "rollback" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = concat(local.switch_version, [
+    Statement = concat(local.switch_version["production"], [
       {
         # AWS does not allow a narrower resource for this action.
         Sid       = "ReadTaskDefinitions"
@@ -212,7 +216,9 @@ resource "aws_iam_role_policy" "rollback" {
 }
 
 resource "aws_iam_role" "release_web" {
-  name                 = "rainy-day-web-release"
+  for_each = local.environments
+
+  name                 = each.value.web_release_role
   description          = "Used by the GitHub workflow that releases the web app"
   max_session_duration = 3600
 
@@ -234,8 +240,10 @@ resource "aws_iam_role" "release_web" {
 }
 
 resource "aws_iam_role_policy" "release_web" {
+  for_each = local.environments
+
   name = "release-the-web-app"
-  role = aws_iam_role.release_web.id
+  role = aws_iam_role.release_web[each.key].id
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -244,14 +252,14 @@ resource "aws_iam_role_policy" "release_web" {
         Sid      = "UploadFiles"
         Effect   = "Allow"
         Action   = "s3:PutObject"
-        Resource = "${aws_s3_bucket.web.arn}/*"
+        Resource = "${aws_s3_bucket.web[each.key].arn}/*"
       },
       {
         # Pages that are already open use the older assets, so an upload must ask S3 not to replace one.
         Sid       = "NeverReplaceAnAsset"
         Effect    = "Deny"
         Action    = "s3:PutObject"
-        Resource  = "${aws_s3_bucket.web.arn}/assets/*"
+        Resource  = "${aws_s3_bucket.web[each.key].arn}/assets/*"
         Condition = { Null = { "s3:if-none-match" = "true" } }
       },
     ]
