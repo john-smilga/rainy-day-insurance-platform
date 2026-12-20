@@ -22,6 +22,34 @@ resource "aws_lb_listener" "https" {
   }
 }
 
+# The default above is production. Every copy gets the requests for its own name.
+resource "aws_lb_listener_rule" "api" {
+  for_each = local.copies
+
+  listener_arn = aws_lb_listener.https.arn
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api[each.key].arn
+  }
+
+  condition {
+    host_header {
+      values = [each.value.api_host]
+    }
+  }
+}
+
+# Only after the rule: without it, a request for a copy would go to production.
+resource "aws_lb_listener_certificate" "api" {
+  for_each = local.copies
+
+  listener_arn    = aws_lb_listener.https.arn
+  certificate_arn = aws_acm_certificate_validation.api[each.key].certificate_arn
+
+  depends_on = [aws_lb_listener_rule.api]
+}
+
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.api.arn
   port              = 80

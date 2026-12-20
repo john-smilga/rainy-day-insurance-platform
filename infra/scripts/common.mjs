@@ -45,6 +45,13 @@ export function refuseUncommitted(io, what) {
   }
 }
 
+/** The full id of the commit that is checked out. */
+export function currentCommit(io) {
+  const commit = io.run("git", ["rev-parse", "HEAD"]);
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new PublicError("Git did not say which commit this is.");
+  return commit;
+}
+
 /** Calls `check` until it returns something, or fails with the message from `onTimeout`. */
 export async function waitFor(io, timeoutMs, check, onTimeout) {
   const deadline = io.now() + timeoutMs;

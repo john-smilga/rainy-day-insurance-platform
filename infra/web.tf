@@ -115,6 +115,58 @@ data "aws_cloudfront_response_headers_policy" "security" {
   name = "Managed-SecurityHeadersPolicy"
 }
 
+# The same security headers as above, and search engines are asked not to list a copy.
+resource "aws_cloudfront_response_headers_policy" "files" {
+  for_each = local.copies
+
+  name = "${each.value.web_name}-files"
+
+  security_headers_config {
+    strict_transport_security {
+      access_control_max_age_sec = 31536000
+      override                   = false
+    }
+    content_type_options {
+      override = true
+    }
+    frame_options {
+      frame_option = "SAMEORIGIN"
+      override     = false
+    }
+    referrer_policy {
+      referrer_policy = "strict-origin-when-cross-origin"
+      override        = false
+    }
+    xss_protection {
+      protection = true
+      mode_block = true
+      override   = false
+    }
+  }
+
+  custom_headers_config {
+    items {
+      header   = "X-Robots-Tag"
+      value    = "noindex, nofollow"
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "api" {
+  for_each = local.copies
+
+  name = "${each.value.web_name}-api"
+
+  custom_headers_config {
+    items {
+      header   = "X-Robots-Tag"
+      value    = "noindex, nofollow"
+      override = true
+    }
+  }
+}
+
 resource "aws_cloudfront_function" "web_router" {
   name    = "${local.web_name}-router"
   comment = "Redirects www and serves the React app for page addresses"
@@ -161,7 +213,7 @@ resource "aws_cloudfront_distribution" "web" {
     viewer_protocol_policy     = "redirect-to-https"
     compress                   = true
     cache_policy_id            = aws_cloudfront_cache_policy.web.id
-    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.security.id
+    response_headers_policy_id = try(aws_cloudfront_response_headers_policy.files[each.key].id, data.aws_cloudfront_response_headers_policy.security.id)
 
     function_association {
       event_type   = "viewer-request"
@@ -173,14 +225,15 @@ resource "aws_cloudfront_distribution" "web" {
     for_each = ["/api/*", "/health"]
 
     content {
-      path_pattern             = ordered_cache_behavior.value
-      target_origin_id         = "api"
-      allowed_methods          = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
-      cached_methods           = ["GET", "HEAD"]
-      viewer_protocol_policy   = "redirect-to-https"
-      compress                 = true
-      cache_policy_id          = data.aws_cloudfront_cache_policy.disabled.id
-      origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_except_host.id
+      path_pattern               = ordered_cache_behavior.value
+      target_origin_id           = "api"
+      allowed_methods            = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+      cached_methods             = ["GET", "HEAD"]
+      viewer_protocol_policy     = "redirect-to-https"
+      compress                   = true
+      cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
+      origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.all_except_host.id
+      response_headers_policy_id = try(aws_cloudfront_response_headers_policy.api[each.key].id, null)
 
       function_association {
         event_type   = "viewer-request"

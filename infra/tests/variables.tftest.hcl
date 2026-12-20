@@ -46,7 +46,7 @@ mock_provider "aws" {
 
 run "the_template_is_never_a_version_to_run" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:1" }
+  variables { api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" } }
 
   assert {
     condition = (
@@ -60,7 +60,7 @@ run "the_template_is_never_a_version_to_run" {
 
 run "the_api_gets_the_production_database_and_no_password" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:1" }
+  variables { api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" } }
 
   assert {
     condition = jsondecode(aws_ecs_task_definition.api["production"].container_definitions)[0].environment == [
@@ -81,7 +81,7 @@ run "the_api_gets_the_production_database_and_no_password" {
 
 run "a_new_service_starts_with_the_named_version" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:12" }
+  variables { api_task_definitions = { production = "rainy-day-api:12", staging = "rainy-day-api-staging:1" } }
 
   assert {
     condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:12"
@@ -90,34 +90,53 @@ run "a_new_service_starts_with_the_named_version" {
 }
 
 run "a_new_service_needs_a_version" {
-  command         = plan
+  command = plan
+  variables { api_task_definitions = { staging = "rainy-day-api-staging:1" } }
   expect_failures = [aws_ecs_service.api["production"]]
+}
+
+run "a_new_staging_service_needs_a_version_too" {
+  command = plan
+  variables { api_task_definitions = { production = "rainy-day-api:1" } }
+  expect_failures = [aws_ecs_service.api["staging"]]
 }
 
 run "a_new_service_needs_an_active_version" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:12" }
+  variables { api_task_definitions = { production = "rainy-day-api:12", staging = "rainy-day-api-staging:1" } }
   override_data {
     target = data.aws_ecs_task_definition.first
     values = { status = "INACTIVE" }
   }
-  expect_failures = [aws_ecs_service.api["production"]]
+  expect_failures = [aws_ecs_service.api["production"], aws_ecs_service.api["staging"]]
 }
 
 run "refuses_a_family_without_a_number" {
   command = plan
-  variables { api_task_definition = "rainy-day-api" }
-  expect_failures = [var.api_task_definition]
+  variables { api_task_definitions = { production = "rainy-day-api", staging = "rainy-day-api-staging:1" } }
+  expect_failures = [var.api_task_definitions]
 }
 
 run "refuses_version_zero" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:0" }
-  expect_failures = [var.api_task_definition]
+  variables { api_task_definitions = { production = "rainy-day-api:0", staging = "rainy-day-api-staging:1" } }
+  expect_failures = [var.api_task_definitions]
 }
 
 run "refuses_another_family" {
   command = plan
-  variables { api_task_definition = "rainy-day-api-template:1" }
-  expect_failures = [var.api_task_definition]
+  variables { api_task_definitions = { production = "rainy-day-api-template:1", staging = "rainy-day-api-staging:1" } }
+  expect_failures = [var.api_task_definitions]
+}
+
+run "refuses_a_version_of_the_other_environment" {
+  command = plan
+  variables { api_task_definitions = { production = "rainy-day-api-staging:1", staging = "rainy-day-api-staging:1" } }
+  expect_failures = [var.api_task_definitions]
+}
+
+run "refuses_a_production_version_for_staging" {
+  command = plan
+  variables { api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api:1" } }
+  expect_failures = [var.api_task_definitions]
 }

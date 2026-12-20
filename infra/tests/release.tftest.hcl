@@ -21,6 +21,21 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_iam_role.execution["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/staging-execution" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.api["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/staging-api" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_s3_bucket.web["staging"]
+    values          = { arn = "arn:aws:s3:::made-up-staging-bucket" }
+    override_during = plan
+  }
+  override_resource {
     target          = aws_ecr_repository.api
     values          = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api", repository_url = "registry.example.com/rainy-day-api" }
     override_during = plan
@@ -69,10 +84,10 @@ mock_provider "aws" {
 }
 
 variables {
-  api_task_definition = "rainy-day-api:1"
+  api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
-run "only_the_release_workflow_on_main_gets_in" {
+run "only_the_right_job_of_each_release_workflow_gets_in" {
   command = plan
 
   assert {
@@ -84,37 +99,44 @@ run "only_the_release_workflow_on_main_gets_in" {
   }
 
   assert {
-    condition = jsondecode(aws_iam_role.release["production"].assume_role_policy).Statement == [{
-      Effect    = "Allow"
-      Action    = "sts:AssumeRoleWithWebIdentity"
-      Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
-      Condition = {
-        StringEquals = {
-          "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:ref:refs/heads/main"
-          "token.actions.githubusercontent.com:workflow" = "Release the API"
+    condition = alltrue([
+      for item in concat(
+        [for name, role in aws_iam_role.release : { environment = name, role = role, workflow = "Release the API" }],
+        [for name, role in aws_iam_role.release_web : { environment = name, role = role, workflow = "Release the web app" }],
+      ) :
+      item.role.max_session_duration == 3600 && jsondecode(item.role.assume_role_policy).Statement == [{
+        Effect    = "Allow"
+        Action    = "sts:AssumeRoleWithWebIdentity"
+        Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
+        Condition = {
+          StringEquals = {
+            "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
+            "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:environment:${item.environment}"
+            "token.actions.githubusercontent.com:ref"      = "refs/heads/main"
+            "token.actions.githubusercontent.com:workflow" = item.workflow
+          }
         }
-      }
-    }]
-    error_message = "Only the release workflow of this repository, on main, may use the role."
+      }]
+    ])
+    error_message = "A role may be used only by its own workflow, in the job of its own environment, on main, for an hour."
   }
 
   assert {
-    condition     = aws_iam_role.release["production"].max_session_duration == 3600
-    error_message = "The access must end after an hour."
+    condition = (
+      { for name, role in aws_iam_role.release : name => role.name } == { production = "rainy-day-api-release", staging = "rainy-day-api-staging-release" } &&
+      { for name, role in aws_iam_role.release_web : name => role.name } == { production = "rainy-day-web-release", staging = "rainy-day-web-staging-release" }
+    )
+    error_message = "Each app has one release role per environment."
   }
 }
 
-run "the_release_role_can_only_release_the_api" {
+run "production_starts_images_and_uploads_none" {
   command = plan
 
   assert {
     condition = { for s in jsondecode(aws_iam_role_policy.release["production"].policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
-      SignInToRegistryAndReadTaskDefinitions = ["Allow", ["ecr:GetAuthorizationToken", "ecs:DescribeTaskDefinition"], "*"]
-      UploadImage = ["Allow", [
-        "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:DescribeImages",
-        "ecr:DescribeRepositories", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart",
-      ], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      ReadTaskDefinitions        = ["Allow", "ecs:DescribeTaskDefinition", "*"]
+      ReadImages                 = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
       RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
       TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
       HandOverRoles              = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/execution", "arn:aws:iam::000000000000:role/api"]]
@@ -129,13 +151,13 @@ run "the_release_role_can_only_release_the_api" {
         "arn:aws:ecs:us-east-1:000000000000:service-revision/rainy-day/rainy-day-api/*",
       ]]
     }
-    error_message = "The role may do exactly what a release needs."
+    error_message = "The role may do exactly what a release to production needs, and upload nothing."
   }
 
   assert {
     condition = { for s in jsondecode(aws_iam_role_policy.release["production"].policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
-      SignInToRegistryAndReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
-      UploadImage                            = "null"
+      ReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
+      ReadImages          = "null"
       RegisterVersion = jsonencode({
         "ForAllValues:StringEquals" = { "ecs:compute-compatibility" = ["FARGATE"], "aws:TagKeys" = ["Project"] }
         Null                        = { "ecs:compute-compatibility" = "false" }
@@ -158,8 +180,12 @@ run "the_release_role_can_only_release_the_api" {
           "ecs:propagate-tags"         = "SERVICE"
         }
       })
-      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
-      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      ListContainers = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers = jsonencode({
+        StringEquals         = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" }
+        StringEqualsIfExists = { "aws:ResourceTag/Environment" = "production" }
+        Null                 = { "aws:ResourceTag/Environment" = "true" }
+      })
       ListDeployments = "null"
       ReadDeployments = "null"
     }
@@ -167,28 +193,88 @@ run "the_release_role_can_only_release_the_api" {
   }
 }
 
-run "only_the_web_workflow_on_main_uploads_the_web_app" {
+run "staging_uploads_images_and_never_touches_production" {
   command = plan
 
   assert {
-    condition = jsondecode(aws_iam_role.release_web["production"].assume_role_policy).Statement == [{
-      Effect    = "Allow"
-      Action    = "sts:AssumeRoleWithWebIdentity"
-      Principal = { Federated = "arn:aws:iam::000000000000:oidc-provider/example" }
-      Condition = {
-        StringEquals = {
-          "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub"      = "repo:john-smilga@42133389/rainy-day-insurance-platform@1502649035:ref:refs/heads/main"
-          "token.actions.githubusercontent.com:workflow" = "Release the web app"
-        }
-      }
-    }]
-    error_message = "Only the web app's workflow of this repository, on main, may use the role."
+    condition = { for s in jsondecode(aws_iam_role_policy.release["staging"].policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
+      ReadTaskDefinitions        = ["Allow", "ecs:DescribeTaskDefinition", "*"]
+      ReadImages                 = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*"]
+      TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*"]
+      HandOverRoles              = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/staging-execution", "arn:aws:iam::000000000000:role/staging-api"]]
+      ReadService                = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api-staging"]
+      RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api-staging"]
+      ListContainers             = ["Allow", "ecs:ListTasks", "*"]
+      ReadContainers             = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      SignInToRegistry           = ["Allow", "ecr:GetAuthorizationToken", "*"]
+      UploadImage = ["Allow", [
+        "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload",
+        "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart",
+      ], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+    }
+    error_message = "The role may do exactly what a release to staging needs."
   }
 
   assert {
-    condition     = aws_iam_role.release_web["production"].max_session_duration == 3600
-    error_message = "The access must end after an hour."
+    condition = { for s in jsondecode(aws_iam_role_policy.release["staging"].policy).Statement : s.Sid => jsonencode(try(s.Condition, null)) } == {
+      ReadTaskDefinitions = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
+      ReadImages          = "null"
+      RegisterVersion = jsonencode({
+        "ForAllValues:StringEquals" = { "ecs:compute-compatibility" = ["FARGATE"], "aws:TagKeys" = ["Project"] }
+        Null                        = { "ecs:compute-compatibility" = "false" }
+        StringEquals                = { "aws:RequestTag/Project" = "rainy-day-insurance-platform" }
+        NumericEquals               = { "ecs:task-cpu" = "256", "ecs:task-memory" = "512" }
+      })
+      TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
+      HandOverRoles              = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ReadService                = "null"
+      RunVersion = jsonencode({
+        ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api-staging:*" }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = ["subnet-private-a", "subnet-private-b"] }
+        Null                        = { "ecs:capacity-provider" = "true" }
+        BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
+        StringEqualsIfExists = {
+          "ecs:enable-ebs-volumes"     = "false"
+          "ecs:enable-execute-command" = "false"
+          "ecs:enable-service-connect" = "false"
+          "ecs:enable-vpc-lattice"     = "false"
+          "ecs:propagate-tags"         = "SERVICE"
+        }
+      })
+      ListContainers = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers = jsonencode({
+        StringEquals         = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" }
+        StringEqualsIfExists = { "aws:ResourceTag/Environment" = "staging" }
+        Null                 = { "aws:ResourceTag/Environment" = "false" }
+      })
+      SignInToRegistry = jsonencode({ StringEquals = { "aws:RequestedRegion" = "us-east-1" } })
+      UploadImage      = "null"
+    }
+    error_message = "Each right must keep its limits."
+  }
+
+  assert {
+    condition     = jsonencode({ for name, service in aws_ecs_service.api : name => service.tags }) == jsonencode({ production = {}, staging = { Environment = "staging" } })
+    error_message = "Only the containers of staging carry the name of their environment, because the rights are told apart by it."
+  }
+}
+
+run "the_web_roles_write_to_their_own_bucket_only" {
+  command = plan
+
+  assert {
+    condition = jsonencode(jsondecode(aws_iam_role_policy.release_web["staging"].policy).Statement) == jsonencode([
+      { Sid = "UploadFiles", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::made-up-staging-bucket/*" },
+      {
+        Sid       = "NeverReplaceAnAsset"
+        Effect    = "Deny"
+        Action    = "s3:PutObject"
+        Resource  = "arn:aws:s3:::made-up-staging-bucket/assets/*"
+        Condition = { Null = { "s3:if-none-match" = "true" } }
+      },
+    ])
+    error_message = "Staging may only write files to its own bucket, and never replace an asset."
   }
 
   assert {
@@ -201,8 +287,22 @@ run "only_the_web_workflow_on_main_uploads_the_web_app" {
         Resource  = "arn:aws:s3:::made-up-bucket/assets/*"
         Condition = { Null = { "s3:if-none-match" = "true" } }
       },
+      {
+        Sid       = "ReadThePage"
+        Effect    = "Allow"
+        Action    = "s3:GetObject"
+        Resource  = "arn:aws:s3:::made-up-bucket/index.html"
+        Condition = { Bool = { "aws:SecureTransport" = "true" } }
+      },
+      {
+        Sid       = "ReplaceOnlyTheComparedPage"
+        Effect    = "Deny"
+        Action    = "s3:PutObject"
+        Resource  = "arn:aws:s3:::made-up-bucket/index.html"
+        Condition = { Null = { "s3:if-match" = "true" } }
+      },
     ])
-    error_message = "The role may only write files to the web app's bucket, and never replace an asset."
+    error_message = "Production may also read its page, and replace only the page it compared."
   }
 }
 
@@ -267,9 +367,13 @@ run "only_the_rollback_workflow_on_main_goes_back" {
           "ecs:propagate-tags"         = "SERVICE"
         }
       })
-      HandOverRoles   = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
-      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
-      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      HandOverRoles  = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ListContainers = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers = jsonencode({
+        StringEquals         = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" }
+        StringEqualsIfExists = { "aws:ResourceTag/Environment" = "production" }
+        Null                 = { "aws:ResourceTag/Environment" = "true" }
+      })
       ListDeployments = "null"
       ReadDeployments = "null"
     }

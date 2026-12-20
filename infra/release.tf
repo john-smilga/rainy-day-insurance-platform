@@ -19,6 +19,8 @@ locals {
     },
     {
       # "IfExists" lets an update through that does not mention the setting, as a release or a rollback does.
+      # AWS has no condition for the load balancer of a service. Both environments share one, so what keeps staging
+      # away from production's traffic is the code on main, which only changes the version.
       Sid      = "RunVersion"
       Effect   = "Allow"
       Action   = "ecs:UpdateService"
@@ -58,26 +60,76 @@ locals {
       Effect   = "Allow"
       Action   = "ecs:DescribeTasks"
       Resource = "${local.ecs_arn}:task/${aws_ecs_cluster.main.name}/*"
-      # The service passes its tags to its containers.
-      Condition = { StringEquals = { "aws:ResourceTag/Project" = local.project } }
+      # The service passes its tags to its containers. Only those of a copy name their environment, so each role
+      # reads the containers of its own environment and no others.
+      Condition = {
+        StringEquals         = { "aws:ResourceTag/Project" = local.project }
+        StringEqualsIfExists = { "aws:ResourceTag/Environment" = name }
+        Null                 = { "aws:ResourceTag/Environment" = tostring(!contains(keys(local.copies), name)) }
+      }
     },
+  ] }
+
+  # What only production needs: which versions worked, to see whether someone went back.
+  read_history = [
     {
       Sid      = "ListDeployments"
       Effect   = "Allow"
       Action   = "ecs:ListServiceDeployments"
-      Resource = local.api_service[name]
+      Resource = local.api_service["production"]
     },
     {
       Sid    = "ReadDeployments"
       Effect = "Allow"
       Action = ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"]
       Resource = [
-        local.api_service[name],
-        "${local.ecs_arn}:service-deployment/${aws_ecs_cluster.main.name}/${environment.api_name}/*",
-        "${local.ecs_arn}:service-revision/${aws_ecs_cluster.main.name}/${environment.api_name}/*",
+        local.api_service["production"],
+        "${local.ecs_arn}:service-deployment/${aws_ecs_cluster.main.name}/${local.api_name}/*",
+        "${local.ecs_arn}:service-revision/${aws_ecs_cluster.main.name}/${local.api_name}/*",
       ]
     },
-  ] }
+  ]
+
+  read_images = [
+    {
+      # AWS does not allow a narrower resource for this action.
+      Sid       = "ReadTaskDefinitions"
+      Effect    = "Allow"
+      Action    = "ecs:DescribeTaskDefinition"
+      Resource  = "*"
+      Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
+    },
+    {
+      Sid      = "ReadImages"
+      Effect   = "Allow"
+      Action   = ["ecr:DescribeImages", "ecr:DescribeRepositories"]
+      Resource = aws_ecr_repository.api.arn
+    },
+  ]
+
+  upload_images = [
+    {
+      # AWS does not allow a narrower resource for this action.
+      Sid       = "SignInToRegistry"
+      Effect    = "Allow"
+      Action    = "ecr:GetAuthorizationToken"
+      Resource  = "*"
+      Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
+    },
+    {
+      Sid    = "UploadImage"
+      Effect = "Allow"
+      Action = [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchGetImage",
+        "ecr:CompleteLayerUpload",
+        "ecr:InitiateLayerUpload",
+        "ecr:PutImage",
+        "ecr:UploadLayerPart",
+      ]
+      Resource = aws_ecr_repository.api.arn
+    },
+  ]
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -88,7 +140,7 @@ resource "aws_iam_openid_connect_provider" "github" {
 resource "aws_iam_role" "release" {
   for_each = local.environments
 
-  name                 = "${each.value.api_name}-release"
+  name                 = each.value.api_release_role
   description          = "Used by the GitHub workflow that releases the API"
   max_session_duration = 3600
 
@@ -100,8 +152,10 @@ resource "aws_iam_role" "release" {
       Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
       Condition = {
         StringEquals = {
-          "${local.github_claims}:aud"      = "sts.amazonaws.com"
-          "${local.github_claims}:sub"      = "repo:${local.github_repository}:ref:refs/heads/main"
+          "${local.github_claims}:aud" = "sts.amazonaws.com"
+          # GitHub starts a job of an environment only after its rules are met, such as the approval for production.
+          "${local.github_claims}:sub"      = "repo:${local.github_repository}:environment:${each.key}"
+          "${local.github_claims}:ref"      = "refs/heads/main"
           "${local.github_claims}:workflow" = "Release the API"
         }
       }
@@ -117,54 +171,38 @@ resource "aws_iam_role_policy" "release" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = concat(local.switch_version[each.key], [
-      {
-        # AWS does not allow a narrower resource for these two actions.
-        Sid       = "SignInToRegistryAndReadTaskDefinitions"
-        Effect    = "Allow"
-        Action    = ["ecr:GetAuthorizationToken", "ecs:DescribeTaskDefinition"]
-        Resource  = "*"
-        Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
-      },
-      {
-        Sid    = "UploadImage"
-        Effect = "Allow"
-        Action = [
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:BatchGetImage",
-          "ecr:CompleteLayerUpload",
-          "ecr:DescribeImages",
-          "ecr:DescribeRepositories",
-          "ecr:InitiateLayerUpload",
-          "ecr:PutImage",
-          "ecr:UploadLayerPart",
-        ]
-        Resource = aws_ecr_repository.api.arn
-      },
-      {
-        # Only with the settings and tags of the template.
-        Sid      = "RegisterVersion"
-        Effect   = "Allow"
-        Action   = "ecs:RegisterTaskDefinition"
-        Resource = local.api_family[each.key]
-        Condition = {
-          "ForAllValues:StringEquals" = {
-            "ecs:compute-compatibility" = ["FARGATE"]
-            "aws:TagKeys"               = ["Project"]
+    # Images are built once, for staging. Production starts the same ones and cannot upload any.
+    Statement = concat(
+      local.switch_version[each.key],
+      local.read_images,
+      [for right in local.read_history : right if each.key == "production"],
+      [for right in local.upload_images : right if each.key == "staging"],
+      [
+        {
+          # Only with the settings and tags of the template.
+          Sid      = "RegisterVersion"
+          Effect   = "Allow"
+          Action   = "ecs:RegisterTaskDefinition"
+          Resource = local.api_family[each.key]
+          Condition = {
+            "ForAllValues:StringEquals" = {
+              "ecs:compute-compatibility" = ["FARGATE"]
+              "aws:TagKeys"               = ["Project"]
+            }
+            Null          = { "ecs:compute-compatibility" = "false" }
+            StringEquals  = { "aws:RequestTag/Project" = local.project }
+            NumericEquals = { "ecs:task-cpu" = aws_ecs_task_definition.api[each.key].cpu, "ecs:task-memory" = aws_ecs_task_definition.api[each.key].memory }
           }
-          Null          = { "ecs:compute-compatibility" = "false" }
-          StringEquals  = { "aws:RequestTag/Project" = local.project }
-          NumericEquals = { "ecs:task-cpu" = aws_ecs_task_definition.api[each.key].cpu, "ecs:task-memory" = aws_ecs_task_definition.api[each.key].memory }
-        }
-      },
-      {
-        Sid       = "TagVersionWhileRegistering"
-        Effect    = "Allow"
-        Action    = "ecs:TagResource"
-        Resource  = local.api_family[each.key]
-        Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
-      },
-    ])
+        },
+        {
+          Sid       = "TagVersionWhileRegistering"
+          Effect    = "Allow"
+          Action    = "ecs:TagResource"
+          Resource  = local.api_family[each.key]
+          Condition = { StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } }
+        },
+      ],
+    )
   })
 }
 
@@ -195,23 +233,8 @@ resource "aws_iam_role_policy" "rollback" {
   role = aws_iam_role.rollback.id
 
   policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = concat(local.switch_version["production"], [
-      {
-        # AWS does not allow a narrower resource for this action.
-        Sid       = "ReadTaskDefinitions"
-        Effect    = "Allow"
-        Action    = "ecs:DescribeTaskDefinition"
-        Resource  = "*"
-        Condition = { StringEquals = { "aws:RequestedRegion" = local.region } }
-      },
-      {
-        Sid      = "ReadImages"
-        Effect   = "Allow"
-        Action   = ["ecr:DescribeImages", "ecr:DescribeRepositories"]
-        Resource = aws_ecr_repository.api.arn
-      },
-    ])
+    Version   = "2012-10-17"
+    Statement = concat(local.switch_version["production"], local.read_history, local.read_images)
   })
 }
 
@@ -230,8 +253,10 @@ resource "aws_iam_role" "release_web" {
       Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
       Condition = {
         StringEquals = {
-          "${local.github_claims}:aud"      = "sts.amazonaws.com"
-          "${local.github_claims}:sub"      = "repo:${local.github_repository}:ref:refs/heads/main"
+          "${local.github_claims}:aud" = "sts.amazonaws.com"
+          # GitHub starts a job of an environment only after its rules are met, such as the approval for production.
+          "${local.github_claims}:sub"      = "repo:${local.github_repository}:environment:${each.key}"
+          "${local.github_claims}:ref"      = "refs/heads/main"
           "${local.github_claims}:workflow" = "Release the web app"
         }
       }
@@ -247,7 +272,7 @@ resource "aws_iam_role_policy" "release_web" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid      = "UploadFiles"
         Effect   = "Allow"
@@ -262,6 +287,24 @@ resource "aws_iam_role_policy" "release_web" {
         Resource  = "${aws_s3_bucket.web[each.key].arn}/assets/*"
         Condition = { Null = { "s3:if-none-match" = "true" } }
       },
-    ]
+      ], [
+      # A release compares the live page with its own commit, and may replace only the page it compared.
+      for right in [
+        {
+          Sid       = "ReadThePage"
+          Effect    = "Allow"
+          Action    = "s3:GetObject"
+          Resource  = "${aws_s3_bucket.web[each.key].arn}/index.html"
+          Condition = { Bool = { "aws:SecureTransport" = "true" } }
+        },
+        {
+          Sid       = "ReplaceOnlyTheComparedPage"
+          Effect    = "Deny"
+          Action    = "s3:PutObject"
+          Resource  = "${aws_s3_bucket.web[each.key].arn}/index.html"
+          Condition = { Null = { "s3:if-match" = "true" } }
+        },
+      ] : right if each.key == "production"
+    ])
   })
 }

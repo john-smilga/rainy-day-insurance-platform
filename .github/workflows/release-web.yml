@@ -1,4 +1,4 @@
-# AWS trusts this workflow by its name, see infra/release.tf.
+# AWS trusts this workflow by its name and by the environment of each job, see infra/release.tf.
 name: Release the web app
 
 on:
@@ -14,6 +14,10 @@ on:
       - infra/scripts/web.mjs
       - infra/scripts/cli.mjs
       - infra/scripts/common.mjs
+      - infra/scripts/environments.mjs
+      - infra/scripts/promotion.mjs
+      - infra/scripts/site.mjs
+      - tests/site.test.mjs
       - .github/workflows/release-web.yml
   workflow_dispatch:
 
@@ -21,18 +25,23 @@ permissions:
   contents: read
   id-token: write
 
-# One release at a time. A running one is never stopped halfway.
-# The branch is in the name, so a run from another branch never takes the place of a waiting release.
-concurrency:
-  group: release-web-${{ github.ref }}
-  cancel-in-progress: false
-
+# Neither queue ever stops a release halfway. The branch is in the name, so a run from another branch never takes
+# the place of a waiting release.
 jobs:
-  release:
-    name: Release
+  staging:
+    name: Staging
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    environment:
+      name: staging
+      url: https://staging.rainydayplatform.com
+    concurrency:
+      group: release-web-staging-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      attempt: ${{ steps.release.outputs.attempt }}
     steps:
       # The newest main, also when an old run is started again, so an old version never comes back.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,8 +57,50 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-east-1
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/rainy-day-web-staging-release
+          mask-aws-account-id: true
+      - id: release
+        run: node infra/scripts/cli.mjs web staging
+        env:
+          WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+      - run: node --test tests/site.test.mjs
+        env:
+          SITE: staging
+          COMMIT: ${{ steps.release.outputs.commit }}
+
+  # Waits for an approval on GitHub, then releases exactly the commit that staging tested.
+  production:
+    name: Production (${{ needs.staging.outputs.commit }})
+    needs: staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: production
+      url: https://rainydayplatform.com
+    concurrency:
+      group: release-web-production-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      # With the whole history, to see that the live commit is part of it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.staging.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/rainy-day-web-release
           mask-aws-account-id: true
-      - run: node infra/scripts/cli.mjs web
+      - run: node infra/scripts/cli.mjs web production
         env:
+          STAGING_COMMIT: ${{ needs.staging.outputs.commit }}
+          STAGING_ATTEMPT: ${{ needs.staging.outputs.attempt }}
           WEB_BUCKET: ${{ vars.WEB_BUCKET }}

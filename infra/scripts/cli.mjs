@@ -1,19 +1,22 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { release, rollback } from "./api.mjs";
 import { CommandError, publicMessage } from "./common.mjs";
+import { ENVIRONMENTS } from "./environments.mjs";
 import { deployWeb } from "./web.mjs";
 
 // The log of a run on GitHub is public, so nothing a program prints may reach it.
 const onGitHub = process.env.GITHUB_ACTIONS === "true";
 
 /** Runs a program and returns what it printed. With `show`, its output goes to a person's terminal instead. */
-function run(program, args, { input, show = false, timeoutMs = 60_000 } = {}) {
+function run(program, args, { input, show = false, timeoutMs = 60_000, env = {} } = {}) {
   const out = show && !onGitHub ? "inherit" : "pipe";
   const result = spawnSync(program, args, {
     input,
+    env: { ...process.env, ...env },
     timeout: timeoutMs,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
@@ -31,6 +34,21 @@ const io = {
   onGitHub,
   startedByMerge: onGitHub && process.env.GITHUB_EVENT_NAME === "push",
   webBucket: process.env.WEB_BUCKET,
+  attempt: process.env.GITHUB_RUN_ATTEMPT,
+  /** What the staging job passed on to the production job. */
+  staging: {
+    commit: process.env.STAGING_COMMIT,
+    attempt: process.env.STAGING_ATTEMPT,
+    template: process.env.STAGING_TEMPLATE,
+  },
+  /** Passes values from the staging job on to the production job, with the attempt they belong to. */
+  handOver(values) {
+    const lines = Object.entries({ ...values, attempt: process.env.GITHUB_RUN_ATTEMPT }).map(([name, value]) => `${name}=${value}\n`);
+    appendFileSync(process.env.GITHUB_OUTPUT, lines.join(""));
+  },
+  temporaryFile: () => join(mkdtempSync(join(tmpdir(), "rainy-day-")), "file"),
+  /** Takes only a path from `temporaryFile`, because it removes the folder made for it. */
+  removeTemporaryFile: (path) => rmSync(dirname(path), { recursive: true, force: true }),
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   log: (line) => console.log(line),
@@ -56,19 +74,24 @@ function readArguments() {
       options: {
         "first-setup": { type: "boolean" },
         "empty-account": { type: "boolean" },
+        "without-staging": { type: "boolean" },
         from: { type: "string" },
         to: { type: "string" },
       },
     });
-    const [command] = positionals;
+    const [command, environment] = positionals;
     const given = Object.keys(values);
     const only = (...names) => given.every((name) => names.includes(name));
-    if (positionals.length !== 1) return undefined;
     // An option given twice would silently count with its last value.
     if (tokens.filter((token) => token.kind === "option").length !== given.length) return undefined;
-    if (command === "release" && only("first-setup", "empty-account")) {
-      const options = { firstSetup: values["first-setup"], emptyAccount: values["empty-account"] };
-      if (options.firstSetup || !options.emptyAccount) return () => release(io, options);
+    const takesEnvironment = command === "release" || command === "web";
+    if (positionals.length !== (takesEnvironment ? 2 : 1)) return undefined;
+    if (takesEnvironment && !Object.hasOwn(ENVIRONMENTS, environment)) return undefined;
+    const withoutStaging = values["without-staging"];
+    if (withoutStaging && environment !== "production") return undefined;
+    if (command === "release" && only("first-setup", "empty-account", "without-staging")) {
+      const options = { firstSetup: values["first-setup"], emptyAccount: values["empty-account"], withoutStaging };
+      if (options.firstSetup ? !withoutStaging : !options.emptyAccount) return () => release(io, environment, options);
     }
     if (command === "rollback" && only(...(onGitHub ? [] : ["from", "to"]))) {
       // On GitHub the two fields of the workflow arrive in the environment, empty when not filled in.
@@ -77,7 +100,7 @@ function readArguments() {
       const versions = onGitHub ? readVersions(ROLLBACK_FROM, ROLLBACK_TO) : readVersions(values.from, values.to);
       return versions && (() => rollback(io, versions));
     }
-    if (command === "web" && given.length === 0) return () => deployWeb(io);
+    if (command === "web" && only("without-staging")) return () => deployWeb(io, environment, { withoutStaging });
   } catch {
     // An unknown option: the usage line says what is possible.
   }
@@ -86,7 +109,10 @@ function readArguments() {
 
 const command = readArguments();
 if (!command) {
-  console.error("Usage: node infra/scripts/cli.mjs release [--first-setup [--empty-account]] | rollback [--from <number> --to <number>] | web");
+  console.error(
+    "Usage: node infra/scripts/cli.mjs release <staging|production> [--first-setup [--empty-account] | --without-staging] | " +
+      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging]",
+  );
   process.exit(1);
 }
 

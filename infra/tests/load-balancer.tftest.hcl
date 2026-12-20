@@ -42,7 +42,7 @@ mock_provider "aws" {
 }
 
 variables {
-  api_task_definition = "rainy-day-api:1"
+  api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
 run "load_balancer" {

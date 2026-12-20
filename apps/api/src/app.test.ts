@@ -23,6 +23,19 @@ describe("api", () => {
     expect(res.headers["cache-control"]).toBe("no-store");
   });
 
+  it.each([
+    ["/health", true],
+    ["/health", false],
+    ["/api/health/database", true],
+    ["/api/health/database", false],
+  ])("names staging at %s, and no environment without a name (database: %s)", async (path, reachable) => {
+    const checkDatabase = async () => reachable;
+    const staging = await request(createApp({ checkDatabase, environmentName: "staging" })).get(path);
+    expect(staging.headers["x-environment"]).toBe("staging");
+    const unnamed = await request(createApp({ checkDatabase })).get(path);
+    expect(unnamed.headers["x-environment"]).toBeUndefined();
+  });
+
   it("returns 404 for an unknown route", async () => {
     const res = await request(withDatabase(true)).get("/nope");
     expect(res.status).toBe(404);

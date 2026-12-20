@@ -67,7 +67,35 @@ gh api repos/{owner}/{repo}/rulesets --jq '.[] | [.id, .name] | @tsv'
 gh api repos/{owner}/{repo}/rulesets/<id> --method PUT --input .github/rulesets/main.json
 ```
 
-When GitHub Actions is down and a change cannot wait, switch the rules off in the repository settings under Rules, and on again afterwards.
+## The environments on GitHub
+
+`.github/environments` holds the settings of `staging` and `production`: both take only `main`, and production waits for an approval that administrators cannot skip. GitHub would make a missing environment by itself, without any protection, so create them before the workflows use them. This asks for the approval of the account that is signed in:
+
+```
+jq --argjson id "$(gh api user --jq .id)" '.reviewers[0].id = $id' .github/environments/production.json |
+  gh api repos/{owner}/{repo}/environments/production --method PUT --input -
+gh api repos/{owner}/{repo}/environments/staging --method PUT --input .github/environments/staging.json
+for name in staging production; do
+  gh api repos/{owner}/{repo}/environments/$name/deployment-branch-policies --method POST -f name=main -f type=branch
+done
+```
+
+Then read them back. Each environment must say `admins may skip: false`, and below it exactly `main (branch)`. Production must also show the id of the account that approves, which is the last line, and nobody else:
+
+```
+for name in staging production; do
+  gh api repos/{owner}/{repo}/environments/$name \
+    --jq '[.name, "admins may skip: \(.can_admins_bypass)", ([.protection_rules[].reviewers[]?.reviewer.id | "reviewer \(.)"] | join(", "))] | join("  ")'
+  gh api repos/{owner}/{repo}/environments/$name/deployment-branch-policies --jq '[.branch_policies[] | "\(.name) (\(.type))"] | join(", ")'
+done
+gh api user --jq '"reviewer \(.id)"'
+```
+
+If administrators may skip the rules, switch off "Allow administrators to bypass" in the repository settings under Environments.
+
+## When GitHub Actions is down
+
+When a change cannot wait, switch the rules for `main` off in the repository settings under Rules, and on again afterwards.
 
 ## The API in Docker
 
@@ -110,61 +138,129 @@ Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back an
 terraform -chdir=infra/state init -migrate-state
 ```
 
-The domain, the image store, the databases and the template for the API's versions come next. The template names the production database, so Terraform creates that first, which takes about ten minutes. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
+The domain, the image store, the databases and the templates for the API's versions come next. Each template names the database of its environment, so Terraform creates those first, which takes about ten minutes. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
 
 ```
 terraform -chdir=infra init
 terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecs_task_definition.api -target=aws_iam_role_policy.execution -target=aws_iam_role_policy.api -target=aws_secretsmanager_tag.database
 terraform -chdir=infra output name_servers
-pnpm api:release --first-setup --empty-account
+pnpm api:release staging --first-setup --empty-account
+pnpm api:release production --first-setup --empty-account
 ```
 
-The last command prints the version it registered, such as `rainy-day-api:1`. Set the four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest with that version and upload the web app:
+The last two commands print the versions they registered, such as `rainy-day-api-staging:1`. Set the four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest with those versions:
 
 ```
-terraform -chdir=infra plan -var api_task_definition=rainy-day-api:1
-terraform -chdir=infra apply -var api_task_definition=rainy-day-api:1
-pnpm web:deploy
+terraform -chdir=infra plan -var 'api_task_definitions={ production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }'
+terraform -chdir=infra apply -var 'api_task_definitions={ production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }'
 ```
 
-Then let GitHub release both. It needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way. It also needs the name of the web app's bucket, which is not a secret:
+When this computer finds the new names, upload the web app and test both sites. Only a person can upload the very first page of production, because a release compares itself with the page that is live:
+
+```
+pnpm web:deploy staging
+pnpm web:deploy production --without-staging
+SITE=staging node --test tests/site.test.mjs
+SITE=production node --test tests/site.test.mjs
+```
+
+Then let GitHub release both. Create the environments first, see "The environments on GitHub". GitHub also needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way. And it needs the names of the web app's buckets, which are not secret:
 
 ```
 aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
-terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET
+terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET --env production
+terraform -chdir=infra output -raw web_bucket_staging | gh variable set WEB_BUCKET --env staging
 gh workflow run release-api.yml --ref main
 gh workflow run release-web.yml --ref main
 ```
 
-If the very first deployment fails, there is no earlier version to go back to. Wait until ECS has no deployment in progress, fix the cause and commit. If the fix changes the template in `infra/ecs.tf`, put the new template on AWS first, because the next command copies it from there:
+If the very first deployment of an environment fails, there is no earlier version to go back to. Wait until ECS has no deployment in progress, fix the cause and commit. If the fix changes the template in `infra/ecs.tf`, put the new template on AWS first, because the next command copies it from there:
 
 ```
 terraform -chdir=infra plan -target=aws_ecs_task_definition.api
 terraform -chdir=infra apply -target=aws_ecs_task_definition.api
 ```
 
-Run `pnpm api:release --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace='aws_ecs_service.api["production"]'`.
+Run `pnpm api:release staging --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace='aws_ecs_service.api["staging"]'`. For production, write `production` in both places.
 
-## Release the API
+## Release
 
-Merging a pull request that changes the API releases it. The run is on the Actions page under "Release the API". To release the newest `main` by hand, for example after a Terraform apply that changed the template in `infra/ecs.tf`:
+Merging a pull request that changes the API or the web app starts its release. The runs are on the Actions page under "Release the API" and "Release the web app". Each one:
+
+1. releases the newest `main` to staging,
+2. tests https://staging.rainydayplatform.com,
+3. waits for an approval,
+4. releases exactly the tested commit to production.
+
+To start one by hand, for example after a Terraform apply that changed the template in `infra/ecs.tf`:
 
 ```
 gh workflow run release-api.yml --ref main
+gh workflow run release-web.yml --ref main
 ```
 
-When GitHub is down, `pnpm api:release` does the same from a computer with the newest `main`. Never run it, or a Terraform apply, while a release is running.
+### Approve or reject
 
-A failed run says which version runs. ECS goes back by itself only when its own deployment fails. When only a public address gives no healthy answer, the new version stays live. After a run that took too long, ECS may still be working. So before the next release or Terraform apply, wait until ECS has finished and look at what runs:
+Open the run on the Actions page and choose "Review deployments". The name of the waiting job shows the commit. Before approving:
+
+- Look at staging. It may already have a newer version of the other app than production does. So check that the change works with the version of the other app that production runs now.
+- When it needs an earlier release that still waits, approve that one first and check that it worked.
+
+Reject a release that should not go live. An older release that waits can hold up the newer one, so reject it too when the newer one replaces it. Approving releases in the wrong order does no harm: production refuses a commit that does not contain the live one.
+
+### When a release fails
+
+- On staging: production is not touched. Fix it in a new pull request. The site tests name what is wrong. They also run from a computer:
+
+  ```
+  SITE=staging node --test tests/site.test.mjs
+  SITE=production node --test tests/site.test.mjs
+  ```
+
+- On production: the run says which version runs. Start a new run instead of retrying the production job, which refuses to run without staging in the same attempt.
+- "The template of production changed": settings were applied while the release waited. Start a new run.
+
+ECS goes back by itself only when its own deployment fails. When only a public address gives no healthy answer, the new version stays live. After a run that took too long, ECS may still be working. So before the next release or Terraform apply, wait until ECS has finished and look at what runs. For staging, the service is `rainy-day-api-staging`:
 
 ```
 aws ecs describe-services --region us-east-1 --cluster rainy-day --services rainy-day-api \
   --query 'services[0].deployments[].[status, rolloutState, taskDefinition]' --output text
 ```
 
+### When GitHub is down
+
+Staging can be released from a computer, with the commit that is checked out:
+
+```
+pnpm api:release staging
+pnpm web:deploy staging
+```
+
+A release to production from a computer skips the approval on GitHub. It is for emergencies, needs a yes for that exact commit, and takes only the newest `main`:
+
+```
+pnpm api:release production --without-staging
+pnpm web:deploy production --without-staging
+```
+
+The web app needs an AWS CLI that can replace a file on a condition. An older one stops before it uploads anything, so keep it up to date.
+
+Release the same commit to staging first and run the site tests. The API needs that anyway, because only a release to staging builds its image. If the image cannot be built, stop.
+
+Never run a release, or a Terraform apply, while a release is running anywhere.
+
+### After Terraform has replaced a bucket
+
+Tell GitHub its new name. A new production bucket has no page yet, so its first upload comes from a computer:
+
+```
+terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET --env production
+terraform -chdir=infra output -raw web_bucket_staging | gh variable set WEB_BUCKET --env staging
+```
+
 ## Go back to an earlier API version
 
-Use this when the live version works badly and a fix takes too long. Nothing is built: ECS starts an image that is already on AWS.
+Use this when the live version works badly and a fix takes too long. It is for production only: on staging, the next merge repairs things. Nothing is built: ECS starts an image that is already on AWS.
 
 1. Look at all API and web releases that run or wait:
 
@@ -175,7 +271,7 @@ Use this when the live version works badly and a fix takes too long. Nothing is 
    done
    ```
 
-   Cancel a waiting API release that a person started (`gh run cancel <id>`), because it would release the bad change again. Wait for one that a person started and that runs. One that a merge started and that is still building stops by itself.
+   Reject every API release that waits for an approval. Cancel a waiting API release that a person started (`gh run cancel <id>`), because it would release the bad change again. Wait for one that a person started and that runs. One that a merge started and that is still building stops by itself.
 
 2. See what runs and where you can go. This changes nothing:
 
@@ -183,15 +279,21 @@ Use this when the live version works badly and a fix takes too long. Nothing is 
    pnpm api:rollback
    ```
 
-3. Check that the live web app works with that older API. First find the web app's commit that is live. A failed web release counts too when it had already uploaded the page. This suggests a commit, from the newest run whose log shows an upload:
+3. Check that the live web app works with that older API. First ask the live page for its commit:
+
+   ```
+   curl -fsS https://rainydayplatform.com/ | grep -o '<meta name="commit"[^>]*>'
+   ```
+
+   A page from before the page named its commit shows nothing. Then this suggests a commit, from the newest run whose log shows an upload to production. It leaves out uploads to staging:
 
    ```
    for web_run in $(gh run list --workflow release-web.yml --json databaseId,startedAt --jq 'sort_by(.startedAt) | reverse | .[].databaseId'); do
-     gh run view $web_run --log | grep -E "Uploaded the build of|unknown whether the page was uploaded" && break
+     gh run view $web_run --log | grep -v "^Staging" | grep -E "Uploaded the build of|unknown whether the page" && break
    done
    ```
 
-   The log is only a hint: it shows the last attempt of a run, and nothing about releases from a computer. So build that commit in a folder of its own and compare it with the live page:
+   That log is only a hint. So build the commit in a folder of its own and compare it with the live page:
 
    ```
    git fetch origin
@@ -212,7 +314,7 @@ Use this when the live version works badly and a fix takes too long. Nothing is 
    git diff 0123456789ab ba9876543210 -- apps/web
    ```
 
-   The web releases from step 1 are about to go live too. Wait for a running one and compare again. Cancel a waiting one that needs the newer API. From now until ECS has finished, do not merge or release a web app change that needs the newer API. Compare again when the live web app changes.
+   The web releases from step 1 may go live too. Wait for one that is releasing to production and compare again. Reject a waiting one that needs the newer API. From now until ECS has finished, do not merge or release a web app change that needs the newer API. Compare again when the live web app changes.
 
 4. Go back, with the version that runs and the one to go to. If something else runs by now, it stops: start again at 2.
 
@@ -236,19 +338,19 @@ Wait until ECS has finished and look at what runs, with step 2. If the older ver
 
 ### The pause
 
-After going back, merges no longer release the API. Their runs fail and say why. The web app is still released, so check every change to it against the API that runs.
+After going back, merges still release the API to staging, but no longer to production. Their production jobs fail and say why. The web app is still released, so check every change to it against the API that runs on production before approving it.
 
-To go on, get the fix into `main`. If it changes the template in `infra/ecs.tf`, wait until no release is running, then plan and apply it, because releases copy the template that is on AWS. Then start one release by hand:
+To go on, get the fix into `main`. If it changes the template in `infra/ecs.tf`, wait until no release is running, then plan and apply it, because releases copy the template that is on AWS. Then start one release by hand and approve it:
 
 ```
 gh workflow run release-api.yml --ref main
 ```
 
-From then on merges release again.
+From then on merges release again. An old run cannot end the pause: production refuses a retry that did not go through staging again.
 
 ## When the API does not reach its database
 
-`https://rainydayplatform.com/api/health/database` answers "unavailable". The site itself stays up. Look for the reason in the log, which names only a code:
+`https://rainydayplatform.com/api/health/database` answers "unavailable". The site itself stays up. For staging, use `staging.rainydayplatform.com`, the log `/ecs/rainy-day-api-staging` and the database `rainy-day-staging`. Look for the reason in the log, which names only a code:
 
 ```
 aws logs tail /ecs/rainy-day-api --region us-east-1 --since 15m --filter-pattern '"database error"'
@@ -271,7 +373,13 @@ The production database refuses to be deleted. A Terraform plan that deletes or 
 
 Terraform never changes the version of a service that exists. When a plan has to create or replace the service, it stops and asks for a version.
 
-AWS deletes the history of the deployments together with the service, and with it the pause. So:
+For staging, no release may run meanwhile. Take the version from the newest staging job that passed: its log ends with "The API is live on staging: rainy-day-api-staging:12". Do not take the newest version on AWS, because it may have failed or never have run. Check it as in step 3, then plan and apply with the same option:
+
+```
+terraform -chdir=infra plan -var 'api_task_definitions={ staging = "rainy-day-api-staging:12" }'
+```
+
+For production, AWS deletes the history of the deployments together with the service, and with it the pause. So:
 
 1. Switch both API workflows off. Runs that exist go on: cancel the waiting ones, and wait for the running ones and for ECS.
 
@@ -304,7 +412,7 @@ AWS deletes the history of the deployments together with the service, and with i
 4. Plan with it, and apply with the same option:
 
    ```
-   terraform -chdir=infra plan -var api_task_definition=rainy-day-api:12
+   terraform -chdir=infra plan -var 'api_task_definitions={ production = "rainy-day-api:12" }'
    ```
 
 5. Leave both workflows off until `main` and the template on AWS are safe to release. Until then, check every web app change against the API that runs. Then switch them on, start one release by hand and look at both health addresses:
@@ -314,21 +422,3 @@ AWS deletes the history of the deployments together with the service, and with i
    gh workflow enable rollback-api.yml
    gh workflow run release-api.yml --ref main
    ```
-
-## Release the web app
-
-Merging a pull request that changes the web app releases it. The run is on the Actions page under "Release the web app". To release the newest `main` by hand:
-
-```
-gh workflow run release-web.yml --ref main
-```
-
-When GitHub is down, `pnpm web:deploy` does the same from a computer with the newest `main`. Never run it while GitHub is releasing the web app.
-
-It builds the web app, uploads it and checks that the public address returns the new build. A failed run says which version visitors get. To go back to an earlier version, revert the change in a pull request.
-
-When Terraform has replaced the bucket, tell GitHub its new name before the next release:
-
-```
-terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET
-```

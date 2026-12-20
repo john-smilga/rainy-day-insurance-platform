@@ -28,6 +28,16 @@ mock_provider "aws" {
       domain_validation_options = [{ domain_name = "example.com", resource_record_name = "_check.example.com", resource_record_type = "CNAME", resource_record_value = "example.com" }]
     }
   }
+  override_resource {
+    target = aws_acm_certificate.api["staging"]
+    values = {
+      arn                       = "arn:aws:acm:us-east-1:000000000000:certificate/staging"
+      domain_validation_options = [{ domain_name = "staging.example.com", resource_record_name = "_check.staging.example.com", resource_record_type = "CNAME", resource_record_value = "staging.example.com" }]
+    }
+  }
+  mock_resource "aws_lb_listener_rule" {
+    defaults = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:listener-rule/app/example/0/0/0" }
+  }
   override_data {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
@@ -52,39 +62,53 @@ mock_provider "aws" {
 
 run "create" {
   command = apply
-  variables { api_task_definition = "rainy-day-api:7" }
-  plan_options { target = [aws_ecs_service.api["production"]] }
+  variables { api_task_definitions = { production = "rainy-day-api:7", staging = "rainy-day-api-staging:3" } }
+  plan_options { target = [aws_ecs_service.api] }
 }
 
-run "an_ordinary_plan_keeps_the_version" {
+run "an_ordinary_plan_keeps_the_versions" {
   command = plan
-  plan_options { target = [aws_ecs_service.api["production"]] }
+  plan_options { target = [aws_ecs_service.api] }
 
   assert {
-    condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:7"
-    error_message = "Terraform must leave the running version alone."
+    condition     = { for name, service in aws_ecs_service.api : name => service.task_definition } == { production = "rainy-day-api:7", staging = "rainy-day-api-staging:3" }
+    error_message = "Terraform must leave the running versions alone."
   }
 }
 
 run "replacing_needs_a_version" {
   command = plan
   plan_options {
-    target  = [aws_ecs_service.api["production"]]
+    target  = [aws_ecs_service.api]
     replace = [aws_ecs_service.api["production"]]
   }
   expect_failures = [aws_ecs_service.api["production"]]
 }
 
-run "replacing_uses_the_named_version" {
+run "replacing_production_uses_the_named_version_and_leaves_staging" {
   command = plan
-  variables { api_task_definition = "rainy-day-api:9" }
+  variables { api_task_definitions = { production = "rainy-day-api:9" } }
   plan_options {
-    target  = [aws_ecs_service.api["production"]]
+    target  = [aws_ecs_service.api]
     replace = [aws_ecs_service.api["production"]]
   }
 
   assert {
-    condition     = aws_ecs_service.api["production"].task_definition == "rainy-day-api:9"
-    error_message = "A replaced service must start with the named version."
+    condition     = { for name, service in aws_ecs_service.api : name => service.task_definition } == { production = "rainy-day-api:9", staging = "rainy-day-api-staging:3" }
+    error_message = "Only the replaced service must start with the named version."
+  }
+}
+
+run "replacing_staging_leaves_production" {
+  command = plan
+  variables { api_task_definitions = { staging = "rainy-day-api-staging:5" } }
+  plan_options {
+    target  = [aws_ecs_service.api]
+    replace = [aws_ecs_service.api["staging"]]
+  }
+
+  assert {
+    condition     = { for name, service in aws_ecs_service.api : name => service.task_definition } == { production = "rainy-day-api:7", staging = "rainy-day-api-staging:5" }
+    error_message = "Only the replaced service must start with the named version."
   }
 }

@@ -68,10 +68,12 @@ jobs:
           answers() {
             docker exec api node -e '
               const [path, status, expected] = process.argv.slice(1);
+              const name = process.env.ENVIRONMENT_NAME ?? null;
               fetch(`http://127.0.0.1:4000${path}`, { redirect: "error", signal: AbortSignal.timeout(5000) })
                 .then(async (response) => {
                   const body = JSON.stringify(await response.json());
-                  process.exit(response.status === Number(status) && new RegExp(expected).test(body) ? 0 : 1);
+                  const named = response.headers.get("x-environment") === name;
+                  process.exit(named && response.status === Number(status) && new RegExp(expected).test(body) ? 0 : 1);
                 })
                 .catch(() => process.exit(1));
             ' "$@"
@@ -97,6 +99,14 @@ jobs:
           docker compose up --detach --wait database
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
           wait_for /health 200 "$healthy"
+
+          # The same image as a copy of production, which names itself in every answer.
+          docker rm --force api
+          docker run --detach --read-only --name api --network rainy-day --env ENVIRONMENT_NAME=staging \
+            --env DATABASE_IN_DOCKER=true \
+            --env DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check
+          wait_for /health 200 "$healthy"
+          wait_for /api/health/database 200 '^\{"status":"ok"\}$'
       - name: Read the certificates of RDS inside the image
         run: |
           docker exec api node -e '
