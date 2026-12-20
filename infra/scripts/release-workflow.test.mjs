@@ -170,7 +170,7 @@ test("what a person types never becomes part of a command", () => {
 });
 
 test("every action in every workflow is pinned to a full commit", () => {
-  for (const file of ["checks", "release-api", "release-web", "rollback-api"]) {
+  for (const file of ["checks", "preview", "release-api", "release-web", "rollback-api"]) {
     const actions = read(`.github/workflows/${file}.yml`).match(/uses: .+/g);
     assert.ok(actions.length > 0);
     for (const action of actions) assert.match(action, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);

@@ -7,7 +7,11 @@ describe("readEnvironmentName", () => {
     expect(readEnvironmentName({})).toBeUndefined();
   });
 
-  it.each(["", "production", "Staging"])("refuses %j", (name) => {
+  it("knows a preview by the number of its pull request", () => {
+    expect(readEnvironmentName({ ENVIRONMENT_NAME: "pr-25" })).toBe("pr-25");
+  });
+
+  it.each(["", "production", "Staging", "pr-", "pr-0", "pr-025", "pr-123456", "pr-1 ", "pr-1.5"])("refuses %j", (name) => {
     expect(() => readEnvironmentName({ ENVIRONMENT_NAME: name })).toThrow(/ENVIRONMENT_NAME/);
   });
 });

@@ -149,6 +149,24 @@ jobs:
           for change in 'CREATE TABLE made_up (id integer)' 'DROP TABLE claims' 'ALTER TABLE claims ADD made_up integer'; do
             if as_api "$change"; then echo "It could: $change" >&2; exit 1; fi
           done
+      - name: Make the database of a preview new, then drop it
+        run: |
+          preview() {
+            docker run --rm --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$1" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$1" rainy-day-api:check "${@:2}"
+          }
+          databases() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "SELECT count(*) FROM pg_database WHERE datname = 'pr_25'"; }
+          # The second time it is there already.
+          for _ in 1 2; do
+            preview pr_25 node dist/preview-database.js create
+            preview pr_25 node dist/migrate.js
+            preview pr_25 node dist/seed.js
+          done
+          test "$(databases)" = 1
+          preview pr_25 node dist/preview-database.js drop
+          test "$(databases)" = 0
+          if preview rainy_day node dist/preview-database.js drop; then echo "It dropped the main database." >&2; exit 1; fi
       - name: Read the certificates of RDS inside the image
         run: |
           docker exec api node -e '

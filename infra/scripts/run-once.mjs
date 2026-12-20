@@ -13,20 +13,15 @@ function aws(io, args) {
   return JSON.parse(io.run("aws", [...args, "--region", REGION, "--output", "json", "--no-cli-pager"]));
 }
 
-/** Starts exactly the given version, or the one the service has. Only the network comes from the service. */
-async function runOnce(io, name, { what, command, taskDefinition, roleArn }) {
-  const { service: serviceName } = ENVIRONMENTS[name];
-  const { services: [service] = [] } = aws(io, ["ecs", "describe-services", "--cluster", CLUSTER, "--services", serviceName]);
-  if (!service?.networkConfiguration) throw new PublicError(`AWS shows no API of ${name}.`);
-  const version = taskDefinition ?? service.taskDefinition;
-  const overrides = { containerOverrides: [{ name: "api", command }], ...(roleArn ? { taskRoleArn: roleArn(version) } : {}) };
+/** Starts one container and waits for its end. `label` names the environment in messages, `logs` is where it writes. */
+export async function runContainer(io, { label, what, command, version, network, roleArn, tags, logs }) {
+  const overrides = { containerOverrides: [{ name: "api", command }], ...(roleArn ? { taskRoleArn: roleArn } : {}) };
   const { tasks: [task] = [] } = aws(io, [
     ...["ecs", "run-task", "--cluster", CLUSTER, "--launch-type", "FARGATE", "--task-definition", version],
-    ...["--network-configuration", JSON.stringify(service.networkConfiguration), "--overrides", JSON.stringify(overrides)],
-    // The release roles tell the containers of the environments apart by the second one, as for the service.
-    ...["--tags", `key=Project,value=${PROJECT}`, ...(name === "production" ? [] : [`key=Environment,value=${name}`])],
+    ...["--network-configuration", JSON.stringify(network), "--overrides", JSON.stringify(overrides)],
+    ...["--tags", `key=Project,value=${PROJECT}`, ...Object.entries(tags).map(([key, value]) => `key=${key},value=${value}`)],
   ]);
-  if (!task?.taskArn) throw new PublicError(`AWS did not start the container that should ${what} of ${name}.`);
+  if (!task?.taskArn) throw new PublicError(`AWS did not start the container that should ${what} of ${label}.`);
   const stopped = await waitFor(
     io,
     TIMEOUT_MS,
@@ -34,11 +29,25 @@ async function runOnce(io, name, { what, command, taskDefinition, roleArn }) {
       const { tasks: [now] = [] } = aws(io, ["ecs", "describe-tasks", "--cluster", CLUSTER, "--tasks", task.taskArn]);
       return now?.lastStatus === "STOPPED" ? now : undefined;
     },
-    () => `It takes too long to ${what} of ${name}. The log is in CloudWatch, /ecs/${serviceName}.`,
+    () => `It takes too long to ${what} of ${label}. The log is in CloudWatch, ${logs}.`,
   );
   if (stopped.containers?.[0]?.exitCode !== 0) {
-    throw new PublicError(`The container could not ${what} of ${name}. The log is in CloudWatch, /ecs/${serviceName}.`);
+    throw new PublicError(`The container could not ${what} of ${label}. The log is in CloudWatch, ${logs}.`);
   }
+}
+
+/** Starts exactly the given version, or the one the service has. Only the network comes from the service. */
+async function runOnce(io, name, { what, command, taskDefinition, roleArn }) {
+  const { service: serviceName } = ENVIRONMENTS[name];
+  const { services: [service] = [] } = aws(io, ["ecs", "describe-services", "--cluster", CLUSTER, "--services", serviceName]);
+  if (!service?.networkConfiguration) throw new PublicError(`AWS shows no API of ${name}.`);
+  const version = taskDefinition ?? service.taskDefinition;
+  await runContainer(io, {
+    ...{ label: name, what, command, version, network: service.networkConfiguration, roleArn: roleArn?.(version) },
+    // The release roles tell the containers of the environments apart by it, as for the service.
+    tags: name === "production" ? {} : { Environment: name },
+    logs: `/ecs/${serviceName}`,
+  });
 }
 
 /** Runs the missing migrations with the image of this version, or of the one the service has. */

@@ -1,0 +1,8 @@
+name: rainy-day-preview
+description: The environment of one pull request, next to staging
+main: dist/index.js
+runtime:
+  name: nodejs
+  options:
+    # The build compiles it, so Pulumi gets plain JavaScript.
+    typescript: false

@@ -8,6 +8,11 @@ mock_provider "aws" {
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
   override_resource {
+    target          = aws_ecr_repository.preview["staging"]
+    values          = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/previews", repository_url = "registry.example/previews" }
+    override_during = plan
+  }
+  override_resource {
     target          = aws_security_group.load_balancer["production"]
     values          = { id = "sg-load-balancer" }
     override_during = plan

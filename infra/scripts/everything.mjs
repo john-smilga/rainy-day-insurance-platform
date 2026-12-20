@@ -4,6 +4,7 @@
 import { release, stateOfApi } from "./api.mjs";
 import { PublicError, currentCommit, refuseUncommitted, terraformOutput } from "./common.mjs";
 import { ENVIRONMENTS } from "./environments.mjs";
+import { destroyStacks } from "./preview.mjs";
 import { checkNewest, checkPromotion } from "./promotion.mjs";
 import { fillDatabase, migrateDatabase } from "./run-once.mjs";
 import { siteChecks } from "./site.mjs";
@@ -31,12 +32,17 @@ function refuseOnGitHub(io) {
 }
 
 function refuseReleases(io) {
-  for (const workflow of ["release-api.yml", "release-web.yml", "rollback-api.yml"]) {
+  for (const workflow of ["release-api.yml", "release-web.yml", "rollback-api.yml", "preview.yml"]) {
     const runs = JSON.parse(io.run("gh", ["run", "list", "--workflow", workflow, "--limit", "50", "--json", "status"]));
     if (runs.some(({ status }) => status !== "completed")) {
-      throw new PublicError("A release or a rollback runs or waits on GitHub. Let it finish or cancel it first.");
+      throw new PublicError("A release, a rollback or the job of a preview runs or waits on GitHub. Let it finish or cancel it first.");
     }
   }
+}
+
+/** The jobs of the previews ask GitHub for this, because without staging they cannot even sign in to AWS. */
+function tellGitHub(io, stagingExists) {
+  io.run("gh", ["variable", "set", "STAGING_EXISTS", "--body", String(stagingExists)]);
 }
 
 /** Whether visitors already get the page of this commit. */
@@ -88,6 +94,7 @@ export async function buildEverything(io, { yes = false } = {}, steps = STEPS) {
       io.log(`${name}: ${what}`);
     }
   }
+  tellGitHub(io, true);
   io.log(`Everything runs, after ${minutesSince(io, began)} minutes: ${NAMES.map((name) => ENVIRONMENTS[name].site).join(" and ")}`);
 }
 
@@ -98,6 +105,15 @@ export function destroyEverything(io, { yes = false } = {}) {
   refuseOnGitHub(io);
   refuseReleases(io);
   const began = io.now();
+  tellGitHub(io, false);
+  // Their databases and files go with the server and the bucket.
+  try {
+    destroyStacks(io, { yes });
+  } catch (error) {
+    // Staging still runs, so closing a pull request must go on removing its preview.
+    tellGitHub(io, true);
+    throw error;
+  }
   terraform(io, "destroy", [], yes);
   io.log(`Everything is destroyed, after ${minutesSince(io, began)} minutes. The domain, the images and the Terraform state stay.`);
 }

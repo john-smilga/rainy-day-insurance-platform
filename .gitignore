@@ -18,3 +18,5 @@ dist
 *.tfvars.json
 *.tfplan
 tfplan
+# Pulumi writes one for each preview
+Pulumi.*.yaml

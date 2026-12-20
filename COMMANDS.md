@@ -110,6 +110,7 @@ gh api repos/{owner}/{repo}/rulesets/<id> --method PUT --input .github/rulesets/
 jq --argjson id "$(gh api user --jq .id)" '.reviewers[0].id = $id' .github/environments/production.json |
   gh api repos/{owner}/{repo}/environments/production --method PUT --input -
 gh api repos/{owner}/{repo}/environments/staging --method PUT --input .github/environments/staging.json
+gh api repos/{owner}/{repo}/environments/preview --method PUT --input .github/environments/preview.json
 for name in staging production; do
   gh api repos/{owner}/{repo}/environments/$name/deployment-branch-policies --method POST -f name=main -f type=branch
 done
@@ -125,6 +126,8 @@ for name in staging production; do
 done
 gh api user --jq '"reviewer \(.id)"'
 ```
+
+`preview` is for pull requests. It takes every branch, because a preview is made before the merge. Its role on AWS reaches only the previews.
 
 If administrators may skip the rules, switch off "Allow administrators to bypass" in the repository settings under Environments.
 
@@ -161,20 +164,28 @@ pnpm aws:up
 pnpm aws:down
 ```
 
-Both need Docker, the GitHub program and an AWS CLI that is signed in. Terraform shows what it will do and asks for a `yes`, twice for `aws:up`. With `--yes` at the end nothing is asked.
+Both need Docker, the GitHub program, Pulumi (`brew install pulumi`) and an AWS CLI that is signed in. Terraform shows what it will do and asks for a `yes`, twice for `aws:up`. With `--yes` at the end nothing is asked.
 
 - `aws:up` takes the newest `main`. It builds both environments, fills both databases with made-up data, uploads the web app and checks both sites.
-- `aws:down` deletes both environments with everything in their databases. The state, the zone of the domain and the images stay.
+- `aws:down` removes the previews of pull requests first, then both environments with everything in their databases. The state, the zone of the domain and the images stay.
 
 When one of them fails, fix the cause and run the same command again. If `aws:up` fails a second time, run `aws:down` first. While everything is destroyed, a merge starts a release that fails. That does no harm: the next `aws:up` takes the newest `main`.
 
 Right after `aws:up`, a computer that asked for a name in between can remember for some minutes that it did not exist.
 
+## Remove the preview of a pull request
+
+Closing the pull request removes it. When that job failed, start it again on the Actions page, or:
+
+```
+node infra/scripts/cli.mjs preview-remove <number>
+```
+
 ## First setup on AWS
 
 Only for an empty AWS account.
 
-1. The name of a bucket is unique in all of AWS, so another account needs another one in `infra/state/main.tf` and in both backends.
+1. The name of a bucket is unique in all of AWS, so another account needs another one in `infra/state/main.tf`, in both backends, in `infra/previews.tf` and in `infra/scripts/preview.mjs`.
 2. The bucket cannot hold its own state before it exists. Move `infra/state/backend.tf` out of the folder, then:
 
    ```
