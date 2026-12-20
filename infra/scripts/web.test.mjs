@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deployWeb } from "./web.mjs";
+import { commitOfPage, deployWeb as deployTo } from "./web.mjs";
 
-const SITE = "https://rainydayplatform.com";
+const SITES = { staging: "https://staging.rainydayplatform.com", production: "https://rainydayplatform.com" };
+const BUCKETS = { staging: `rainy-day-web-staging-${"0".repeat(26)}`, production: `rainy-day-insurance-platform-web-${"0".repeat(26)}` };
+const full = (short) => short.padEnd(40, "0");
 const COMMIT = "bbbbbbbbbbbb";
-const GITHUB_BUCKET = `rainy-day-insurance-platform-web-${"0".repeat(26)}`;
+const OLD = "aaaaaaaaaaaa";
+const mark = (commit) => `<meta name="commit" content="${full(commit)}">`;
 const BUILD = {
-  "index.html": "<p>new</p>",
+  "index.html": `${mark(COMMIT)}<p>new</p>`,
   "logo.svg": "<svg/>",
   "assets/index-aaa.js": "start()",
   "assets/runtime-bbb.js": "runtime()",
@@ -14,26 +17,65 @@ const BUILD = {
 };
 const TYPES = { png: "image/png", html: "text/html", svg: "image/svg+xml", js: "text/javascript", css: "text/css" };
 
-/** Fake programs and a fake site that serves what was uploaded. */
-function fakeIo({ build = BUILD, status = "", existing = [], failOn = () => false, respond = () => undefined } = {}) {
+const deployWeb = (io, options) => deployTo(io, io.environment, options);
+
+/** Fake programs and a fake site that serves what was uploaded. The live page of production is of an older commit. */
+function fakeIo({
+  build = BUILD,
+  status = "",
+  existing = [],
+  failOn = () => false,
+  respond = () => undefined,
+  environment = "staging",
+  live = `${mark(OLD)}<p>old</p>`,
+  contains = () => true,
+  knowsIfMatch = true,
+} = {}) {
   let clock = 0;
   const io = {
+    environment,
+    live,
     calls: [],
     lines: [],
     onGitHub: false,
-    run(program, args) {
+    attempt: "1",
+    staging: { commit: full(COMMIT), attempt: "1" },
+    webBucket: BUCKETS[environment],
+    handOver: (values) => {
+      io.handedOver = values;
+    },
+    temporaryFile: () => "made-up-copy",
+    removed: [],
+    removeTemporaryFile: (path) => io.removed.push(path),
+    run(program, args, options = {}) {
       io.calls.push([program, ...args]);
       if (failOn(program, args)) throw new Error("made-up failure");
-      if (program === "git") return args[0] === "status" ? status : COMMIT;
-      if (program === "terraform") return "made-up-bucket";
+      if (program === "git" && args[0] === "merge-base") {
+        if (contains(args[2])) return "";
+        throw new Error("git merge-base failed.");
+      }
+      if (program === "git" && args[0] === "ls-remote") return `${full(COMMIT)}\trefs/heads/main`;
+      if (program === "git" && args.includes("--abbrev-ref")) return "main";
+      if (program === "git") return args[0] === "status" ? status : full(COMMIT);
+      if (program === "pnpm") assert.deepEqual(options.env, { COMMIT: full(COMMIT) });
+      if (program === "terraform") return args.at(-1) === "web_bucket_staging" ? BUCKETS.staging : BUCKETS.production;
+      if (args.includes("--generate-cli-skeleton")) return JSON.stringify(knowsIfMatch ? { IfMatch: "", IfNoneMatch: "" } : { IfNoneMatch: "" });
+      if (args[1] === "get-object") {
+        if (io.live === undefined) throw new Error("An error occurred (NoSuchKey) when calling the GetObject operation");
+        return JSON.stringify({ ETag: `"tag of ${io.live}"` });
+      }
+      if (args.includes("--if-match") && args[args.indexOf("--if-match") + 1] !== `"tag of ${io.live}"`) {
+        throw new Error("An error occurred (PreconditionFailed) when calling the PutObject operation");
+      }
       if (args.includes("--if-none-match") && existing.includes(args[args.indexOf("--key") + 1])) {
         throw new Error("An error occurred (PreconditionFailed) when calling the PutObject operation");
       }
       return "";
     },
     listFiles: () => Object.keys(build),
-    readBytes: (path) => Buffer.from(build[path.replace("apps/web/dist/", "")]),
+    readBytes: (path) => Buffer.from(path === "made-up-copy" ? io.live : build[path.replace("apps/web/dist/", "")]),
     async fetch(url) {
+      assert.equal(new URL(url).origin, SITES[environment]);
       const file = decodeURIComponent(new URL(url).pathname.slice(1)) || "index.html";
       const answer = { status: 200, type: TYPES[file.split(".").at(-1)], body: build[file], ...respond(file, clock) };
       return new Response(answer.body, { status: answer.status, headers: { "content-type": answer.type } });
@@ -48,7 +90,7 @@ function fakeIo({ build = BUILD, status = "", existing = [], failOn = () => fals
 }
 
 const option = (call, name) => call[call.indexOf(name) + 1];
-const uploads = (io) => io.calls.filter((call) => call.includes("put-object"));
+const uploads = (io) => io.calls.filter((call) => call.includes("put-object") && call.includes("--key"));
 const uploaded = (io) => uploads(io).map((call) => option(call, "--key"));
 
 test("uploads assets first and the page last, then checks the site", async () => {
@@ -61,7 +103,7 @@ test("uploads assets first and the page last, then checks the site", async () =>
     "logo.svg",
     "index.html",
   ]);
-  assert.equal(io.lines.at(-1), `The web app is live: ${SITE} with commit ${COMMIT}.`);
+  assert.equal(io.lines.at(-1), `The web app is live on staging: ${SITES.staging} with commit ${COMMIT}.`);
 });
 
 test("keeps assets for a year and asks for everything else every time", async () => {
@@ -70,17 +112,21 @@ test("keeps assets for a year and asks for everything else every time", async ()
   for (const call of uploads(io)) {
     const asset = option(call, "--key").startsWith("assets/");
     assert.equal(option(call, "--cache-control"), asset ? "public, max-age=31536000, immutable" : "no-cache");
-    assert.equal(option(call, "--bucket"), "made-up-bucket");
+    assert.equal(option(call, "--bucket"), BUCKETS.staging);
   }
   assert.equal(option(uploads(io)[0], "--content-type"), "text/javascript");
   assert.equal(option(uploads(io).at(-1), "--content-type"), "text/html; charset=utf-8");
 });
 
-test("only writes files: nothing is listed or deleted", async () => {
-  const io = fakeIo();
-  await deployWeb(io);
-  const aws = io.calls.filter(([program]) => program === "aws");
-  assert.ok(aws.every(([, service, action]) => service === "s3api" && action === "put-object"));
+test("only writes files, and on production reads the page: nothing is listed or deleted", async () => {
+  for (const [environment, reads] of [["staging", []], ["production", ["get-object"]]]) {
+    const io = fakeIo({ environment });
+    io.onGitHub = true;
+    await deployWeb(io);
+    const actions = io.calls.filter(([program]) => program === "aws").map(([, service, action]) => `${service} ${action}`);
+    assert.deepEqual([...new Set(actions)], [...reads, "put-object"].map((action) => `s3api ${action}`));
+    assert.ok(io.calls.filter((call) => call.includes("get-object")).every((call) => option(call, "--key") === "index.html"));
+  }
 });
 
 test("stops when there are uncommitted changes", async () => {
@@ -139,31 +185,152 @@ test("an existing file that starts with a byte-order mark matches itself", async
 });
 
 test("on GitHub the bucket comes from the setting, and Terraform is not asked", async () => {
-  const io = fakeIo();
-  io.onGitHub = true;
-  io.webBucket = GITHUB_BUCKET;
-  await deployWeb(io);
-  assert.ok(uploads(io).every((call) => option(call, "--bucket") === GITHUB_BUCKET));
-  assert.ok(io.calls.every(([program]) => program !== "terraform"));
-});
-
-test("on GitHub a missing or wrong bucket name stops before the build", async () => {
-  for (const name of [undefined, "", "made-up-bucket", `${GITHUB_BUCKET}\n`, `x${GITHUB_BUCKET}`]) {
-    const io = fakeIo();
+  for (const environment of ["staging", "production"]) {
+    const io = fakeIo({ environment });
     io.onGitHub = true;
-    io.webBucket = name;
-    await assert.rejects(deployWeb(io), /WEB_BUCKET/);
-    assert.ok(io.calls.every(([program]) => program === "git"));
-    assert.match(io.lines.at(-1), /version from before/);
+    await deployWeb(io);
+    assert.ok(uploads(io).every((call) => option(call, "--bucket") === BUCKETS[environment]));
+    assert.ok(io.calls.every(([program]) => program !== "terraform"));
   }
 });
 
+test("a missing bucket name, or the one of the other environment, stops before the build", async () => {
+  for (const [environment, other] of [["staging", "production"], ["production", "staging"]]) {
+    for (const name of [undefined, "", "made-up-bucket", `${BUCKETS[environment]}\n`, `x${BUCKETS[environment]}`, BUCKETS[other]]) {
+      const io = fakeIo({ environment });
+      io.onGitHub = true;
+      io.webBucket = name;
+      await assert.rejects(deployWeb(io), /WEB_BUCKET/);
+      assert.ok(io.calls.every(([program]) => program === "git"));
+      assert.match(io.lines.at(-1), new RegExp(`page of ${environment} was not changed.*version from before`));
+    }
+  }
+  const io = fakeIo();
+  const run = io.run;
+  io.run = (program, args, options) => (program === "terraform" ? BUCKETS.production : run(program, args, options));
+  await assert.rejects(deployWeb(io), /not the name of the bucket of staging/);
+  assert.deepEqual(uploaded(io), []);
+});
+
+/** Production on GitHub, after staging has passed on what it tested. */
+function afterApproval(options = {}) {
+  const io = fakeIo({ environment: "production", ...options });
+  io.onGitHub = true;
+  return io;
+}
+
+test("production replaces exactly the page it compared", async () => {
+  const io = afterApproval();
+  await deployWeb(io);
+  const page = uploads(io).at(-1);
+  assert.equal(option(page, "--key"), "index.html");
+  assert.equal(option(page, "--if-match"), `"tag of ${io.live}"`);
+  assert.match(io.lines.at(-1), /live on production: https:\/\/rainydayplatform\.com/);
+});
+
+test("a page that changes during the release stays", async () => {
+  const io = afterApproval();
+  const run = io.run;
+  io.run = (program, args, options) => {
+    if (program === "pnpm") io.live = "<p>someone else's</p>";
+    return run(program, args, options);
+  };
+  await assert.rejects(deployWeb(io), /someone else released/);
+  assert.match(io.lines.at(-1), /did not replace the page of production, but another one did/);
+});
+
+test("an AWS program that cannot replace the page safely stops before the build", async () => {
+  const io = fakeIo({ environment: "production", knowsIfMatch: false });
+  await assert.rejects(deployWeb(io, { withoutStaging: true }), /AWS CLI is too old/);
+  assert.ok(io.calls.every(([program]) => program !== "pnpm"));
+  assert.deepEqual(uploaded(io), []);
+});
+
+test("the copy of the live page is always removed", async () => {
+  for (const options of [{}, { live: mark(OLD) + mark(OLD) }, { failOn: (_program, args) => args.includes("get-object") }]) {
+    const io = afterApproval(options);
+    await deployWeb(io).catch(() => {});
+    assert.deepEqual(io.removed, ["made-up-copy"]);
+  }
+});
+
+test("production refuses code that does not contain the live commit, before the build", async () => {
+  const io = afterApproval({ contains: (live) => live !== full(OLD) });
+  await assert.rejects(deployWeb(io), /does not contain the live commit a+/);
+  assert.ok(io.calls.every(([program]) => program !== "pnpm"));
+  assert.deepEqual(uploaded(io), []);
+});
+
+test("a live page from before the mark is accepted, an unclear one or none is not", async () => {
+  await deployWeb(afterApproval({ live: "<p>old</p>" }));
+  for (const live of [mark(OLD) + mark(COMMIT), '<meta name="commit" content="made-up-private">', '<meta content="x" name="commit">',
+    `<meta name='commit' content='${full(COMMIT)}'>`,
+    `<meta name = "commit" content="${full(COMMIT)}">`,
+    `<META NAME=commit content=${full(COMMIT)}>`,
+    `<meta name="commit" content="${full(COMMIT)}"`,
+  ]) {
+    const io = afterApproval({ live });
+    await assert.rejects(deployWeb(io), (error) => /does not say clearly/.test(error.message) && !error.message.includes("made-up-private"));
+    assert.deepEqual(uploaded(io), []);
+  }
+  for (const options of [{ live: undefined }, { failOn: (_program, args) => args.includes("get-object") }]) {
+    const io = afterApproval(options);
+    if ("live" in options) io.live = undefined;
+    await assert.rejects(deployWeb(io));
+    assert.deepEqual(uploaded(io), []);
+  }
+});
+
+test("production on GitHub takes only what staging tested in the same attempt", async () => {
+  for (const change of [(io) => (io.staging.commit = full(OLD)), (io) => (io.attempt = "2")]) {
+    const io = afterApproval();
+    change(io);
+    await assert.rejects(deployWeb(io));
+    assert.deepEqual(uploaded(io), []);
+  }
+});
+
+test("a person needs --without-staging for production, and may then make the first upload", async () => {
+  const refused = fakeIo({ environment: "production" });
+  await assert.rejects(deployWeb(refused), /after staging and an approval/);
+  assert.deepEqual(uploaded(refused), []);
+
+  const first = fakeIo({ environment: "production" });
+  first.live = undefined;
+  await deployWeb(first, { withoutStaging: true });
+  assert.equal(option(uploads(first).at(-1), "--if-none-match"), "*");
+});
+
+test("staging takes a branch, compares nothing and passes on its commit", async () => {
+  const io = fakeIo({ contains: () => false });
+  const run = io.run;
+  io.run = (program, args, options) => (args.includes("--abbrev-ref") ? "feature/made-up" : run(program, args, options));
+  await deployWeb(io);
+  assert.equal(io.handedOver, undefined);
+  io.onGitHub = true;
+  await deployWeb(io);
+  assert.deepEqual(io.handedOver, { commit: full(COMMIT) });
+});
+
+test("a build that does not name its commit is not uploaded", async () => {
+  for (const page of ["<p>new</p>", `${mark(OLD)}<p>new</p>`]) {
+    const io = fakeIo({ build: { ...BUILD, "index.html": page } });
+    await assert.rejects(deployWeb(io), /does not name its commit/);
+    assert.deepEqual(uploaded(io), []);
+  }
+});
+
+test("reads the mark the way the build writes it", () => {
+  assert.equal(commitOfPage(`<head>\n    ${mark(OLD)}\n</head>`), full(OLD));
+  assert.equal(commitOfPage('<meta name="viewport" content="x">'), undefined);
+});
+
 test("a failure says which version visitors get", async () => {
-  const page = (_program, args) => args.includes("index.html");
+  const page = (_program, args) => args.includes("index.html") && args.includes("put-object");
   for (const [options, message] of [
     [{ failOn: (program) => program === "pnpm" }, /version from before/],
     [{ failOn: (_program, args) => args.includes("logo.svg") }, /version from before/],
-    [{ failOn: page }, /unknown whether the page was uploaded/],
+    [{ failOn: page }, /unknown whether the page of staging was uploaded/],
     [{ respond: () => ({ status: 503 }) }, /may already get the new version/],
   ]) {
     const io = fakeIo(options);
@@ -182,7 +349,7 @@ test("uploads nothing when the build is not complete or has an unknown file type
   const { "index.html": _page, ...noPage } = BUILD;
   for (const [build, message] of [
     [noPage, /not complete/],
-    [{ "index.html": "" }, /not complete/],
+    [{ "index.html": mark(COMMIT) }, /not complete/],
     [{ ...BUILD, "file.xyz": "" }, /file\.xyz/],
   ]) {
     const io = fakeIo({ build });
@@ -218,7 +385,7 @@ for (const [name, file, answer] of [
 
 test("builds nothing when Terraform cannot read the bucket name", async () => {
   const io = fakeIo({ failOn: (program) => program === "terraform" });
-  await assert.rejects(deployWeb(io), /web_bucket[\s\S]*AWS sign-in/);
+  await assert.rejects(deployWeb(io), /web_bucket_staging[\s\S]*AWS sign-in/);
   assert.ok(io.calls.every(([program]) => program !== "pnpm"));
   assert.deepEqual(uploaded(io), []);
 });

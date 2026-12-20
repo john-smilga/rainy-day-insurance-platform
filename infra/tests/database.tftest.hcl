@@ -21,6 +21,11 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
+    target          = aws_security_group.api["staging"]
+    values          = { id = "sg-api-staging" }
+    override_during = plan
+  }
+  override_resource {
     target          = aws_security_group.database["production"]
     values          = { id = "sg-production" }
     override_during = plan
@@ -64,7 +69,7 @@ mock_provider "aws" {
 }
 
 variables {
-  api_task_definition = "rainy-day-api:1"
+  api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
 run "both_databases_are_private_and_encrypted" {
@@ -122,21 +127,27 @@ run "production_is_protected_and_nothing_hidden_stays_behind" {
   }
 }
 
-run "only_the_api_reaches_production_and_nothing_reaches_staging" {
+run "each_api_reaches_the_database_of_its_own_environment_only" {
   command = plan
 
   assert {
     condition = { for name, rule in aws_vpc_security_group_ingress_rule.database : name => jsonencode([
       rule.security_group_id, rule.referenced_security_group_id, rule.cidr_ipv4, rule.ip_protocol, rule.from_port, rule.to_port,
-    ]) } == { production = jsonencode(["sg-production", "sg-api", null, "tcp", 5432, 5432]) }
-    error_message = "Only the API may open a connection, and only to production."
+      ]) } == {
+      production = jsonencode(["sg-production", "sg-api", null, "tcp", 5432, 5432])
+      staging    = jsonencode(["sg-staging", "sg-api-staging", null, "tcp", 5432, 5432])
+    }
+    error_message = "A database must accept connections only from the API of its own environment."
   }
 
   assert {
     condition = { for name, rule in aws_vpc_security_group_egress_rule.database : name => jsonencode([
       rule.security_group_id, rule.referenced_security_group_id, rule.cidr_ipv4, rule.ip_protocol, rule.from_port, rule.to_port,
-    ]) } == { production = jsonencode(["sg-api", "sg-production", null, "tcp", 5432, 5432]) }
-    error_message = "The API may open a connection to the production database only."
+      ]) } == {
+      production = jsonencode(["sg-api", "sg-production", null, "tcp", 5432, 5432])
+      staging    = jsonencode(["sg-api-staging", "sg-staging", null, "tcp", 5432, 5432])
+    }
+    error_message = "An API may open a connection only to the database of its own environment."
   }
 }
 
@@ -165,21 +176,21 @@ run "the_database_subnets_are_cut_off" {
   }
 }
 
-run "the_api_may_read_one_password_only" {
+run "each_api_may_read_one_password_only" {
   command = plan
 
   assert {
-    condition = jsondecode(aws_iam_role_policy.api["production"].policy).Statement == [{
+    condition = length(aws_iam_role_policy.api) == 2 && alltrue([for name, right in aws_iam_role_policy.api : jsondecode(right.policy).Statement == [{
       Effect    = "Allow"
       Action    = "secretsmanager:GetSecretValue"
-      Resource  = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production"
+      Resource  = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-${name}"
       Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
-    }]
-    error_message = "The API may read the current password of the production database and nothing else."
+    }]])
+    error_message = "An API may read the current password of its own database and nothing else."
   }
 
   assert {
-    condition = jsondecode(aws_iam_role.api["production"].assume_role_policy).Statement == [{
+    condition = alltrue([for role in aws_iam_role.api : jsondecode(role.assume_role_policy).Statement == [{
       Effect    = "Allow"
       Action    = "sts:AssumeRole"
       Principal = { Service = "ecs-tasks.amazonaws.com" }
@@ -187,7 +198,7 @@ run "the_api_may_read_one_password_only" {
         StringEquals = { "aws:SourceAccount" = "000000000000" }
         ArnLike      = { "aws:SourceArn" = "arn:aws:ecs:us-east-1:000000000000:*" }
       }
-    }]
+    }]])
     error_message = "Only the containers of this account may use the role."
   }
 }

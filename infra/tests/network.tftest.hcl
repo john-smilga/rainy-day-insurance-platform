@@ -69,7 +69,7 @@ mock_provider "aws" {
 }
 
 variables {
-  api_task_definition = "rainy-day-api:1"
+  api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
 run "only_the_load_balancer_reaches_the_container" {

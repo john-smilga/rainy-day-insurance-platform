@@ -120,13 +120,16 @@ resource "aws_ecs_task_definition" "api" {
     readonlyRootFilesystem = true
 
     # None of these is secret. The API reads the password itself, see the role above.
-    environment = [
+    environment = concat([
       { name = "PORT", value = tostring(local.api_port) },
       { name = "DATABASE_HOST", value = aws_db_instance.main[each.key].address },
       { name = "DATABASE_NAME", value = aws_db_instance.main[each.key].db_name },
       { name = "DATABASE_USER", value = aws_db_instance.main[each.key].username },
       { name = "DATABASE_SECRET_ARN", value = aws_db_instance.main[each.key].master_user_secret[0].secret_arn },
-    ]
+      ], [
+      # The API names a copy in its answers.
+      for name in [each.key] : { name = "ENVIRONMENT_NAME", value = name } if contains(keys(local.copies), name)
+    ])
     portMappings = [{ containerPort = local.api_port, hostPort = local.api_port, protocol = "tcp" }]
 
     # ECS ignores the HEALTHCHECK in the Dockerfile, so the same check is repeated here.
@@ -170,6 +173,9 @@ resource "aws_ecs_service" "api" {
   propagate_tags   = "SERVICE"
   desired_count    = 1
 
+  # ECS passes it on to the containers. The release roles tell the environments apart by it.
+  tags = { for name in [each.key] : "Environment" => name if contains(keys(local.copies), name) }
+
   # A new service counts as created only when its version runs.
   wait_for_steady_state             = true
   health_check_grace_period_seconds = 30
@@ -197,13 +203,13 @@ resource "aws_ecs_service" "api" {
 
     precondition {
       condition     = try(data.aws_ecs_task_definition.first[each.key].status, "ACTIVE") == "ACTIVE"
-      error_message = "The version in api_task_definition is not active on AWS."
+      error_message = "The version in api_task_definitions is not active on AWS."
     }
 
     # Holds in the plan too, so a service is never replaced without a version to start.
     postcondition {
       condition     = can(regex("(^|:task-definition/)${each.value.api_name}:[1-9][0-9]*$", self.task_definition))
-      error_message = "A new service needs a version: set api_task_definition, such as ${each.value.api_name}:12."
+      error_message = "A new service needs a version: set api_task_definitions, such as ${each.value.api_name}:12."
     }
   }
 
@@ -211,6 +217,7 @@ resource "aws_ecs_service" "api" {
     aws_iam_role_policy.api,
     aws_iam_role_policy.execution,
     aws_lb_listener.https,
+    aws_lb_listener_rule.api,
     aws_route.nat,
     aws_route_table_association.private,
     aws_route_table_association.private_b,

@@ -1,0 +1,160 @@
+// Checks of a running site, through its public addresses only. The messages never contain anything the site returned.
+
+import { ENVIRONMENTS } from "./environments.mjs";
+import { commitOfPage } from "./web.mjs";
+
+const TIMEOUT_MS = 10_000;
+const ATTEMPTS = 6;
+const PAUSE_MS = 5_000;
+
+const SECURITY_HEADERS = {
+  "strict-transport-security": /^max-age=[1-9][0-9]{6,}/,
+  "x-content-type-options": /^nosniff$/,
+  "x-frame-options": /^SAMEORIGIN$/,
+  "referrer-policy": /^strict-origin-when-cross-origin$/,
+};
+
+/** Only made of words from this file, so it may appear in a public log. */
+class SiteError extends Error {}
+
+function ensure(condition, message) {
+  if (!condition) throw new SiteError(message);
+}
+
+const typeOf = (response) => (response.headers.get("content-type") ?? "").split(";")[0];
+
+/** The value of an attribute, in any of the ways HTML allows to write it. */
+function attribute(tag, name) {
+  const [, double, single, bare] = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag) ?? [];
+  return double ?? single ?? bare;
+}
+
+const tagsOf = (page, name) => page.match(new RegExp(`<${name}\\b[^>]*>`, "gi")) ?? [];
+
+/** Every script and style that a page loads, by address. A script written into the page has none. */
+function loadedBy(page) {
+  const links = tagsOf(page, "link").map((tag) => ({
+    kinds: (attribute(tag, "rel") ?? "").toLowerCase().split(/\s+/),
+    address: attribute(tag, "href"),
+  }));
+  const linked = (kind) => links.filter(({ kinds }) => kinds.includes(kind)).map(({ address }) => address);
+  return {
+    scripts: tagsOf(page, "script").map((tag) => attribute(tag, "src")),
+    // Fetched early for the scripts, but they start nothing themselves.
+    preloads: linked("modulepreload"),
+    styles: linked("stylesheet"),
+  };
+}
+
+// The only file the page may load from another site. It is not requested here, so a release does not depend on it.
+const FONT = "https://rsms.me/inter/inter.css";
+
+const isOwn = (address) => /^\/assets\/[A-Za-z0-9._-]+$/.test(address ?? "");
+
+/** Every check of one site, each with a name and a function that fails with a short message. */
+export function siteChecks(environmentName, io, { commit } = {}) {
+  const { site, api } = ENVIRONMENTS[environmentName];
+  const isStaging = environmentName === "staging";
+
+  const get = async (url, what) => {
+    let response;
+    try {
+      response = await io.fetch(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      return { status: response.status, headers: response.headers, type: typeOf(response), text: await response.text() };
+    } catch {
+      throw new SiteError(`${what} gives no answer.`);
+    }
+  };
+
+  const getPage = async () => {
+    const page = await get(`${site}/`, "The page");
+    ensure(page.status === 200 && page.type === "text/html", "The page does not load.");
+    return page;
+  };
+
+  /** Whether the answer asks search engines to stay away. */
+  const isHidden = ({ headers }) => /\bnoindex\b/.test(headers.get("x-robots-tag") ?? "");
+
+  const checkHeaders = (answer, what) => {
+    for (const [name, expected] of Object.entries(SECURITY_HEADERS)) {
+      ensure(expected.test(answer.headers.get(name) ?? ""), `${what} has no right header ${name}.`);
+    }
+    ensure(isHidden(answer) === isStaging, `${what} is wrong about search engines.`);
+  };
+
+  const checkApi = async (path, isExpected) => {
+    for (const [base, what] of [[site, "through the site"], [api, "through its own address"]]) {
+      const answer = await get(`${base}${path}`, `${path} ${what}`);
+      let body;
+      try {
+        body = JSON.parse(answer.text);
+      } catch {
+        // Not JSON, which the next check refuses.
+      }
+      ensure(answer.status === 200 && isExpected(body, answer.headers), `${path} ${what} does not give the expected answer.`);
+      ensure(
+        answer.headers.get("x-environment") === (isStaging ? "staging" : null),
+        `${path} ${what} comes from the API of another environment.`,
+      );
+      // CloudFront adds it, so the API's own address does not have it.
+      if (base === site) ensure(isHidden(answer) === isStaging, `${path} ${what} is wrong about search engines.`);
+    }
+  };
+
+  const checks = {
+    "the page loads with its own scripts and styles": async () => {
+      const { scripts, preloads, styles } = loadedBy((await getPage()).text);
+      const ownStyles = styles.filter((address) => address !== FONT);
+      ensure(scripts.length > 0 && scripts.every(isOwn), "The page has no script, or one from elsewhere.");
+      ensure(preloads.every(isOwn), "The page loads a module from elsewhere.");
+      ensure(ownStyles.length > 0 && ownStyles.every(isOwn), "The page has no style of its own, or one from elsewhere.");
+      for (const [address, type] of [...[...scripts, ...preloads].map((item) => [item, "text/javascript"]), ...ownStyles.map((item) => [item, "text/css"])]) {
+        const file = await get(`${site}${address}`, "A file of the page");
+        ensure(file.status === 200 && file.type === type, "A file of the page does not load with the right type.");
+        checkHeaders(file, "A file of the page");
+      }
+    },
+    "every page address gives the app, a missing file does not": async () => {
+      const { text } = await getPage();
+      const other = await get(`${site}/made-up/page`, "Another page address");
+      ensure(other.status === 200 && other.text === text, "Another page address does not give the app.");
+      ensure((await get(`${site}/made-up.png`, "A missing file")).status >= 400, "A missing file does not give an error.");
+    },
+    "the API is healthy": () => checkApi("/health", (body) => body?.status === "ok" && body.service === "api"),
+    "the API reaches its database": () => checkApi(
+        "/api/health/database",
+        (body, headers) => JSON.stringify(body) === '{"status":"ok"}' && headers.get("cache-control") === "no-store",
+      ),
+    "the headers of the page are right": async () => checkHeaders(await getPage(), "The page"),
+    "HTTP leads to HTTPS": async () => {
+      const answer = await get(`${site.replace("https:", "http:")}/`, "The address without HTTPS");
+      const leadsThere = [301, 308].includes(answer.status) && answer.headers.get("location") === `${site}/`;
+      ensure(leadsThere, "The address without HTTPS does not lead to the one with it.");
+    },
+  };
+  if (commit) {
+    checks["the page is the expected version"] = async () => {
+      const { text } = await getPage();
+      let found;
+      try {
+        found = commitOfPage(text);
+      } catch {
+        // An unclear mark is as wrong as another commit.
+      }
+      ensure(found === commit, "The page is not the expected version.");
+    };
+  }
+
+  // Right after a release a check may need a moment.
+  const patiently = (check) => async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await check();
+      } catch (error) {
+        if (attempt >= ATTEMPTS) throw error instanceof SiteError ? error : new SiteError("The check itself failed.");
+        await io.sleep(PAUSE_MS);
+      }
+    }
+  };
+  return Object.entries(checks).map(([name, check]) => ({ name, run: patiently(check) }));
+}

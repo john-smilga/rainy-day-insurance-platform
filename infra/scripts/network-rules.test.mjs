@@ -48,3 +48,14 @@ test("sees rules and routes inside another resource", () => {
     for (const text of [`  ${kind} {`, `  ${kind} = [`, `  dynamic "${kind}" {`]) assert.match(text, INLINE_RULE);
   }
 });
+
+// Without this order a request for staging could reach production, through the load balancer's default.
+test("the name of a copy becomes public only after the load balancer knows where to send it", () => {
+  const dependenciesOf = (type, name) => {
+    const [block] = new RegExp(`^resource "${type}" "${name}" \\{[\\s\\S]*?^\\}`, "m").exec(terraform);
+    return /^ {2}depends_on = \[([^\]]*)\]/m.exec(block)[1].split(",").map((item) => item.trim());
+  };
+  assert.ok(dependenciesOf("aws_lb_listener_certificate", "api").includes("aws_lb_listener_rule.api"));
+  assert.ok(dependenciesOf("aws_route53_record", "api").includes("aws_lb_listener_certificate.api"));
+  assert.ok(dependenciesOf("aws_ecs_service", "api").includes("aws_lb_listener_rule.api"));
+});

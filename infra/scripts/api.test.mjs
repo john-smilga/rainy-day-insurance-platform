@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { release, rollback, versionFrom } from "./api.mjs";
+import { release as releaseTo, rollback, versionFrom as versionOf } from "./api.mjs";
 
 const REPO = "registry.example.com/rainy-day-api";
 const NEW = "bbbbbbbbbbbb";
@@ -8,23 +8,38 @@ const OLD = "aaaaaaaaaaaa";
 const ARN = "arn:aws:ecs:us-east-1:000000000000:task-definition";
 const TAGS = [{ key: "Project", value: "rainy-day-insurance-platform" }];
 
+/** The full id of a made-up commit. */
+const full = (short) => short.padEnd(40, "0");
+/** Git with this commit checked out on main. */
+const on = (short) => (args) => (args.includes("--abbrev-ref") ? "main" : full(short));
+
+const SERVICES = { production: "rainy-day-api", staging: "rainy-day-api-staging" };
+const versionFrom = (definition, image, family = SERVICES.production) => versionOf(definition, image, family);
+
+/** A release the way a person starts it on a computer, or GitHub when the test says so. */
+const release = (io, options = {}) =>
+  releaseTo(io, io.environment, {
+    withoutStaging: io.environment === "production" && !io.onGitHub && !options.firstSetup,
+    ...options,
+  });
+
 const ENVIRONMENT = [
   { name: "PORT", value: "4000" },
   { name: "DATABASE_HOST", value: "database.example.com" },
   { name: "DATABASE_SECRET_ARN", value: "made-up-secret-arn" },
 ];
 
-const template = (changes = {}) => ({
-  taskDefinitionArn: `${ARN}/rainy-day-api-template:3`,
-  family: "rainy-day-api-template",
+const template = (changes = {}, service = SERVICES.production) => ({
+  taskDefinitionArn: `${ARN}/${service}-template:3`,
+  family: `${service}-template`,
   revision: 3,
   status: "ACTIVE",
   requiresAttributes: [{ name: "made-up" }],
   compatibilities: ["EC2", "FARGATE"],
   registeredAt: "2026-01-01",
   registeredBy: "someone",
-  executionRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-execution",
-  taskRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-task",
+  executionRoleArn: `arn:aws:iam::000000000000:role/${service}-execution`,
+  taskRoleArn: `arn:aws:iam::000000000000:role/${service}-task`,
   requiresCompatibilities: ["FARGATE"],
   cpu: "256",
   memory: "512",
@@ -32,18 +47,18 @@ const template = (changes = {}) => ({
   ...changes,
 });
 
-const container = (revision, tag, healthStatus = "HEALTHY") => ({
+const container = (revision, tag, healthStatus = "HEALTHY", service = SERVICES.production) => ({
   taskArn: `task-${revision}`,
-  taskDefinitionArn: `${ARN}/rainy-day-api:${revision}`,
+  taskDefinitionArn: `${ARN}/${service}:${revision}`,
   lastStatus: "RUNNING",
   healthStatus,
   containers: [{ name: "api", image: `${REPO}:${tag}`, healthStatus }],
 });
 
-const deployment = (revision, rolloutState = "COMPLETED", status = "PRIMARY", id = `deployment-${revision}`) => ({
+const deployment = (revision, rolloutState = "COMPLETED", status = "PRIMARY", id = `deployment-${revision}`, service = SERVICES.production) => ({
   id,
   status,
-  taskDefinition: `${ARN}/rainy-day-api:${revision}`,
+  taskDefinition: `${ARN}/${service}:${revision}`,
   rolloutState,
 });
 
@@ -54,30 +69,41 @@ const wordsAfter = (args, flag) => {
   return end < 0 ? rest : rest.slice(0, end);
 };
 
-/** A made-up AWS with version 5 running the old image, and fake programs around it. */
-function fakeIo(answers = {}) {
+/**
+ * A made-up AWS with version 5 running the old image, and fake programs around it. Production finds the new image
+ * uploaded, because staging did that.
+ */
+function fakeIo(answers = {}, environment = "production") {
+  const service = SERVICES[environment];
   const io = {
     calls: [],
     lines: [],
     clock: 0,
+    environment,
     onGitHub: false,
-    images: new Set([OLD]),
+    attempt: "1",
+    staging: { commit: full(NEW), attempt: "1", template: "3" },
+    handedOver: undefined,
+    handOver: (values) => {
+      io.handedOver = values;
+    },
+    images: new Set(environment === "production" ? [OLD, NEW] : [OLD]),
     tags: TAGS,
-    template: template(),
-    versions: { 5: { ...versionFrom({ ...template(), tags: TAGS }, `${REPO}:${OLD}`), revision: 5, status: "ACTIVE" } },
-    service: { status: "ACTIVE", taskDefinition: `${ARN}/rainy-day-api:5`, deployments: [deployment(5)] },
-    tasks: [container(5, OLD)],
+    template: template({}, service),
+    versions: { 5: { ...versionFrom({ ...template({}, service), tags: TAGS }, `${REPO}:${OLD}`, service), revision: 5, status: "ACTIVE" } },
+    service: { status: "ACTIVE", taskDefinition: `${ARN}/${service}:5`, deployments: [deployment(5, "COMPLETED", "PRIMARY", "deployment-5", service)] },
+    tasks: [container(5, OLD, "HEALTHY", service)],
     /** Every successful deployment, oldest first, with the number of containers that ran when it finished. */
     history: [{ number: 5, containers: 1 }],
     pageSize: 100,
     /** What ECS does after an update. By default the new version takes over at once. */
     onUpdate(revision) {
       // Every deployment has its own id, also when a version comes back.
-      const primary = deployment(revision, "COMPLETED", "PRIMARY", `deployment-${revision}-${io.history.length}`);
+      const primary = deployment(revision, "COMPLETED", "PRIMARY", `deployment-${revision}-${io.history.length}`, service);
       io.latest = primary;
       io.service = { ...io.service, taskDefinition: primary.taskDefinition, deployments: [primary] };
       const image = io.versions[revision]?.containerDefinitions[0].image ?? NEW;
-      io.tasks = [container(revision, image.split(":").at(-1))];
+      io.tasks = [container(revision, image.split(":").at(-1), "HEALTHY", service)];
       io.history.push({ number: Number(revision), containers: 1 });
     },
     run(program, args, options = {}) {
@@ -86,7 +112,9 @@ function fakeIo(answers = {}) {
       const after = (flag) => args[args.indexOf(flag) + 1];
       const defaults = {
         "git status": () => "",
-        "git rev-parse": () => NEW,
+        "git rev-parse": on(NEW),
+        "git ls-remote": () => `${io.run("git", ["rev-parse", "HEAD"])}\trefs/heads/main`,
+        "git merge-base": () => "",
         "docker build": () => "",
         "docker login": () => "",
         "docker push": () => {
@@ -104,6 +132,8 @@ function fakeIo(answers = {}) {
           const name = after("--task-definition");
           // AWS gives the tags only when asked.
           const tags = args.includes("TAGS") ? { tags: io.tags } : {};
+          // Staging asks for the number of production's template too.
+          if (name === "rainy-day-api-template" && environment === "staging") return { taskDefinition: template(), ...tags };
           if (name === io.template.family) return { taskDefinition: io.template, ...tags };
           const version = io.versions[name.split(":").at(-1)];
           if (!version) {
@@ -114,14 +144,14 @@ function fakeIo(answers = {}) {
         "ecs register-task-definition": () => {
           const revision = Math.max(...Object.keys(io.versions).map(Number)) + 1;
           io.versions[revision] = JSON.parse(after("--cli-input-json"));
-          return { taskDefinition: { taskDefinitionArn: `${ARN}/rainy-day-api:${revision}` } };
+          return { taskDefinition: { taskDefinitionArn: `${ARN}/${service}:${revision}` } };
         },
         "ecs update-service": () => {
           const revision = after("--task-definition").split(":").at(-1);
           io.onUpdate(revision);
           // The answer names the new deployment at once, even when the service does not show it yet.
           const id = io.latest?.taskDefinition.endsWith(`:${revision}`) ? io.latest.id : undefined;
-          return { service: { deployments: [deployment(revision, "IN_PROGRESS", "PRIMARY", id)] } };
+          return { service: { deployments: [deployment(revision, "IN_PROGRESS", "PRIMARY", id, service)] } };
         },
         "ecs list-service-deployments": () => {
           assert.equal(after("--status"), "SUCCESSFUL");
@@ -187,7 +217,7 @@ const changedNothing = (io) => {
 };
 
 test("a release uploads, registers, updates and checks, in this order", async () => {
-  const io = fakeIo();
+  const io = fakeIo({}, "staging");
   const addresses = [];
   const answer = io.fetch;
   io.fetch = (url, options) => {
@@ -199,8 +229,8 @@ test("a release uploads, registers, updates and checks, in this order", async ()
   const steps = io.calls.map((call) => call.args.find((word) => ["push", "register-task-definition", "update-service", "list-tasks"].includes(word)));
   assert.deepEqual(steps.filter(Boolean), ["push", "register-task-definition", "update-service", "list-tasks"]);
   assert.ok(ran(io, "docker", "build")[0].args.includes("linux/arm64"));
-  assert.deepEqual(addresses, ["https://rainydayplatform.com/health", "https://api.rainydayplatform.com/health"]);
-  assert.match(output(io), new RegExp(`live: rainy-day-api:6 with image ${NEW}`));
+  assert.deepEqual(addresses, ["https://staging.rainydayplatform.com/health", "https://api-staging.rainydayplatform.com/health"]);
+  assert.match(output(io), new RegExp(`live on staging: rainy-day-api-staging:6 with image ${NEW}`));
 });
 
 test("a version is the template with another family and image, without what AWS added", async () => {
@@ -219,14 +249,19 @@ test("a version is the template with another family and image, without what AWS 
 });
 
 test("the update names only the version, so nothing else about the service can change", async () => {
-  const io = fakeIo();
-  await release(io);
-  const flags = ran(io, "aws", "update-service")[0].args.filter((word) => word.startsWith("--"));
-  assert.deepEqual(flags, ["--cluster", "--service", "--task-definition", "--region", "--output", "--no-cli-pager"]);
+  for (const environment of ["staging", "production"]) {
+    const io = fakeIo({}, environment);
+    await release(io);
+    const [{ args }, ...others] = ran(io, "aws", "update-service");
+    assert.equal(others.length, 0);
+    const flags = args.filter((word) => word.startsWith("--"));
+    assert.deepEqual(flags, ["--cluster", "--service", "--task-definition", "--region", "--output", "--no-cli-pager"]);
+    assert.equal(args[args.indexOf("--service") + 1], SERVICES[environment]);
+  }
 });
 
 test("the registry password goes over standard input only", async () => {
-  const io = fakeIo();
+  const io = fakeIo({}, "staging");
   await release(io);
   assert.equal(ran(io, "docker", "login")[0].options.input, "made-up-password");
   assert.ok(io.calls.every((call) => !call.args.includes("made-up-password")));
@@ -240,22 +275,22 @@ test("refuses uncommitted changes", async () => {
 });
 
 test("an image that exists is not built again", async () => {
-  const io = fakeIo();
+  const io = fakeIo({}, "staging");
   io.images.add(NEW);
   await release(io);
   assert.equal(ran(io, "docker", "build").length, 0);
-  assert.match(output(io), /live: rainy-day-api:6/);
+  assert.match(output(io), /live on staging: rainy-day-api-staging:6/);
 });
 
 test("a version that already runs is only checked", async () => {
-  const io = fakeIo({ "git rev-parse": () => OLD });
+  const io = fakeIo({ "git rev-parse": on(OLD) });
   await release(io);
   changedNothing(io);
   assert.match(output(io), /rainy-day-api:5 with image aaaaaaaaaaaa already runs/);
 });
 
 test("the same image is released again when the template changed", async () => {
-  const io = fakeIo({ "git rev-parse": () => OLD });
+  const io = fakeIo({ "git rev-parse": on(OLD) });
   io.template = template({ memory: "1024" });
   io.onUpdate = (revision) => {
     io.service = { ...io.service, deployments: [deployment(revision)] };
@@ -263,7 +298,7 @@ test("the same image is released again when the template changed", async () => {
   };
   await release(io);
   assert.equal(io.versions[6].memory, "1024");
-  assert.match(output(io), /live: rainy-day-api:6/);
+  assert.match(output(io), /live on production: rainy-day-api:6/);
 });
 
 for (const [name, change] of [
@@ -324,16 +359,16 @@ test("registers nothing when someone else released during the build", async () =
       io.onUpdate(9);
       return "";
     },
-  });
+  }, "staging");
   await assert.rejects(release(io), /someone else released/);
-  assert.match(output(io), /Running now: rainy-day-api:9/);
+  assert.match(output(io), /Running now: rainy-day-api-staging:9/);
   assert.equal(ran(io, "aws", "register-task-definition").length, 0);
 });
 
 test("a failed upload registers nothing", async () => {
-  const io = fakeIo({ "docker push": fails("docker push failed") });
+  const io = fakeIo({ "docker push": fails("docker push failed") }, "staging");
   await assert.rejects(release(io), /docker push failed/);
-  assert.match(output(io), /Running now: rainy-day-api:5 \(image a+, healthy\)/);
+  assert.match(output(io), /Running now: rainy-day-api-staging:5 \(image a+, healthy\)/);
   assert.equal(ran(io, "aws", "register-task-definition").length, 0);
 });
 
@@ -372,7 +407,7 @@ test("a deployment that ECS does not show at once is waited for", async () => {
     };
   };
   await release(io);
-  assert.match(output(io), /live: rainy-day-api:6/);
+  assert.match(output(io), /live on production: rainy-day-api:6/);
 });
 
 test("a container that ends while it is looked up is asked about again", async () => {
@@ -384,12 +419,12 @@ test("a container that ends while it is looked up is asked about again", async (
     },
   });
   await release(io);
-  assert.match(output(io), /live: rainy-day-api:6/);
+  assert.match(output(io), /live on production: rainy-day-api:6/);
 });
 
 test("an incomplete answer about the containers never counts as nothing running", async () => {
   const missing = () => ({ tasks: [], failures: [{ reason: "MISSING" }] });
-  const io = fakeIo({ "docker push": fails("docker push failed"), "ecs describe-tasks": missing });
+  const io = fakeIo({ "docker push": fails("docker push failed"), "ecs describe-tasks": missing }, "staging");
   await assert.rejects(release(io), /docker push failed/);
   assert.match(output(io), /running version is unknown/);
 
@@ -400,11 +435,11 @@ test("an incomplete answer about the containers never counts as nothing running"
 });
 
 test("after a failed release the next one compares with the version that runs", async () => {
-  const io = fakeIo({ "git rev-parse": () => OLD });
+  const io = fakeIo({ "git rev-parse": on(OLD) });
   io.versions[6] = { ...io.versions[5], memory: "1" };
   await release(io);
   changedNothing(io);
-  assert.match(output(io), /live: rainy-day-api:5/);
+  assert.match(output(io), /live on production: rainy-day-api:5/);
 });
 
 test("a deployment that never ends says what runs and that ECS may go on", async () => {
@@ -466,14 +501,29 @@ for (const [name, answer] of [
 ]) {
   test(`the first setup works without a ${name} and names the version for Terraform`, async () => {
     const io = fakeIo({ "ecs describe-services": answer });
+    io.images.delete(NEW);
     await assert.rejects(release(io, { firstSetup: true }), /--empty-account/);
     changedNothing(io);
     await release(io, { firstSetup: true, emptyAccount: true });
     assert.equal(ran(io, "docker", "push").length, 1);
     assert.equal(ran(io, "aws", "update-service").length, 0);
-    assert.match(output(io), /-var api_task_definition=rainy-day-api:6/);
+    assert.match(output(io), /-var 'api_task_definitions=\{ production = "rainy-day-api:6" \}'/);
   });
 }
+
+test("the first setup of production takes only the newest main, the one of staging any commit", async () => {
+  const branch = { "git rev-parse": (args) => (args.includes("--abbrev-ref") ? "feature/made-up" : full(NEW)) };
+  for (const answers of [branch, { "git ls-remote": () => `${full(OLD)}\trefs/heads/main` }]) {
+    const production = fakeIo(answers);
+    production.service = undefined;
+    await assert.rejects(release(production, { firstSetup: true, emptyAccount: true }), /only main|not the newest main/);
+    changedNothing(production);
+  }
+  const staging = fakeIo(branch, "staging");
+  staging.service = undefined;
+  await release(staging, { firstSetup: true, emptyAccount: true });
+  assert.match(output(staging), /staging = "rainy-day-api-staging:6"/);
+});
 
 test("the first setup can prepare a fix after the first deployment failed", async () => {
   const io = fakeIo();
@@ -598,7 +648,7 @@ test("a paused merge builds and registers nothing", async () => {
 });
 
 test("a release by hand ends the pause even when the same version already runs", async () => {
-  const io = withVersions([7, 8, 7], { "git rev-parse": () => tagFor(7) });
+  const io = withVersions([7, 8, 7], { "git rev-parse": on(tagFor(7)) });
   await releaseNext(io, { byMerge: false });
   assert.equal(runs(io), 9);
 });
@@ -622,7 +672,7 @@ test("a version that ECS took back, or that never had a container, does not paus
   const io = withVersions([7]);
   io.history.push({ number: 8, containers: 0 });
   await releaseNext(io, { byMerge: true });
-  assert.match(output(io), /The API is live/);
+  assert.match(output(io), /The API is live on production/);
 });
 
 test("a merge does not release when the newest deployment failed, a person can", async () => {
@@ -632,7 +682,7 @@ test("a merge does not release when the newest deployment failed, a person can",
   changedNothing(io);
   assert.match(output(io), /unknown whether automatic releases are paused/);
   await releaseNext(io, { byMerge: false });
-  assert.match(output(io), /The API is live/);
+  assert.match(output(io), /The API is live on production/);
 });
 
 test("a service that changes while a release registers is left alone", async () => {
@@ -649,10 +699,10 @@ test("a service that changes while a release registers is left alone", async () 
 
 test("a service that went away and came back during the build is noticed", async () => {
   const io = withVersions([7, 8], {
-    "docker build": () => {
+    "ecr describe-images": () => {
       io.onUpdate(7);
       io.onUpdate(8);
-      return "";
+      return { imageDetails: [{ imageTags: [NEW] }] };
     },
   });
   await assert.rejects(release(io), /someone else released/);
@@ -874,4 +924,181 @@ test("an unexpected image address is never printed", async () => {
   await assert.rejects(rollback(io, { from: 7, to: 6 }));
   assert.match(output(io), /image unknown/);
   assert.doesNotMatch(output(io), /private\.example|made-up-private/);
+});
+
+/** Production on GitHub, after staging has passed on what it tested. */
+function afterApproval(answers = {}) {
+  const io = fakeIo(answers);
+  io.onGitHub = true;
+  return io;
+}
+
+/** Git that knows only these pairs of an older and a newer commit. */
+const history = (...pairs) => (args) => {
+  const [, , older, newer] = args;
+  if (older === newer.slice(0, older.length) || pairs.some(([a, b]) => older === a && newer === full(b))) return "";
+  throw new Error("git merge-base failed.");
+};
+
+test("production starts the image that staging tested and never builds one", async () => {
+  const io = afterApproval();
+  await release(io);
+  assert.equal(io.calls.filter((call) => call.program === "docker").length, 0);
+  assert.equal(ran(io, "aws", "get-login-password").length, 0);
+  assert.match(output(io), /live on production: rainy-day-api:6 with image b+/);
+
+  for (const missing of [afterApproval(), fakeIo()]) {
+    missing.images.delete(NEW);
+    await assert.rejects(release(missing), /not uploaded. Release this commit to staging first/);
+    changedNothing(missing);
+    assert.equal(ran(missing, "docker", "build").length, 0);
+  }
+});
+
+for (const [name, change, message] of [
+  ["another commit", (io) => (io.staging.commit = full(OLD)), /not the commit that staging tested/],
+  ["no commit", (io) => (io.staging.commit = undefined), /not the commit that staging tested/],
+  ["an earlier attempt", (io) => (io.attempt = "2"), /Start a new run/],
+  ["no attempt", (io) => (io.staging.attempt = io.attempt = undefined), /Start a new run/],
+  ["another template", (io) => (io.staging.template = "2"), /template of production changed/],
+  ["no template", (io) => (io.staging.template = undefined), /template of production changed/],
+]) {
+  test(`production on GitHub refuses ${name}`, async () => {
+    const io = afterApproval();
+    change(io);
+    await assert.rejects(release(io), message);
+    changedNothing(io);
+  });
+}
+
+test("a retry of production alone after a rollback stops, a new run by hand goes on", async () => {
+  const io = withVersions([7, 8, 7]);
+  io.onGitHub = true;
+  io.attempt = "2";
+  await assert.rejects(releaseNext(io, { byMerge: false }), /Start a new run/);
+  assert.equal(runs(io), 7);
+  io.staging.attempt = "2";
+  await releaseNext(io, { byMerge: false });
+  assert.equal(runs(io), 9);
+});
+
+test("production never replaces newer code with older or unrelated code", async () => {
+  const io = afterApproval({ "git merge-base": history([NEW, OLD]) });
+  await assert.rejects(release(io), /b+ does not contain the live commit a+/);
+  changedNothing(io);
+
+  const newer = afterApproval({ "git merge-base": history([OLD, NEW]) });
+  await release(newer);
+  assert.equal(runs(newer), 6);
+  await release(newer);
+  assert.equal(runs(newer), 6);
+});
+
+test("of two releases that start from the same version, the older one stops", async () => {
+  // Both were approved. The newer one finished while the older one waited.
+  const older = afterApproval({ "git rev-parse": on(OLD), "git merge-base": history([OLD, NEW]) });
+  older.staging.commit = full(OLD);
+  older.versions[6] = versionFrom({ ...template(), tags: TAGS }, `${REPO}:${NEW}`);
+  older.onUpdate(6);
+  await assert.rejects(release(older), /does not contain/);
+  assert.equal(runs(older), 6);
+  changedNothing(older);
+});
+
+test("after a failed deployment the containers say which commit is live", async () => {
+  for (const [pairs, expected] of [[[[OLD, NEW]], 6], [[], 5]]) {
+    const io = afterApproval({ "git merge-base": history(...pairs) });
+    io.service.deployments = [deployment(9, "FAILED"), deployment(5, "COMPLETED", "ACTIVE")];
+    const result = release(io);
+    await (expected === 6 ? result : assert.rejects(result, /does not contain/));
+    assert.equal(runs(io), expected);
+  }
+});
+
+test("when nobody knows what is live, only the newest main goes on, and only by hand", async () => {
+  const unknown = (newest) => {
+    const io = afterApproval({ "git ls-remote": () => `${full(newest)}\trefs/heads/main` });
+    io.service.deployments = [deployment(9, "FAILED")];
+    io.tasks = [];
+    return io;
+  };
+  const old = unknown(OLD);
+  await assert.rejects(release(old), /only the newest main/);
+  changedNothing(old);
+
+  const byMerge = unknown(NEW);
+  byMerge.startedByMerge = true;
+  await assert.rejects(release(byMerge), /by hand/);
+  changedNothing(byMerge);
+
+  await release(unknown(NEW));
+});
+
+test("a person needs --without-staging for production, GitHub refuses it", async () => {
+  const io = fakeIo();
+  await assert.rejects(release(io, { withoutStaging: false }), /released on GitHub, after staging/);
+  changedNothing(io);
+  const github = afterApproval();
+  await assert.rejects(release(github, { withoutStaging: true }), /only on a person's computer/);
+  changedNothing(github);
+});
+
+test("an emergency release takes only the newest main", async () => {
+  const branch = fakeIo({ "git rev-parse": (args) => (args.includes("--abbrev-ref") ? "feature/made-up" : full(NEW)) });
+  await assert.rejects(release(branch), /only main/);
+  changedNothing(branch);
+
+  const behind = fakeIo({ "git ls-remote": () => `${full(OLD)}\trefs/heads/main` });
+  await assert.rejects(release(behind), /not the newest main/);
+  changedNothing(behind);
+
+  const offline = fakeIo({ "git ls-remote": fails("no connection") });
+  await release(offline);
+  assert.match(output(offline), /main that this computer saw last/);
+});
+
+test("staging passes on what production needs, and reads nothing else of production", async () => {
+  const io = fakeIo({}, "staging");
+  io.onGitHub = true;
+  await release(io);
+  assert.deepEqual(io.handedOver, { commit: full(NEW), template: 3 });
+  const ofProduction = io.calls.filter((call) => call.program === "aws" && call.args.some((word) => /^rainy-day-api(?!-staging)(-|:|$)/.test(word)));
+  // The repository of the images has this name too, and is shared.
+  assert.deepEqual(
+    ofProduction.filter((call) => call.args[0] === "ecs").map((call) => call.args.slice(1, 4)),
+    [["describe-task-definition", "--task-definition", "rainy-day-api-template"]],
+  );
+});
+
+test("staging takes any commit and never asks about the pause, also after a failure", async () => {
+  const io = fakeIo({ "git merge-base": fails("must not be asked") }, "staging");
+  io.startedByMerge = true;
+  io.history.push({ number: 9, containers: 1 });
+  await release(io);
+  assert.equal(runs(io), 6);
+
+  const failing = fakeIo({ "docker push": fails("docker push failed") }, "staging");
+  await assert.rejects(release(failing), /push failed/);
+  assert.equal(ran(failing, "aws", "list-service-deployments").length, 0);
+  assert.doesNotMatch(output(failing), /paused/);
+});
+
+test("production never uses a name of staging", async () => {
+  const io = afterApproval();
+  await release(io);
+  await rollback(io);
+  assert.ok(io.calls.every((call) => !call.args.some((word) => word.includes("staging"))));
+});
+
+test("unexpected text in what AWS returns is never printed", async () => {
+  const io = afterApproval({ "ecs update-service": fails("made-up failure") });
+  io.tasks[0].taskDefinitionArn = `${ARN}/made-up-private:1`;
+  const run = io.run;
+  io.run = (program, args, options) => {
+    if (args[1] === "list-tasks") io.service.deployments = [{ ...deployment(5), taskDefinition: "made-up-private", rolloutState: "made-up-private" }];
+    return run(program, args, options);
+  };
+  await assert.rejects(release(io));
+  assert.match(output(io), /Running now: unknown[\s\S]*Newest deployment: unknown, unknown/);
+  assert.doesNotMatch(output(io), /made-up-private/);
 });

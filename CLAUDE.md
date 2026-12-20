@@ -11,7 +11,8 @@ The README describes the project: what it is, how it works, with diagrams, and t
 - `apps/api`: Express 5 server in TypeScript. Port 4000. Uses PostgreSQL: RDS on AWS, Docker on a computer (`compose.yaml`).
 - `apps/web`: React 19 app built with Vite and Tailwind CSS v4. Port 5173. UI components from the Catalyst kit live in `apps/web/src/components`.
 - `packages/eslint-config`: the lint rules for the whole repository.
-- `.github`: the checks GitHub runs on a pull request, the releases of the API and the web app, the rollback of the API, and the rules for `main`.
+- `.github`: the checks GitHub runs on a pull request, the releases of the API and the web app, the rollback of the API, the settings of the environments, and the rules for `main`.
+- `tests`: checks of a running site. The releases run them against staging.
 - `.claude`: agents, skills, hooks and settings for Claude Code.
 - `AGENTS.md`: the rules Codex and every reviewer read.
 - `docs` (not in git): `ROADMAP.md`, plans in `docs/01-plans`, todos in `docs/02-todos`.
@@ -92,8 +93,8 @@ All code here is written for this project. Nothing is copied from another codeba
 ## Deploys
 
 - The API and the web app deploy separately, so they are never swapped at the same moment.
-- Merging into `main` also releases the API or the web app on AWS when the change touches a path listed in `.github/workflows/release-api.yml` or `.github/workflows/release-web.yml`. Shared files such as `pnpm-lock.yaml` release both, at the same time and in either order. Compare the changed files with both lists before asking for a merge, and when one matches, name the release in the question. Never apply Terraform while a release runs.
-- A rollback (`pnpm api:rollback` with versions, or its workflow) changes AWS and needs a yes. Without versions it only reads. After one, automatic API releases are paused, and until the next release by hand every web app change is checked against the API that actually runs.
+- Merging into `main` also releases the API or the web app to staging on AWS when the change touches a path listed in `.github/workflows/release-api.yml` or `.github/workflows/release-web.yml`. Shared files such as `pnpm-lock.yaml` release both, at the same time and in either order. Compare the changed files with both lists before asking for a merge, and when one matches, name the release in the question. Production follows only after an approval on GitHub, which is the user's: never approve a waiting release without a yes for that exact one, and never use `--without-staging` without one. Never apply Terraform while a release runs.
+- A rollback (`pnpm api:rollback` with versions, or its workflow) changes AWS and needs a yes. Without versions it only reads. After one, automatic API releases to production are paused, and until the next release by hand every web app change is checked against the API that actually runs.
 - A change must work in both orders: new API with old web app, and new web app with old API. If either would break, say so plainly before anything is built, and ship it as separate steps: the API serving old and new, then the web app switched over, then the old version removed.
 - Database changes are additive first. A column or table is removed only in a later release, after nothing reads it.
 

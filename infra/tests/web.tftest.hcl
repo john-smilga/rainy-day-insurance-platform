@@ -34,7 +34,7 @@ mock_provider "aws" {
 }
 
 variables {
-  api_task_definition = "rainy-day-api:1"
+  api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
 run "only_this_distribution_reads_the_bucket" {
@@ -131,7 +131,7 @@ run "the_site_is_https_only_on_both_names" {
       aws_cloudfront_distribution.web["production"].aliases == toset(["rainydayplatform.com", "www.rainydayplatform.com"]) &&
       aws_acm_certificate.web["production"].domain_name == "rainydayplatform.com" &&
       aws_acm_certificate.web["production"].subject_alternative_names == toset(["www.rainydayplatform.com"]) &&
-      toset(keys(aws_route53_record.web_certificate)) == toset(["rainydayplatform.com", "www.rainydayplatform.com"])
+      toset(keys(aws_route53_record.web_certificate)) == toset(["rainydayplatform.com", "www.rainydayplatform.com", "staging.rainydayplatform.com"])
     )
     error_message = "The distribution and the certificate cover both names."
   }
@@ -139,8 +139,9 @@ run "the_site_is_https_only_on_both_names" {
   assert {
     condition = toset([for record in aws_route53_record.web : "${record.name} ${record.type}"]) == toset([
       "rainydayplatform.com A", "rainydayplatform.com AAAA", "www.rainydayplatform.com A", "www.rainydayplatform.com AAAA",
+      "staging.rainydayplatform.com A", "staging.rainydayplatform.com AAAA",
     ])
-    error_message = "Both names need an IPv4 and an IPv6 record."
+    error_message = "Every name needs an IPv4 and an IPv6 record."
   }
 }
 

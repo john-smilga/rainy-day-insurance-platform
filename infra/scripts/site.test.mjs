@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ENVIRONMENTS } from "./environments.mjs";
+import { siteChecks } from "./site.mjs";
+
+const COMMIT = "b".repeat(40);
+const PRIVATE = "made-up-private";
+const PAGE = [
+  `<meta name="commit" content="${COMMIT}">`,
+  '<link rel="stylesheet" href="https://rsms.me/inter/inter.css">',
+  '<script type="module" crossorigin src="/assets/index-aaa.js"></script>',
+  '<link rel="modulepreload" crossorigin href="/assets/runtime-ccc.js">',
+  '<link rel="stylesheet" crossorigin href="/assets/index-bbb.css">',
+].join("\n");
+
+const FILE_HEADERS = {
+  "strict-transport-security": "max-age=31536000",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "SAMEORIGIN",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
+
+const html = (body, headers = {}) => ({ status: 200, body, headers: { "content-type": "text/html; charset=utf-8", ...headers } });
+const json = (body, headers = {}) => ({ status: 200, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
+
+/** A made-up site that is right. `change` may replace one answer, by its full address. */
+function fakeSite(environment, change = () => undefined) {
+  const { site, api } = ENVIRONMENTS[environment];
+  const isStaging = environment === "staging";
+  const fileHeaders = { ...FILE_HEADERS, ...(isStaging ? { "x-robots-tag": "noindex, nofollow" } : {}) };
+  const page = html(PAGE, fileHeaders);
+  const label = isStaging ? { "x-environment": "staging" } : {};
+  const answers = {
+    [`${site}/`]: page,
+    [`${site}/made-up/page`]: page,
+    [`${site}/made-up.png`]: { status: 403, body: PRIVATE },
+    [`${site}/assets/index-aaa.js`]: { status: 200, body: "start()", headers: { ...fileHeaders, "content-type": "text/javascript" } },
+    [`${site}/assets/runtime-ccc.js`]: { status: 200, body: "runtime()", headers: { ...fileHeaders, "content-type": "text/javascript" } },
+    [`${site}/assets/index-bbb.css`]: { status: 200, body: "p{}", headers: { ...fileHeaders, "content-type": "text/css" } },
+    [`${site.replace("https", "http")}/`]: { status: 301, headers: { location: `${site}/` } },
+  };
+  for (const base of [site, api]) {
+    const headers = { ...label, ...(isStaging && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
+    answers[`${base}/health`] = json({ status: "ok", service: "api" }, headers);
+    answers[`${base}/api/health/database`] = json({ status: "ok" }, { ...headers, "cache-control": "no-store" });
+  }
+  const io = {
+    asked: new Set(),
+    slept: 0,
+    sleep: async (ms) => {
+      io.slept += ms;
+    },
+    async fetch(url, { redirect }) {
+      assert.equal(redirect, "manual");
+      io.asked.add(url);
+      const answer = change(url, io) ?? answers[url];
+      assert.ok(answer, `unexpected address: ${url}`);
+      if (answer instanceof Error) throw answer;
+      return new Response(answer.body, { status: answer.status, headers: answer.headers });
+    },
+  };
+  return io;
+}
+
+/** The messages of the checks that fail. */
+async function failures(environment, change, options) {
+  const messages = [];
+  const io = fakeSite(environment, change);
+  for (const { run } of siteChecks(environment, io, options)) {
+    try {
+      await run();
+    } catch (error) {
+      messages.push(error.message);
+      assert.ok(!error.stack.includes(PRIVATE));
+    }
+  }
+  return messages;
+}
+
+for (const environment of ["staging", "production"]) {
+  test(`a right ${environment} passes, and only its own addresses are asked`, async () => {
+    const io = fakeSite(environment);
+    for (const { run } of siteChecks(environment, io, { commit: COMMIT })) await run();
+    assert.equal(io.slept, 0);
+    const hosts = new Set([...io.asked].map((url) => new URL(url).host));
+    const { site, api } = ENVIRONMENTS[environment];
+    assert.deepEqual([...hosts].sort(), [new URL(site).host, new URL(api).host].sort());
+  });
+}
+
+const { site: SITE, api: API } = ENVIRONMENTS.staging;
+const at = (address, answer) => (url) => (url === address ? answer : undefined);
+const pageWith = (text) => at(`${SITE}/`, html(text, { ...FILE_HEADERS, "x-robots-tag": "noindex" }));
+
+for (const [name, change, message] of [
+  ["a page with an error", at(`${SITE}/`, { status: 503, body: PRIVATE }), /page does not load/],
+  ["no answer", at(`${SITE}/`, new Error(PRIVATE)), /page gives no answer/],
+  ["a script of another site", pageWith(PAGE.replace("/assets/index-aaa.js", `https://${PRIVATE}.example.com/a.js`)), /script, or one from elsewhere/],
+  ["a script of another host without a scheme", pageWith(PAGE.replace("/assets/index-aaa.js", "//other.example.com/a.js")), /script, or one from elsewhere/],
+  ["no style of its own", pageWith(PAGE.replace("/assets/index-bbb.css", "https://other.example.com/b.css")), /no style of its own, or one from elsewhere/],
+  ["a script with the wrong type", at(`${SITE}/assets/index-aaa.js`, html(PRIVATE)), /right type/],
+  ["a script that leads elsewhere", at(`${SITE}/assets/index-aaa.js`, { status: 302, headers: { location: "https://other.example.com" } }), /right type/],
+  ["a page address that gives something else", at(`${SITE}/made-up/page`, html(PRIVATE)), /does not give the app/],
+  ["a missing file that gives the app", at(`${SITE}/made-up.png`, html(PAGE)), /missing file/],
+  ["the API of production behind the site", at(`${SITE}/health`, json({ status: "ok", service: "api" })), /through the site comes from the API of another/],
+  ["the API of production at the API's address", at(`${API}/health`, json({ status: "ok", service: "api" })), /own address comes from the API of another/],
+  ["a page in place of the API", at(`${SITE}/health`, html(PRIVATE)), /does not give the expected answer/],
+  ["an unreachable database", at(`${API}/api/health/database`, { status: 503, body: JSON.stringify({ status: PRIVATE }) }), /database .*expected answer/],
+  ["a health answer in place of the database's", at(`${API}/api/health/database`, json({ status: "ok", service: "api" }, { "x-environment": "staging", "cache-control": "no-store" })), /database .*expected answer/],
+  ["a database answer that may be kept", at(`${API}/api/health/database`, json({ status: "ok" }, { "x-environment": "staging" })), /database .*expected answer/],
+  ["an API that may be listed", at(`${SITE}/health`, json({ status: "ok", service: "api" }, { "x-environment": "staging" })), /wrong about search engines/],
+  ["a missing module", at(`${SITE}/assets/runtime-ccc.js`, { status: 403, body: PRIVATE }), /right type/],
+  ["a module of another site", pageWith(PAGE.replace("/assets/runtime-ccc.js", "https://other.example.com/c.js")), /module from elsewhere/],
+  ["only preloaded modules", pageWith(PAGE.replace(/<script.*<\/script>/, "")), /no script/],
+  ["one more script of another site", pageWith(`${PAGE}<script src='https://other.example.com/a.js'></script>`), /script, or one from elsewhere/],
+  ["one more script without quotes", pageWith(`${PAGE}<SCRIPT SRC=https://other.example.com/a.js></SCRIPT>`), /script, or one from elsewhere/],
+  ["a script written into the page", pageWith(`${PAGE}<script>start()</script>`), /script, or one from elsewhere/],
+  ["one more style of another site", pageWith(`${PAGE}<link rel='preload stylesheet' href='https://other.example.com/b.css'>`), /style of its own, or one from elsewhere/],
+  ["a script without security headers", at(`${SITE}/assets/index-aaa.js`, { status: 200, body: "start()", headers: { "content-type": "text/javascript", "x-robots-tag": "noindex" } }), /file of the page has no right header/],
+  ["a style that may be listed", at(`${SITE}/assets/index-bbb.css`, { status: 200, body: "p{}", headers: { ...FILE_HEADERS, "content-type": "text/css" } }), /file of the page is wrong about search engines/],
+  ["no security header", at(`${SITE}/`, html(PAGE, { "x-robots-tag": "noindex" })), /strict-transport-security/],
+  ["a staging that may be listed", at(`${SITE}/`, html(PAGE, FILE_HEADERS)), /page is wrong about search engines/],
+  ["no way from HTTP to HTTPS", at(`${SITE.replace("https", "http")}/`, html(PAGE)), /without HTTPS/],
+  ["a way from HTTP to another site", at(`${SITE.replace("https", "http")}/`, { status: 301, headers: { location: `https://${PRIVATE}.example.com/` } }), /without HTTPS/],
+]) {
+  test(`staging with ${name} fails with a short message`, async () => {
+    const messages = await failures("staging", change);
+    assert.ok(messages.some((text) => message.test(text)), messages.join("\n"));
+  });
+}
+
+test("a production that asks not to be listed, or names staging, fails", async () => {
+  const { site } = ENVIRONMENTS.production;
+  const hidden = await failures("production", at(`${site}/`, html(PAGE, { ...FILE_HEADERS, "x-robots-tag": "noindex" })));
+  assert.ok(hidden.some((text) => /page is wrong about search engines/.test(text)));
+  const label = { "x-environment": "staging" };
+  const wrong = await failures("production", at(`${site}/health`, json({ status: "ok", service: "api" }, label)));
+  assert.ok(wrong.some((text) => /another environment/.test(text)));
+});
+
+test("the commit of the page counts only when one is expected", async () => {
+  const other = pageWith(PAGE.replace(COMMIT, "c".repeat(40)));
+  const ofPage = (messages) => messages.filter((text) => /expected version/.test(text)).length;
+  assert.equal(ofPage(await failures("staging", other)), 0);
+  assert.equal(ofPage(await failures("staging", other, { commit: COMMIT })), 1);
+  assert.equal(ofPage(await failures("staging", pageWith(PAGE + PAGE), { commit: COMMIT })), 1);
+});
+
+test("a site that needs a moment passes", async () => {
+  const messages = await failures("staging", (_url, io) => (io.slept < 20_000 ? new Error("not yet") : undefined));
+  assert.deepEqual(messages, []);
+});

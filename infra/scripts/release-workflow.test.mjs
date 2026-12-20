@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { ENVIRONMENTS } from "./environments.mjs";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const terraform = read("infra/release.tf");
@@ -8,47 +9,81 @@ const environments = read("infra/environments.tf");
 const pathsOf = (workflow) => [...workflow.matchAll(/^ {6}- ([^\s:]+)$/gm)].map(([, path]) => path);
 
 const SHARED = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json"];
-const SCRIPTS = ["infra/scripts/cli.mjs", "infra/scripts/common.mjs"];
+const SCRIPTS = [
+  ...["cli", "common", "environments", "promotion", "site"].map((name) => `infra/scripts/${name}.mjs`),
+  "tests/site.test.mjs",
+];
 
 const RELEASES = [
   {
     key: "api",
     name: "Release the API",
     resource: "release",
-    roleName: '"${each.value.api_name}-release"',
-    role: "rainy-day-api-release",
+    roleField: "api_release_role",
+    roles: { staging: "rainy-day-api-staging-release", production: "rainy-day-api-release" },
     command: "release",
-    paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs"],
+    // The checks of the site use a part of web.mjs.
+    paths: [...SHARED, ...SCRIPTS, "apps/api/**", ".dockerignore", "infra/scripts/api.mjs", "infra/scripts/web.mjs"],
+    passedOn: ["commit", "attempt", "template"],
+    siteTest: { SITE: "staging" },
   },
   {
     key: "web",
     name: "Release the web app",
     resource: "release_web",
-    roleName: "each.value.web_release_role",
-    role: "rainy-day-web-release",
+    roleField: "web_release_role",
+    roles: { staging: "rainy-day-web-staging-release", production: "rainy-day-web-release" },
     command: "web",
     paths: [...SHARED, ...SCRIPTS, "apps/web/**", ".nvmrc", "infra/scripts/web.mjs"],
+    passedOn: ["commit", "attempt"],
+    siteTest: { SITE: "staging", COMMIT: "${{ steps.release.outputs.commit }}" },
   },
 ];
 
-for (const { key, name, resource, roleName, role, command, paths } of RELEASES) {
-  const workflow = read(`.github/workflows/release-${key}.yml`);
+/** The lines of one environment in infra/environments.tf. */
+const settingsOf = (name) => new RegExp(`^ {4}${name} = \\{\\n(?: {6}.*\\n)+`, "m").exec(environments)[0];
+/** The text of one job. */
+const jobOf = (workflow, name) => new RegExp(`^ {2}${name}:\\n(?: {4}.*\\n|\\n(?= {4}))+`, "m").exec(`${workflow}\n`)[0];
+const envLines = (values) => Object.entries(values).map(([name, value]) => `          ${name}: ${value}\n`).join("");
 
-  test(`${key}: its own role trusts it by its real name`, () => {
+for (const { key, name, resource, roleField, roles, command, paths, passedOn, siteTest } of RELEASES) {
+  const workflow = read(`.github/workflows/release-${key}.yml`);
+  const jobs = { staging: jobOf(workflow, "staging"), production: jobOf(workflow, "production") };
+
+  test(`${key}: each job has its own environment and role, and the role trusts exactly that`, () => {
     const [block] = new RegExp(`^resource "aws_iam_role" "${resource}" \\{[\\s\\S]*?^\\}`, "m").exec(terraform);
     assert.ok(workflow.includes(`\nname: ${name}\n`));
     assert.ok(block.includes(`:workflow" = "${name}"`));
-    assert.match(block, /^ {2}name +=/m);
-    assert.ok(block.includes(`= ${roleName}`));
-    assert.match(workflow, new RegExp(`:role/${role}$`, "m"));
-    assert.match(workflow, new RegExp(`- run: node infra/scripts/cli\\.mjs ${command}$`, "m"));
+    assert.ok(block.includes(':environment:${each.key}"'));
+    assert.ok(block.includes(':ref"      = "refs/heads/main"'));
+    assert.match(block, new RegExp(`^ {2}name +=.*each\\.value\\.${roleField}$`, "m"));
+    for (const [environment, role] of Object.entries(roles)) {
+      const job = jobs[environment];
+      assert.match(settingsOf(environment), new RegExp(`^ {6}${roleField} += "${role}"$`, "m"));
+      assert.match(job, new RegExp(`:role/${role}$`, "m"));
+      assert.ok(job.includes(`    environment:\n      name: ${environment}\n      url: ${ENVIRONMENTS[environment].site}\n`));
+      assert.match(job, new RegExp(`run: node infra/scripts/cli\\.mjs ${command} ${environment}$`, "m"));
+    }
   });
 
-  test(`${key}: it runs only for main and always releases the newest main`, () => {
+  test(`${key}: staging takes the newest main, and production exactly what staging tested`, () => {
     assert.match(workflow, /^ {2}push:\n {4}branches: \[main\]$/m);
-    assert.match(workflow, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
-    assert.match(workflow, /^ {10}ref: main$/m);
     assert.doesNotMatch(workflow, /pull_request/);
+    assert.match(jobs.staging, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
+    assert.match(jobs.staging, /^ {10}ref: main$/m);
+    assert.match(jobs.production, /^ {4}needs: staging$/m);
+    assert.doesNotMatch(jobs.production, /^ {4}if:/m);
+    assert.ok(jobs.production.includes("          ref: ${{ needs.staging.outputs.commit }}\n          fetch-depth: 0\n"));
+    assert.ok(jobs.production.includes("    name: Production (${{ needs.staging.outputs.commit }})\n"));
+    const outputs = passedOn.map((value) => `      ${value}: \${{ steps.release.outputs.${value} }}\n`).join("");
+    assert.ok(jobs.staging.includes(`    outputs:\n${outputs}`));
+    const received = passedOn.map((value) => [`STAGING_${value.toUpperCase()}`, `\${{ needs.staging.outputs.${value} }}`]);
+    assert.ok(jobs.production.includes(envLines(Object.fromEntries(received))));
+  });
+
+  test(`${key}: the staging site is tested after the release`, () => {
+    const step = `      - run: node --test tests/site.test.mjs\n        env:\n${envLines(siteTest)}`;
+    assert.ok(jobs.staging.trimEnd().endsWith(step.trimEnd()));
   });
 
   test(`${key}: it starts for exactly the files it is made of`, () => {
@@ -58,26 +93,53 @@ for (const { key, name, resource, roleName, role, command, paths } of RELEASES) 
   test(`${key}: it may read the code and ask for a sign-in token, nothing else`, () => {
     assert.equal(workflow.match(/permissions:/g).length, 1);
     assert.match(workflow, /^permissions:\n {2}contents: read\n {2}id-token: write\n\n/m);
-    assert.match(workflow, /persist-credentials: false/);
-    assert.match(workflow, /mask-aws-account-id: true/);
+    for (const job of Object.values(jobs)) {
+      assert.match(job, /persist-credentials: false/);
+      assert.match(job, /mask-aws-account-id: true/);
+    }
   });
 
-  test(`${key}: a running release is never cancelled, and the queue is its own`, () => {
-    const queue = `concurrency:\n  group: release-${key}-\${{ github.ref }}\n  cancel-in-progress: false\n`;
-    assert.ok(workflow.includes(`\n${queue}`));
+  test(`${key}: a running release is never cancelled, and waiting for an approval holds up no other environment`, () => {
+    const queue = (environment) => `    concurrency:\n      group: release-${key}-${environment}-\${{ github.ref }}\n      cancel-in-progress: false\n`;
+    assert.ok(jobs.staging.includes(queue("staging")));
+    assert.ok(jobs.production.includes(`${queue("production")}      queue: max\n`));
+    assert.equal(workflow.match(/concurrency:/g).length, 2);
   });
 }
 
-test("the production environment holds the names the workflows use", () => {
-  assert.match(environments, /^ {6}api_name += local\.api_name$/m);
-  assert.match(environments, /^ {6}web_release_role = "rainy-day-web-release"$/m);
-  assert.match(read("infra/versions.tf"), /^ {2}api_name = "rainy-day-api"$/m);
+test("the scripts and Terraform use the same names for each environment", () => {
+  for (const [name, { site, api, service, bucketName }] of Object.entries(ENVIRONMENTS)) {
+    const block = settingsOf(name);
+    const valueOf = (field) =>
+      new RegExp(`^ {6}${field} += (.+)$`, "m")
+        .exec(block)[1]
+        .replace(/^local\.(\w+)$/, (_text, local) => new RegExp(`^ {2}${local} += (".+")$`, "m").exec(read("infra/versions.tf"))[1])
+        .replaceAll('"', "")
+        .replace("${local.domain}", "rainydayplatform.com");
+    assert.equal(`https://${valueOf("host")}`, site);
+    assert.equal(`https://${valueOf("api_host")}`, api);
+    assert.equal(valueOf("api_name"), service);
+    assert.match(`${valueOf("web_name")}-${"0".repeat(26)}`, bucketName);
+  }
+});
+
+test("both GitHub environments take only main, and production needs an approval that nobody skips", () => {
+  const settings = (name) => JSON.parse(read(`.github/environments/${name}.json`));
+  for (const name of ["staging", "production"]) {
+    assert.deepEqual(settings(name).deployment_branch_policy, { protected_branches: false, custom_branch_policies: true });
+    assert.equal(settings(name).can_admins_bypass, false);
+  }
+  assert.equal(settings("staging").reviewers, null);
+  // The real id is filled in when the file is sent.
+  assert.deepEqual(settings("production").reviewers, [{ type: "User", id: 0 }]);
 });
 
 test("the web app's packages are installed before the sign-in", () => {
-  const workflow = read(".github/workflows/release-web.yml");
-  const install = workflow.indexOf("pnpm install --frozen-lockfile");
-  assert.ok(install > 0 && install < workflow.indexOf("configure-aws-credentials"));
+  for (const name of ["staging", "production"]) {
+    const job = jobOf(read(".github/workflows/release-web.yml"), name);
+    const install = job.indexOf("pnpm install --frozen-lockfile");
+    assert.ok(install > 0 && install < job.indexOf("configure-aws-credentials"));
+  }
 });
 
 test("the rollback starts by hand only, on main, with its own role and queue", () => {

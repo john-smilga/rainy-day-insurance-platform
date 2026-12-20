@@ -14,6 +14,9 @@ resource "aws_route53_record" "api" {
     zone_id                = aws_lb.api.zone_id
     evaluate_target_health = false
   }
+
+  # The name of a copy is public only when the load balancer knows where to send it.
+  depends_on = [aws_lb_listener_certificate.api]
 }
 
 resource "aws_acm_certificate" "api" {
