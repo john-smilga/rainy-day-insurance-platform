@@ -1,5 +1,5 @@
-# What outlives the platform: the bucket with the Terraform state of both folders, the zone of the domain and the images
-# of the API. It is kept apart, so "pnpm aws:down" leaves it alone.
+# What outlives the platform: the bucket with the Terraform state of both folders, the zone of the domain, the images
+# of the API and the address for alerts. It is kept apart, so "pnpm aws:down" leaves it alone.
 terraform {
   required_version = "~> 1.17"
 
@@ -124,6 +124,48 @@ resource "aws_ecr_repository" "api" {
   image_scanning_configuration {
     scan_on_push = true
   }
+}
+
+# Where the alarms of infra/alerts.tf go. It stays, because AWS asks the owner of an address to confirm it once.
+data "aws_caller_identity" "current" {}
+
+variable "alert_email" {
+  description = "Who gets the alerts. It belongs into terraform.tfvars, which stays out of git."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^[^@ ]+@[^@ ]+\\.[^@ ]+$", var.alert_email))
+    error_message = "alert_email must be an e-mail address."
+  }
+}
+
+resource "aws_sns_topic" "alerts" {
+  name = "rainy-day-alerts"
+}
+
+resource "aws_sns_topic_policy" "alerts" {
+  arn = aws_sns_topic.alerts.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "AlarmsOfThisAccount"
+      Effect    = "Allow"
+      Principal = { Service = "cloudwatch.amazonaws.com" }
+      Action    = "sns:Publish"
+      Resource  = aws_sns_topic.alerts.arn
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        ArnLike      = { "aws:SourceArn" = "arn:aws:cloudwatch:us-east-1:${data.aws_caller_identity.current.account_id}:alarm:rainy-day-production-*" }
+      }
+    }]
+  })
+}
+
+resource "aws_sns_topic_subscription" "alerts" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
 }
 
 output "name_servers" {

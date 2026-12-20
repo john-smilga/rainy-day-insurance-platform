@@ -155,7 +155,7 @@ terraform -chdir=infra/state init
 terraform -chdir=infra plan
 ```
 
-While everything is built, the plan shows no changes.
+While everything is built, the plan shows no changes. `infra/state` also needs the file with the address, see "The address for the alerts".
 
 ## Build and destroy everything on AWS
 
@@ -167,7 +167,7 @@ pnpm aws:down
 Both need Docker, the GitHub program, Pulumi (`brew install pulumi`) and an AWS CLI that is signed in. Terraform shows what it will do and asks for a `yes`, twice for `aws:up`. With `--yes` at the end nothing is asked.
 
 - `aws:up` takes the newest `main`. It builds both environments, fills both databases with made-up data, uploads the web app and checks both sites.
-- `aws:down` removes the previews of pull requests first, then both environments with everything in their databases. The state, the zone of the domain and the images stay.
+- `aws:down` removes the previews of pull requests first, then both environments with everything in their databases. The state, the zone of the domain, the images and the address for the alerts stay.
 
 When one of them fails, fix the cause and run the same command again. If `aws:up` fails a second time, run `aws:down` first. While everything is destroyed, a merge starts a release that fails. That does no harm: the next `aws:up` takes the newest `main`.
 
@@ -194,33 +194,34 @@ node infra/scripts/cli.mjs preview-remove <number>
 Only for an empty AWS account.
 
 1. The name of a bucket is unique in all of AWS, so another account needs another one in `infra/state/main.tf`, in both backends, in `infra/previews.tf` and in `infra/scripts/preview.mjs`.
-2. The bucket cannot hold its own state before it exists. Move `infra/state/backend.tf` out of the folder, then:
+2. Put the address for the alerts into `infra/state/terraform.tfvars`, see "The address for the alerts".
+3. The bucket cannot hold its own state before it exists. Move `infra/state/backend.tf` out of the folder, then:
 
    ```
    terraform -chdir=infra/state init
    terraform -chdir=infra/state apply
    ```
 
-3. Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
+4. Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
 
    ```
    terraform -chdir=infra/state init -migrate-state
    terraform -chdir=infra init
    ```
 
-4. Set the name servers where the domain is registered, and wait until `dig +short NS rainydayplatform.com` shows them:
+5. Set the name servers where the domain is registered, and wait until `dig +short NS rainydayplatform.com` shows them:
 
    ```
    terraform -chdir=infra/state output name_servers
    ```
 
-5. Create the environments on GitHub, see "The environments on GitHub". GitHub also needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way:
+6. Create the environments on GitHub, see "The environments on GitHub". GitHub also needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way:
 
    ```
    aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
    ```
 
-6. `pnpm aws:up`
+7. `pnpm aws:up`
 
 ## Release
 
@@ -400,6 +401,90 @@ To find one request, take the id from the header `X-Request-Id` of its answer. F
 ```
 curl -sI https://rainydayplatform.com/api/hello | grep -i x-request-id
 aws logs tail /ecs/rainy-day-api --region us-east-1 --since 15m --filter-pattern '"<id>"'
+```
+
+## The address for the alerts
+
+It belongs to `infra/state`, so it outlives `pnpm aws:down`. An account that was set up before the alerts existed needs this once, before the next plan of `infra` or `pnpm aws:up`.
+
+1. Write the address into `infra/state/terraform.tfvars`, which git ignores:
+
+   ```
+   alert_email = "somebody@example.com"
+   ```
+
+2. Look at the plan, then apply it:
+
+   ```
+   terraform -chdir=infra/state apply
+   ```
+
+3. Open the link in the mail that AWS sends. No alert comes before that.
+
+## When an alert comes
+
+Production sends a mail when an alarm starts, and none when it is over. Which ones are on now:
+
+```
+aws cloudwatch describe-alarms --region us-east-1 --state-value ALARM --query 'MetricAlarms[].[AlarmName, StateReason]'
+```
+
+Trouble with the database has its own section, below.
+
+### The API fails too often
+
+More than 7.2 of 100 requests ended in a server error within an hour. First see who answered with the errors, the load balancer (`ELB`) or the API (`Target`):
+
+```
+balancer=$(aws elbv2 describe-load-balancers --region us-east-1 --names rainy-day-api --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+for who in ELB Target; do
+  aws cloudwatch get-metric-statistics --region us-east-1 --namespace AWS/ApplicationELB --metric-name "HTTPCode_${who}_5XX_Count" \
+    --dimensions "Name=LoadBalancer,Value=${balancer#*loadbalancer/}" --statistics Sum --period 3600 \
+    --start-time "$(date -u -v-3H +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --query '[Label, sort_by(Datapoints, &Timestamp)[].[Timestamp, Sum]]'
+done
+```
+
+- `Target`: the API answered with the error. "Newest errors" on the dashboard names the routes.
+- `ELB`: the load balancer got no usable answer from a container, so the API may have no line about it. Look at the events of ECS, see "No healthy container", and at the last lines of the log.
+
+When it began with a release, go back to the version before, see "Go back to an earlier API version".
+
+### No healthy container
+
+The API is down. ECS says why it cannot keep a container:
+
+```
+aws ecs describe-services --region us-east-1 --cluster rainy-day --services rainy-day-api --query 'services[0].events[:5].message'
+```
+
+### The API is slow
+
+Compare the response time on the dashboard with the processor of the container and of the database. "Slowest routes" shows where the time goes.
+
+### The database disk is nearly full
+
+RDS makes a disk bigger while the database runs, and never smaller. Terraform leaves such a change to the weekly maintenance, which can be too late. So:
+
+1. See what else waits for the maintenance, because step 2 does that at once too:
+
+   ```
+   aws rds describe-db-instances --region us-east-1 --db-instance-identifier rainy-day-production --query 'DBInstances[0].[AllocatedStorage, PendingModifiedValues]'
+   ```
+
+2. Make the disk of production bigger, here 30 GB:
+
+   ```
+   aws rds modify-db-instance --region us-east-1 --db-instance-identifier rainy-day-production --allocated-storage 30 --apply-immediately
+   ```
+
+3. Give production the same size in `infra/database.tf` and its test. Staging keeps its own.
+
+### Try it
+
+This sets an alarm by hand. One mail comes, and its next reading sets the alarm back:
+
+```
+aws cloudwatch set-alarm-state --region us-east-1 --alarm-name rainy-day-production-slow --state-value ALARM --state-reason "A test"
 ```
 
 ## When the API does not reach its database

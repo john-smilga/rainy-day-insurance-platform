@@ -1,5 +1,8 @@
 # What each environment shows about itself.
 mock_provider "aws" {
+  mock_data "aws_sns_topic" {
+    defaults = { arn = "arn:aws:sns:us-east-1:000000000000:rainy-day-alerts" }
+  }
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }
@@ -208,9 +211,9 @@ run "each_dashboard_shows_only_its_own_environment" {
 
   assert {
     condition = alltrue([for name, board in aws_cloudwatch_dashboard.main :
-      [for widget in jsondecode(board.dashboard_body).widgets : widget.type] == concat([for number in range(10) : "metric"], ["log", "log"])
+      [for widget in jsondecode(board.dashboard_body).widgets : widget.type] == concat([for number in range(12) : "metric"], ["log", "log"])
     ])
-    error_message = "A dashboard has ten graphs and two tables."
+    error_message = "A dashboard has two numbers, ten graphs and two tables."
   }
 
   assert {
@@ -236,5 +239,27 @@ run "each_dashboard_shows_only_its_own_environment" {
       !strcontains(aws_cloudwatch_dashboard.main["staging"].dashboard_body, "production")
     )
     error_message = "Nothing of the other environment may appear."
+  }
+}
+
+run "the_target_counts_every_answer" {
+  command = plan
+
+  assert {
+    condition = alltrue([for name, board in aws_cloudwatch_dashboard.main : [
+      for widget in slice(jsondecode(board.dashboard_body).widgets, 0, 2) : [
+        widget.properties.setPeriodToTimeRange, widget.properties.stat, length(widget.properties.metrics),
+        alltrue([for metric in slice(widget.properties.metrics, 1, 7) : metric[3] == "app/${name}/0"])
+      ]
+    ] == [[true, "Sum", 7, true], [true, "Sum", 7, true]]])
+    error_message = "Both numbers must add up all answers of their own load balancer for the chosen time."
+  }
+
+  assert {
+    condition = [for widget in slice(jsondecode(aws_cloudwatch_dashboard.main["production"].dashboard_body).widgets, 0, 2) : widget.properties.metrics[0][0].expression] == [
+      "100 - 100 * ${local.failed_answers} / ${local.all_answers}",
+      "100 * (100 * ${local.failed_answers} / ${local.all_answers}) / 0.5",
+    ]
+    error_message = "The first number is the reliability, the second the used part of what may fail."
   }
 }

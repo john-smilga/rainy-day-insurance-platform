@@ -12,6 +12,13 @@ locals {
     site    = ["DistributionId", aws_cloudfront_distribution.web[name].id, "Region", "Global"]
   } }
 
+  # One number each for the time that is chosen on the page. A load balancer counts its own errors only as a whole, so
+  # staging's numbers include the previews.
+  numbers = { for name, board in local.dashboards : name => [
+    { title = "Answered without a server error, in percent (target: ${local.reliability_target})${board.shared}", label = "reliability", expression = "100 - 100 * ${local.failed_answers} / ${local.all_answers}" },
+    { title = "Used of the failures the target allows, in percent${board.shared}", label = "used", expression = "100 * (100 * ${local.failed_answers} / ${local.all_answers}) / ${local.error_budget}" },
+  ] }
+
   # Each graph: its title, how it counts, and its lines.
   graphs = { for name, board in local.dashboards : name => [
     { title = "Requests to the API", stat = "Sum", lines = [
@@ -78,12 +85,30 @@ resource "aws_cloudwatch_dashboard" "main" {
   dashboard_name = "rainy-day-${each.key}"
   dashboard_body = jsonencode({
     widgets = concat(
+      [for index, number in local.numbers[each.key] : {
+        type   = "metric"
+        width  = 12
+        height = 4
+        x      = index * 12
+        y      = 0
+        properties = {
+          title                = number.title
+          region               = local.region
+          view                 = "singleValue"
+          setPeriodToTimeRange = true
+          stat                 = "Sum"
+          metrics = concat(
+            [[{ id = "result", label = number.label, expression = number.expression }]],
+            [for id, metric in local.answer_counts : ["AWS/ApplicationELB", metric, "LoadBalancer", aws_lb.api[each.key].arn_suffix, { id = id, visible = false }]],
+          )
+        }
+      }],
       [for index, graph in local.graphs[each.key] : {
         type   = "metric"
         width  = 12
         height = 6
         x      = index % 2 * 12
-        y      = floor(index / 2) * 6
+        y      = 4 + floor(index / 2) * 6
         properties = {
           title   = graph.title
           region  = local.region
@@ -99,7 +124,7 @@ resource "aws_cloudwatch_dashboard" "main" {
         width  = 24
         height = 6
         x      = 0
-        y      = 30 + index * 6
+        y      = 34 + index * 6
         properties = {
           title  = table.title
           region = local.region
