@@ -8,6 +8,13 @@
       "when": 1797776702696,
       "tag": "0000_first_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797778836714,
+      "tag": "0001_claim_channel",
+      "breakpoints": true
     }
   ]
 }

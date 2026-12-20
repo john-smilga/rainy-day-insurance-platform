@@ -137,7 +137,9 @@ jobs:
             fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
               const { companies, latestClaims } = await response.json();
               const policies = companies.reduce((sum, company) => sum + company.policies, 0);
-              process.exit(policies === 500 && latestClaims.length === 10 ? 0 : 1);
+              const channels = new Set(latestClaims.map((claim) => claim.channel));
+              const known = [...channels].every((channel) => ["web", "phone", "agent"].includes(channel));
+              process.exit(policies === 500 && latestClaims.length === 10 && channels.size > 1 && known ? 0 : 1);
             }).catch(() => process.exit(1));
           '
       - name: The user of the API cannot change tables

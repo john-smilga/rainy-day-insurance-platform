@@ -52,6 +52,7 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
             <TableHeader>Status</TableHeader>
             <TableHeader className="text-right">Amount</TableHeader>
             <TableHeader>Reported</TableHeader>
+            <TableHeader>Through</TableHeader>
           </TableRow>
         </TableHead>
         <TableBody>
@@ -65,6 +66,7 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
               </TableCell>
               <TableCell className="text-right tabular-nums">{money(claim.amountCents)}</TableCell>
               <TableCell className="tabular-nums">{claim.reportedOn}</TableCell>
+              <TableCell>{claim.channel ?? "–"}</TableCell>
             </TableRow>
           ))}
         </TableBody>
