@@ -27,6 +27,11 @@ locals {
     }
   }
 
+  # Every part that costs money names its environment, so the bill can be split by it. The release roles also tell
+  # the containers of the environments apart by it. Built from the settings, so the database of staging keeps its tag
+  # while staging is switched off.
+  environment_tags = { for name in keys(local.environment_settings) : name => { Environment = name } }
+
   environments = { for name, settings in local.environment_settings : name => settings if name == "production" || var.staging_enabled }
 
   # What only a copy of production needs, so requests and search engines never mistake it for the real one.

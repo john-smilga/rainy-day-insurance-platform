@@ -34,6 +34,15 @@ test("the data comes from a container with the version and the private network o
   assert.deepEqual(JSON.parse(after("--overrides")), { containerOverrides: [{ name: "api", command: ["node", "dist/seed.js"] }] });
 });
 
+test("every container names its environment, production too, because the release roles read it by that", async () => {
+  for (const [name, role] of [["staging", "rainy-day-api-staging-task"], ["production", "rainy-day-api-task"]]) {
+    const { io, started } = fakeCluster({ role });
+    await migrateDatabase(io, name, "api:8");
+    const tags = started().slice(started().indexOf("--tags") + 1, started().indexOf("--tags") + 3);
+    assert.deepEqual(tags, ["key=Project,value=rainy-day-insurance-platform", `key=Environment,value=${name}`]);
+  }
+});
+
 test("a migration runs the given version, with its own role and the private network of the API", async () => {
   const { io, after } = fakeCluster();
   await migrateDatabase(io, "staging", "api:8");

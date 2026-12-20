@@ -201,11 +201,11 @@ run "production_starts_images_and_uploads_none" {
       })
       TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
       RunMigration = jsonencode({
-        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["Project"] }
+        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["Environment", "Project"] }
         StringEquals                = { "aws:RequestTag/Project" = "rainy-day-insurance-platform" }
         ArnEquals                   = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" }
         Null                        = { "ecs:capacity-provider" = "true" }
-        StringEqualsIfExists        = { "ecs:enable-ebs-volumes" = "false", "ecs:enable-execute-command" = "false" }
+        StringEqualsIfExists        = { "aws:RequestTag/Environment" = "production", "ecs:enable-ebs-volumes" = "false", "ecs:enable-execute-command" = "false" }
       })
       TagMigrationWhileStarting = jsonencode({ StringEquals = { "ecs:CreateAction" = "RunTask" } })
       HandOverMigrationRole     = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
@@ -228,7 +228,6 @@ run "production_starts_images_and_uploads_none" {
       ReadContainers = jsonencode({
         StringEquals         = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" }
         StringEqualsIfExists = { "aws:ResourceTag/Environment" = "production" }
-        Null                 = { "aws:ResourceTag/Environment" = "true" }
       })
       ListDeployments = "null"
       ReadDeployments = "null"
@@ -311,8 +310,8 @@ run "staging_uploads_images_and_never_touches_production" {
   }
 
   assert {
-    condition     = jsonencode({ for name, service in aws_ecs_service.api : name => service.tags }) == jsonencode({ production = {}, staging = { Environment = "staging" } })
-    error_message = "Only the containers of staging carry the name of their environment, because the rights are told apart by it."
+    condition     = jsonencode({ for name, service in aws_ecs_service.api : name => service.tags }) == jsonencode({ production = { Environment = "production" }, staging = { Environment = "staging" } })
+    error_message = "The containers carry the name of their environment, because the rights are told apart by it."
   }
 }
 
@@ -428,7 +427,6 @@ run "only_the_rollback_workflow_on_main_goes_back" {
       ReadContainers = jsonencode({
         StringEquals         = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" }
         StringEqualsIfExists = { "aws:ResourceTag/Environment" = "production" }
-        Null                 = { "aws:ResourceTag/Environment" = "true" }
       })
       ListDeployments = "null"
       ReadDeployments = "null"

@@ -6,6 +6,8 @@ locals {
 resource "aws_cloudwatch_log_group" "api" {
   for_each = local.environments
 
+  tags = local.environment_tags[each.key]
+
   name              = "/ecs/${each.value.api_name}"
   retention_in_days = 7
 }
@@ -206,8 +208,8 @@ resource "aws_ecs_service" "api" {
   propagate_tags   = "SERVICE"
   desired_count    = 1
 
-  # ECS passes it on to the containers. The release roles tell the environments apart by it.
-  tags = { for name in [each.key] : "Environment" => name if contains(keys(local.copies), name) }
+  # ECS passes it on to the containers.
+  tags = local.environment_tags[each.key]
 
   # A new service counts as created only when its version runs.
   wait_for_steady_state             = true

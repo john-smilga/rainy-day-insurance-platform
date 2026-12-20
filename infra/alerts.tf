@@ -32,6 +32,8 @@ data "aws_sns_topic" "alerts" {
 resource "aws_cloudwatch_metric_alarm" "errors" {
   for_each = local.alarms
 
+  tags = local.environment_tags[each.key]
+
   alarm_name          = "rainy-day-${each.key}-errors"
   alarm_description   = "Too many requests end in a server error. Look at the newest errors on the dashboard, then at \"The API fails too often\" in COMMANDS.md."
   comparison_operator = "GreaterThanThreshold"
@@ -69,6 +71,8 @@ resource "aws_cloudwatch_metric_alarm" "errors" {
 resource "aws_cloudwatch_metric_alarm" "no_container" {
   for_each = local.alarms
 
+  tags = local.environment_tags[each.key]
+
   alarm_name          = "rainy-day-${each.key}-no-container"
   alarm_description   = "No container of the API is healthy, so the API is down. See \"No healthy container\" in COMMANDS.md."
   namespace           = "AWS/ApplicationELB"
@@ -97,6 +101,8 @@ resource "aws_cloudwatch_metric_alarm" "no_container" {
 
 resource "aws_cloudwatch_metric_alarm" "slow" {
   for_each = local.alarms
+
+  tags = local.environment_tags[each.key]
 
   alarm_name          = "rainy-day-${each.key}-slow"
   alarm_description   = "At least 5 of 100 requests take longer than a second, for 15 minutes. See \"The API is slow\" in COMMANDS.md."
@@ -135,6 +141,8 @@ resource "aws_cloudwatch_metric_alarm" "slow" {
 resource "aws_cloudwatch_metric_alarm" "database_errors" {
   for_each = local.alarms
 
+  tags = local.environment_tags[each.key]
+
   alarm_name          = "rainy-day-${each.key}-database-errors"
   alarm_description   = "The API has trouble with its database. See \"When the API does not reach its database\" in COMMANDS.md."
   namespace           = aws_cloudwatch_log_metric_filter.database_errors[each.key].metric_transformation[0].namespace
@@ -152,6 +160,8 @@ resource "aws_cloudwatch_metric_alarm" "database_errors" {
 
 resource "aws_cloudwatch_metric_alarm" "database_disk" {
   for_each = local.alarms
+
+  tags = local.environment_tags[each.key]
 
   alarm_name          = "rainy-day-${each.key}-database-disk"
   alarm_description   = "The disk of the database has less than 2 GB left. See \"The database disk is nearly full\" in COMMANDS.md."

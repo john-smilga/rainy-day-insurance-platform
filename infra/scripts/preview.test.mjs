@@ -58,6 +58,8 @@ test("a preview goes in order: database, parts on AWS, files, images", async () 
   const after = (name) => args[args.indexOf(name) + 1];
   assert.equal(after("--task-definition"), "preview:7");
   assert.ok(args.includes("key=Environment,value=preview"));
+  // The cost of a preview is counted by its number.
+  assert.ok(args.includes("key=PullRequest,value=25"));
   assert.deepEqual(JSON.parse(after("--overrides")), {
     containerOverrides: [{ name: "api", command: ["node", "dist/preview-database.js", "drop"] }],
     taskRoleArn: "migrate-role",

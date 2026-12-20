@@ -1,6 +1,8 @@
 resource "aws_lb" "api" {
   for_each = local.environments
 
+  tags = local.environment_tags[each.key]
+
   name                       = each.value.api_name
   load_balancer_type         = "application"
   internal                   = false
@@ -47,6 +49,8 @@ resource "aws_lb_listener" "http" {
 # Where the load balancer sends requests. ECS adds and removes the container's address itself.
 resource "aws_lb_target_group" "api" {
   for_each = local.environments
+
+  tags = local.environment_tags[each.key]
 
   name                 = each.value.api_name
   target_type          = "ip"

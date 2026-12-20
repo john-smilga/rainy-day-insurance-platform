@@ -119,7 +119,7 @@ resource "aws_eip" "nat" {
 
   domain = "vpc"
 
-  tags = { Name = "rainy-day-nat${local.networks[each.key].ending}" }
+  tags = merge({ Name = "rainy-day-nat${local.networks[each.key].ending}" }, local.environment_tags[each.key])
 }
 
 # The way out for the private subnets. It lets connections out and none in.
@@ -130,7 +130,7 @@ resource "aws_nat_gateway" "main" {
   allocation_id     = aws_eip.nat[each.key].id
   subnet_id         = aws_subnet.public[each.key].id
 
-  tags = { Name = "rainy-day${local.networks[each.key].ending}" }
+  tags = merge({ Name = "rainy-day${local.networks[each.key].ending}" }, local.environment_tags[each.key])
 
   depends_on = [
     aws_route.internet,

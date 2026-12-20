@@ -88,6 +88,12 @@ function readArguments() {
     const only = (...names) => given.every((name) => names.includes(name));
     // An option given twice would silently count with its last value.
     if (tokens.filter((token) => token.kind === "option").length !== given.length) return undefined;
+    if (command === "environments" && positionals.length === 1 && only()) {
+      return async () => {
+        const { describeEnvironments } = await import("./cost.mjs");
+        for (const line of describeEnvironments(io)) io.log(line);
+      };
+    }
     if (command === "preview-sweep" && positionals.length === 1 && only()) {
       return async () => (await import("./preview.mjs")).sweepPreviews(io);
     }
@@ -133,7 +139,7 @@ const command = readArguments();
 if (!command) {
   console.error(
     "Usage: node infra/scripts/cli.mjs release <staging|production> [--first-setup [--empty-account] | --without-staging] | " +
-      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging] | up [--yes] | down [--yes] | preview <number> | preview-remove <number> | preview-sweep",
+      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging] | up [--yes] | down [--yes] | preview <number> | preview-remove <number> | preview-sweep | environments",
   );
   process.exit(1);
 }

@@ -2,6 +2,8 @@
 resource "aws_s3_bucket" "web" {
   for_each = local.environments
 
+  tags = local.environment_tags[each.key]
+
   bucket_prefix = "${each.value.web_name}-"
   # Every file can be built again, so the bucket can be removed with its content.
   force_destroy = true
@@ -177,6 +179,8 @@ resource "aws_cloudfront_function" "web_router" {
 
 resource "aws_cloudfront_distribution" "web" {
   for_each = local.environments
+
+  tags = local.environment_tags[each.key]
 
   comment         = each.value.web_name
   enabled         = true

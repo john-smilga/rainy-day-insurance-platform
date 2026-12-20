@@ -49,7 +49,8 @@ function runCommand(io, settings, { name, version, what, command, asMainUser = f
       awsvpcConfiguration: { subnets: settings.subnetIds, securityGroups: [settings.securityGroupId], assignPublicIp: "DISABLED" },
     },
     ...(asMainUser ? { roleArn: settings.migrateRoleArn } : {}),
-    tags: { Environment: "preview" },
+    // The cost of a preview is counted by its number.
+    tags: { Environment: "preview", PullRequest: name.replace("pr-", "") },
     logs: settings.container.logConfiguration.options["awslogs-group"],
   });
 }

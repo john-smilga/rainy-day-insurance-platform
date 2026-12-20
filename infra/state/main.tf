@@ -168,6 +168,26 @@ resource "aws_sns_topic_subscription" "alerts" {
   endpoint  = var.alert_email
 }
 
+# AWS splits the bill by these tags. A key can only be switched on once AWS has seen it on a resource, so a new account
+# starts with an empty list, see COMMANDS.md.
+variable "cost_tags" {
+  description = "The tags that AWS counts the cost by."
+  type        = set(string)
+  default     = ["Environment", "Project"]
+
+  validation {
+    condition     = length(setsubtract(var.cost_tags, ["Environment", "Project", "PullRequest"])) == 0
+    error_message = "cost_tags may name Environment, Project and PullRequest."
+  }
+}
+
+resource "aws_ce_cost_allocation_tag" "main" {
+  for_each = var.cost_tags
+
+  tag_key = each.key
+  status  = "Active"
+}
+
 output "name_servers" {
   description = "The name servers to set where the domain is registered."
   value       = aws_route53_zone.main.name_servers
