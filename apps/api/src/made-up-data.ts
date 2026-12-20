@@ -1,0 +1,92 @@
+/** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
+
+export interface Tenant {
+  id: number;
+  name: string;
+}
+
+export interface Policy {
+  id: number;
+  tenantId: number;
+  policyNumber: string;
+  product: "home" | "auto" | "travel" | "pet";
+  holderName: string;
+  monthlyPremiumCents: number;
+  startsOn: string;
+}
+
+export interface Claim {
+  id: number;
+  tenantId: number;
+  policyId: number;
+  status: "open" | "in review" | "approved" | "rejected";
+  description: string;
+  amountCents: number;
+  reportedOn: string;
+}
+
+export interface Size {
+  tenants: number;
+  policiesPerTenant: number;
+}
+
+const COMPANIES = ["Umbrella & Sons", "Puddle Mutual", "Drizzle Direct", "Cloudburst Cover", "Galoshes Group"];
+const FIRST_NAMES = ["Ada", "Bruno", "Celia", "Dario", "Edda", "Felix", "Greta", "Hugo", "Iris", "Jonas"];
+const LAST_NAMES = ["Rainwater", "Mistral", "Stormfield", "Galebrook", "Thunderby", "Hailstone", "Fogwell"];
+const PRODUCTS = ["home", "auto", "travel", "pet"] as const;
+const STATUSES = ["open", "in review", "approved", "rejected"] as const;
+const DAMAGES = {
+  home: ["Water came through the roof", "A tree fell on the garage", "The cellar was flooded"],
+  auto: ["Hail dented the bonnet", "The car slid on a wet road", "A branch broke the windscreen"],
+  travel: ["The flight was cancelled by a storm", "The luggage got lost", "The ferry did not sail"],
+  pet: ["The dog ate an umbrella", "The cat slipped on wet tiles", "The rabbit caught a cold"],
+} as const;
+
+const DAY_MS = 24 * 60 * 60_000;
+const FIRST_DAY = Date.UTC(2026, 0, 1);
+
+/** Walks through a list again and again. */
+function pick<T>(list: readonly [T, ...T[]], index: number): T {
+  return list[index % list.length] ?? list[0];
+}
+
+const day = (number: number): string => new Date(FIRST_DAY + number * DAY_MS).toISOString().slice(0, 10);
+
+export function makeTenants({ tenants }: Size): Tenant[] {
+  return Array.from({ length: tenants }, (_, index) => {
+    const round = Math.floor(index / COMPANIES.length);
+    const name = COMPANIES[index % COMPANIES.length] ?? "Company";
+    return { id: index + 1, name: round === 0 ? name : `${name} ${round + 1}` };
+  });
+}
+
+/** The policies of one tenant, with a claim for every third of them. */
+export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { policies: Policy[]; claims: Claim[] } {
+  const policies: Policy[] = [];
+  const claims: Claim[] = [];
+  for (let index = 0; index < policiesPerTenant; index += 1) {
+    const id = (tenant.id - 1) * policiesPerTenant + index + 1;
+    const product = pick(PRODUCTS, id);
+    policies.push({
+      id,
+      tenantId: tenant.id,
+      policyNumber: `RD-${String(id).padStart(8, "0")}`,
+      product,
+      holderName: `${FIRST_NAMES[id % FIRST_NAMES.length]} ${LAST_NAMES[id % LAST_NAMES.length]}`,
+      monthlyPremiumCents: 1_500 + ((id * 137) % 12_000),
+      startsOn: day(id % 180),
+    });
+    if (index % 3 !== 0) continue;
+    claims.push({
+      // Every policy has room for one claim, so the numbers never meet.
+      id,
+      tenantId: tenant.id,
+      policyId: id,
+      status: pick(STATUSES, Math.floor(index / 3)),
+      description: pick(DAMAGES[product], Math.floor(id / 4)),
+      amountCents: 10_000 + ((id * 7_919) % 900_000),
+      reportedOn: day(180 + (id % 150)),
+    });
+  }
+  return { policies, claims };
+}

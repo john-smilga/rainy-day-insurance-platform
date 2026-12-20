@@ -19,15 +19,15 @@ locals {
     },
     {
       # "IfExists" lets an update through that does not mention the setting, as a release or a rollback does.
-      # AWS has no condition for the load balancer of a service. Both environments share one, so what keeps staging
-      # away from production's traffic is the code on main, which only changes the version.
+      # AWS has no condition for the load balancer of a service. Even if staging named production's, no visitor would
+      # reach a container of staging: the two networks are not connected.
       Sid      = "RunVersion"
       Effect   = "Allow"
       Action   = "ecs:UpdateService"
       Resource = local.api_service[name]
       Condition = {
         ArnLike                     = { "ecs:task-definition" = local.api_family[name] }
-        "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private.id, aws_subnet.private_b.id] }
+        "ForAllValues:StringEquals" = { "ecs:subnet" = [aws_subnet.private[name].id, aws_subnet.private_b[name].id] }
         Null                        = { "ecs:capacity-provider" = "true" }
         BoolIfExists                = { "ecs:auto-assign-public-ip" = "false", "ecs:enable-ecs-managed-tags" = "false" }
         StringEqualsIfExists = {
@@ -103,7 +103,7 @@ locals {
       Sid      = "ReadImages"
       Effect   = "Allow"
       Action   = ["ecr:DescribeImages", "ecr:DescribeRepositories"]
-      Resource = aws_ecr_repository.api.arn
+      Resource = data.aws_ecr_repository.api.arn
     },
   ]
 
@@ -127,7 +127,7 @@ locals {
         "ecr:PutImage",
         "ecr:UploadLayerPart",
       ]
-      Resource = aws_ecr_repository.api.arn
+      Resource = data.aws_ecr_repository.api.arn
     },
   ]
 }

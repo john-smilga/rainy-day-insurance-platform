@@ -11,8 +11,11 @@ import { deployWeb } from "./web.mjs";
 // The log of a run on GitHub is public, so nothing a program prints may reach it.
 const onGitHub = process.env.GITHUB_ACTIONS === "true";
 
-/** Runs a program and returns what it printed. With `show`, its output goes to a person's terminal instead. */
-function run(program, args, { input, show = false, timeoutMs = 60_000, env = {} } = {}) {
+/**
+ * Runs a program and returns what it printed. With `show`, its output goes to a person's terminal instead, and with
+ * `ask` it can also put a question there.
+ */
+function run(program, args, { input, show = false, ask = false, timeoutMs = 60_000, env = {} } = {}) {
   const out = show && !onGitHub ? "inherit" : "pipe";
   const result = spawnSync(program, args, {
     input,
@@ -20,7 +23,7 @@ function run(program, args, { input, show = false, timeoutMs = 60_000, env = {} 
     timeout: timeoutMs,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    stdio: ["pipe", out, out],
+    stdio: [ask ? "inherit" : "pipe", out, out],
   });
   if (result.error?.code === "ETIMEDOUT") throw new CommandError(program, args, "took too long");
   if (result.error) throw new CommandError(program, args, "could not be run", result.error.message);
@@ -77,6 +80,7 @@ function readArguments() {
         "without-staging": { type: "boolean" },
         from: { type: "string" },
         to: { type: "string" },
+        yes: { type: "boolean" },
       },
     });
     const [command, environment] = positionals;
@@ -100,6 +104,13 @@ function readArguments() {
       const versions = onGitHub ? readVersions(ROLLBACK_FROM, ROLLBACK_TO) : readVersions(values.from, values.to);
       return versions && (() => rollback(io, versions));
     }
+    if ((command === "up" || command === "down") && only("yes")) {
+      // Loaded only here, so a release on GitHub does not depend on it.
+      return async () => {
+        const { buildEverything, destroyEverything } = await import("./everything.mjs");
+        await (command === "up" ? buildEverything : destroyEverything)(io, { yes: values.yes });
+      };
+    }
     if (command === "web" && only("without-staging")) return () => deployWeb(io, environment, { withoutStaging });
   } catch {
     // An unknown option: the usage line says what is possible.
@@ -111,7 +122,7 @@ const command = readArguments();
 if (!command) {
   console.error(
     "Usage: node infra/scripts/cli.mjs release <staging|production> [--first-setup [--empty-account] | --without-staging] | " +
-      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging]",
+      "rollback [--from <number> --to <number>] | web <staging|production> [--without-staging] | up [--yes] | down [--yes]",
   );
   process.exit(1);
 }

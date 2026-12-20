@@ -21,7 +21,14 @@ The API starts without a database too, and then says "unavailable" there. With D
 pnpm db:start
 ```
 
-It is at `postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day`. To use another local one, set `DATABASE_URL`. To start over with an empty database, which deletes the local data:
+It is at `postgres://rainy_day:rainy_day@127.0.0.1:5433/rainy_day`. This makes three tables and fills them with made-up insurance companies, policies and claims, which the start page shows. It empties them first. The second line makes half a million policies, to try out slow queries:
+
+```
+pnpm db:seed
+POLICIES_PER_TENANT=100000 pnpm db:seed
+```
+
+To use another local one, set `DATABASE_URL`. To start over with an empty database, which deletes the local data:
 
 ```
 docker compose down --volumes
@@ -117,71 +124,56 @@ terraform -chdir=infra/state init
 terraform -chdir=infra plan
 ```
 
-The plan shows no changes.
+While everything is built, the plan shows no changes.
+
+## Build and destroy everything on AWS
+
+```
+pnpm aws:up
+pnpm aws:down
+```
+
+Both need Docker, the GitHub program and an AWS CLI that is signed in. Terraform shows what it will do and asks for a `yes`, twice for `aws:up`. With `--yes` at the end nothing is asked.
+
+- `aws:up` takes the newest `main`. It builds both environments, fills both databases with made-up data, uploads the web app and checks both sites.
+- `aws:down` deletes both environments with everything in their databases. The state, the zone of the domain and the images stay.
+
+When one of them fails, fix the cause and run the same command again. If `aws:up` fails a second time, run `aws:down` first. While everything is destroyed, a merge starts a release that fails. That does no harm: the next `aws:up` takes the newest `main`.
+
+Right after `aws:up`, a computer that asked for a name in between can remember for some minutes that it did not exist.
 
 ## First setup on AWS
 
 Only for an empty AWS account.
 
-Requires Terraform 1.17, Docker and an AWS CLI that is signed in.
+1. The name of a bucket is unique in all of AWS, so another account needs another one in `infra/state/main.tf` and in both backends.
+2. The bucket cannot hold its own state before it exists. Move `infra/state/backend.tf` out of the folder, then:
 
-The bucket for the state comes first. It cannot hold its own state before it exists, so move `infra/state/backend.tf` out of the folder, then:
+   ```
+   terraform -chdir=infra/state init
+   terraform -chdir=infra/state apply
+   ```
 
-```
-terraform -chdir=infra/state init
-terraform -chdir=infra/state apply
-```
+3. Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
 
-Wait 15 minutes, because versioning was just turned on. Put `backend.tf` back and move the state into the bucket:
+   ```
+   terraform -chdir=infra/state init -migrate-state
+   terraform -chdir=infra init
+   ```
 
-```
-terraform -chdir=infra/state init -migrate-state
-```
+4. Set the name servers where the domain is registered, and wait until `dig +short NS rainydayplatform.com` shows them:
 
-The domain, the image store, the databases and the templates for the API's versions come next. Each template names the database of its environment, so Terraform creates those first, which takes about ten minutes. AWS issues certificates only for a domain it can check, and a service starts only with a version that exists:
+   ```
+   terraform -chdir=infra/state output name_servers
+   ```
 
-```
-terraform -chdir=infra init
-terraform -chdir=infra apply -target=aws_route53_zone.main -target=aws_ecs_task_definition.api -target=aws_iam_role_policy.execution -target=aws_iam_role_policy.api -target=aws_secretsmanager_tag.database
-terraform -chdir=infra output name_servers
-pnpm api:release staging --first-setup --empty-account
-pnpm api:release production --first-setup --empty-account
-```
+5. Create the environments on GitHub, see "The environments on GitHub". GitHub also needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way:
 
-The last two commands print the versions they registered, such as `rainy-day-api-staging:1`. Set the four name servers where the domain is registered. When `dig +short NS rainydayplatform.com` shows them, create the rest with those versions:
+   ```
+   aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
+   ```
 
-```
-terraform -chdir=infra plan -var 'api_task_definitions={ production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }'
-terraform -chdir=infra apply -var 'api_task_definitions={ production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }'
-```
-
-When this computer finds the new names, upload the web app and test both sites. Only a person can upload the very first page of production, because a release compares itself with the page that is live:
-
-```
-pnpm web:deploy staging
-pnpm web:deploy production --without-staging
-SITE=staging node --test tests/site.test.mjs
-SITE=production node --test tests/site.test.mjs
-```
-
-Then let GitHub release both. Create the environments first, see "The environments on GitHub". GitHub also needs the number of the AWS account to find its roles. The number gives no access, but it stays out of the public logs this way. And it needs the names of the web app's buckets, which are not secret:
-
-```
-aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
-terraform -chdir=infra output -raw web_bucket | gh variable set WEB_BUCKET --env production
-terraform -chdir=infra output -raw web_bucket_staging | gh variable set WEB_BUCKET --env staging
-gh workflow run release-api.yml --ref main
-gh workflow run release-web.yml --ref main
-```
-
-If the very first deployment of an environment fails, there is no earlier version to go back to. Wait until ECS has no deployment in progress, fix the cause and commit. If the fix changes the template in `infra/ecs.tf`, put the new template on AWS first, because the next command copies it from there:
-
-```
-terraform -chdir=infra plan -target=aws_ecs_task_definition.api
-terraform -chdir=infra apply -target=aws_ecs_task_definition.api
-```
-
-Run `pnpm api:release staging --first-setup`, then plan and apply with the version it prints. The plan must create or replace the service with exactly that version. If it keeps the failed one, add `-replace='aws_ecs_service.api["staging"]'`. For production, write `production` in both places.
+6. `pnpm aws:up`
 
 ## Release
 

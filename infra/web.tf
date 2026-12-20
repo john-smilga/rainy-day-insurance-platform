@@ -57,7 +57,7 @@ resource "aws_acm_certificate" "web" {
 resource "aws_route53_record" "web_certificate" {
   for_each = local.web_hosts
 
-  zone_id         = aws_route53_zone.main.zone_id
+  zone_id         = data.aws_route53_zone.main.zone_id
   name            = { for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_name }[each.key]
   type            = { for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_type }[each.key]
   records         = [{ for check in aws_acm_certificate.web[each.value].domain_validation_options : check.domain_name => check.resource_record_value }[each.key]]
@@ -260,7 +260,7 @@ resource "aws_route53_record" "web" {
     for pair in setproduct(keys(local.web_hosts), ["A", "AAAA"]) : "${pair[0]} ${pair[1]}" => { name = pair[0], type = pair[1], environment = local.web_hosts[pair[0]] }
   }
 
-  zone_id = aws_route53_zone.main.zone_id
+  zone_id = data.aws_route53_zone.main.zone_id
   name    = each.value.name
   type    = each.value.type
 

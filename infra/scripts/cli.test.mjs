@@ -319,6 +319,9 @@ for (const args of [[], ["push"], ["release"], ["web"], ["release", "now"], ["we
   ["rollback", "--from", "5", "--to", "4", "--to", "3"],
   ["rollback", "--from", "6", "--from", "5", "--to", "4"],
   ["web", "staging", "--to", "4"],
+  ["up", "staging"],
+  ["down", "--without-staging"],
+  ["release", "staging", "--yes"],
 ]) {
   test(`"${args.join(" ")}" only prints how to use it`, () => {
     const { status, text } = cli(args);

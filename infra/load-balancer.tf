@@ -1,57 +1,35 @@
 resource "aws_lb" "api" {
-  name                       = local.api_name
+  for_each = local.environments
+
+  name                       = each.value.api_name
   load_balancer_type         = "application"
   internal                   = false
-  subnets                    = [aws_subnet.public.id, aws_subnet.public_b.id]
-  security_groups            = [aws_security_group.load_balancer.id]
+  subnets                    = [aws_subnet.public[each.key].id, aws_subnet.public_b[each.key].id]
+  security_groups            = [aws_security_group.load_balancer[each.key].id]
   drop_invalid_header_fields = true
 
   depends_on = [aws_internet_gateway.main]
 }
 
 resource "aws_lb_listener" "https" {
-  load_balancer_arn = aws_lb.api.arn
+  for_each = local.environments
+
+  load_balancer_arn = aws_lb.api[each.key].arn
   port              = 443
   protocol          = "HTTPS"
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
-  certificate_arn   = aws_acm_certificate_validation.api["production"].certificate_arn
+  certificate_arn   = aws_acm_certificate_validation.api[each.key].certificate_arn
 
   default_action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.api["production"].arn
-  }
-}
-
-# The default above is production. Every copy gets the requests for its own name.
-resource "aws_lb_listener_rule" "api" {
-  for_each = local.copies
-
-  listener_arn = aws_lb_listener.https.arn
-
-  action {
-    type             = "forward"
     target_group_arn = aws_lb_target_group.api[each.key].arn
   }
-
-  condition {
-    host_header {
-      values = [each.value.api_host]
-    }
-  }
-}
-
-# Only after the rule: without it, a request for a copy would go to production.
-resource "aws_lb_listener_certificate" "api" {
-  for_each = local.copies
-
-  listener_arn    = aws_lb_listener.https.arn
-  certificate_arn = aws_acm_certificate_validation.api[each.key].certificate_arn
-
-  depends_on = [aws_lb_listener_rule.api]
 }
 
 resource "aws_lb_listener" "http" {
-  load_balancer_arn = aws_lb.api.arn
+  for_each = local.environments
+
+  load_balancer_arn = aws_lb.api[each.key].arn
   port              = 80
   protocol          = "HTTP"
 
@@ -74,7 +52,7 @@ resource "aws_lb_target_group" "api" {
   target_type          = "ip"
   protocol             = "HTTP"
   port                 = local.api_port
-  vpc_id               = aws_vpc.main.id
+  vpc_id               = aws_vpc.main[each.key].id
   deregistration_delay = 30
 
   health_check {

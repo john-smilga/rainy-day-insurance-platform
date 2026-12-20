@@ -1,13 +1,15 @@
 import express, { type Express } from "express";
-import type { CheckDatabase } from "./database.js";
+import { type CheckDatabase, logError } from "./database.js";
 import type { EnvironmentName } from "./environment-name.js";
+import type { LoadOverview } from "./overview.js";
 
 interface AppParts {
   checkDatabase: CheckDatabase;
+  loadOverview: LoadOverview;
   environmentName?: EnvironmentName | undefined;
 }
 
-export function createApp({ checkDatabase, environmentName }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -31,6 +33,16 @@ export function createApp({ checkDatabase, environmentName }: AppParts): Express
       .status(reachable ? 200 : 503)
       .set("Cache-Control", "no-store")
       .json({ status: reachable ? "ok" : "unavailable" });
+  });
+
+  app.get("/api/overview", async (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      res.json(await loadOverview());
+    } catch (error) {
+      logError(error);
+      res.status(503).json({ status: "unavailable" });
+    }
   });
 
   app.get("/api/hello", (_req, res) => {

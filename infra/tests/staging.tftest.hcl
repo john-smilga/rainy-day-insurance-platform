@@ -8,8 +8,13 @@ mock_provider "aws" {
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
   override_resource {
-    target          = aws_security_group.load_balancer
+    target          = aws_security_group.load_balancer["production"]
     values          = { id = "sg-load-balancer" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_security_group.load_balancer["staging"]
+    values          = { id = "sg-load-balancer-staging" }
     override_during = plan
   }
   override_resource {
@@ -23,8 +28,13 @@ mock_provider "aws" {
     override_during = plan
   }
   override_resource {
-    target          = aws_lb_listener.https
+    target          = aws_lb_listener.https["production"]
     values          = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:listener/app/example/0/0" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_lb_listener.https["staging"]
+    values          = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:listener/app/example/0/0-staging" }
     override_during = plan
   }
   override_resource {
@@ -35,6 +45,14 @@ mock_provider "aws" {
   override_resource {
     target          = aws_lb_target_group.api["staging"]
     values          = { arn = "arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/staging/0" }
+    override_during = plan
+  }
+  override_resource {
+    target = aws_acm_certificate.api["production"]
+    values = {
+      arn                       = "arn:aws:acm:us-east-1:000000000000:certificate/production"
+      domain_validation_options = [{ domain_name = "example.com", resource_record_name = "_check.example.com", resource_record_type = "CNAME", resource_record_value = "example.com" }]
+    }
     override_during = plan
   }
   override_resource {
@@ -70,10 +88,9 @@ mock_provider "aws" {
     values          = { arn = "arn:aws:iam::000000000000:role/staging-api" }
     override_during = plan
   }
-  override_resource {
-    target          = aws_ecr_repository.api
-    values          = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/example", repository_url = "registry.example.com/rainy-day-api" }
-    override_during = plan
+  override_data {
+    target = data.aws_ecr_repository.api
+    values = { arn = "arn:aws:ecr:us-east-1:000000000000:repository/example", repository_url = "registry.example.com/rainy-day-api" }
   }
   override_resource {
     target          = aws_cloudwatch_log_group.api["production"]
@@ -141,29 +158,15 @@ variables {
   api_task_definitions = { production = "rainy-day-api:1", staging = "rainy-day-api-staging:1" }
 }
 
-run "only_the_staging_name_leads_to_the_staging_api" {
+run "each_load_balancer_leads_only_to_its_own_api" {
   command = plan
 
   assert {
-    condition = { for name, rule in aws_lb_listener_rule.api : name => jsonencode([
-      rule.listener_arn == aws_lb_listener.https.arn,
-      one(rule.action).type,
-      one(rule.action).target_group_arn == aws_lb_target_group.api["staging"].arn,
-      one(one(rule.condition).host_header).values,
-    ]) } == { staging = jsonencode([true, "forward", true, ["api-staging.rainydayplatform.com"]]) }
-    error_message = "One rule must send exactly the staging name to the staging API."
-  }
-
-  assert {
-    condition     = aws_lb_listener.https.default_action[0].target_group_arn == aws_lb_target_group.api["production"].arn
-    error_message = "Everything else must go to production."
-  }
-
-  assert {
-    condition = { for name, item in aws_lb_listener_certificate.api : name => [item.listener_arn, item.certificate_arn] } == {
-      staging = ["arn:aws:elasticloadbalancing:us-east-1:000000000000:listener/app/example/0/0", "arn:aws:acm:us-east-1:000000000000:certificate/staging"]
+    condition = { for name, listener in aws_lb_listener.https : name => [listener.certificate_arn, one(listener.default_action).target_group_arn] } == {
+      production = ["arn:aws:acm:us-east-1:000000000000:certificate/production", "arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/production/0"]
+      staging    = ["arn:aws:acm:us-east-1:000000000000:certificate/staging", "arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/staging/0"]
     }
-    error_message = "The load balancer needs the certificate for the staging name."
+    error_message = "Each load balancer must use the certificate and the API of its own environment."
   }
 
   assert {
@@ -181,10 +184,10 @@ run "only_the_staging_name_leads_to_the_staging_api" {
       { for name, rule in aws_vpc_security_group_egress_rule.load_balancer : name => rule.referenced_security_group_id } == { production = "sg-production", staging = "sg-staging" } &&
       { for name, rule in aws_vpc_security_group_ingress_rule.api : name => [rule.security_group_id, rule.referenced_security_group_id] } == {
         production = ["sg-production", "sg-load-balancer"]
-        staging    = ["sg-staging", "sg-load-balancer"]
+        staging    = ["sg-staging", "sg-load-balancer-staging"]
       }
     )
-    error_message = "The load balancer must reach both containers, and nobody else may."
+    error_message = "Each load balancer must reach the container of its own environment, and nobody else may."
   }
 }
 
@@ -296,15 +299,13 @@ run "without_staging_only_production_is_left" {
       keys(aws_ecs_service.api), keys(aws_ecs_task_definition.api), keys(aws_iam_role.release), keys(aws_iam_role.release_web),
       keys(aws_iam_role.api), keys(aws_iam_role.execution), keys(aws_s3_bucket.web), keys(aws_cloudfront_distribution.web),
       keys(aws_cloudwatch_log_group.api), keys(aws_lb_target_group.api), keys(aws_acm_certificate.api), keys(aws_acm_certificate.web),
-      keys(aws_route53_record.api), keys(aws_vpc_security_group_ingress_rule.database),
+      keys(aws_route53_record.api), keys(aws_lb.api), keys(aws_nat_gateway.main), keys(aws_eip.nat), keys(aws_vpc_security_group_ingress_rule.database),
     ] : names == ["production"]])
     error_message = "Only production may be left."
   }
 
   assert {
     condition = (
-      length(aws_lb_listener_rule.api) == 0 &&
-      length(aws_lb_listener_certificate.api) == 0 &&
       length(aws_cloudfront_response_headers_policy.files) == 0 &&
       length(aws_cloudfront_response_headers_policy.api) == 0 &&
       toset(keys(aws_route53_record.web)) == toset(["rainydayplatform.com A", "rainydayplatform.com AAAA", "www.rainydayplatform.com A", "www.rainydayplatform.com AAAA"]) &&
@@ -314,7 +315,7 @@ run "without_staging_only_production_is_left" {
   }
 
   assert {
-    condition     = toset(keys(aws_db_instance.main)) == toset(["production", "staging"])
-    error_message = "Both databases must stay."
+    condition     = toset(keys(aws_db_instance.main)) == toset(["production", "staging"]) && toset(keys(aws_vpc.main)) == toset(["production", "staging"])
+    error_message = "Both databases must stay, each in its network."
   }
 }

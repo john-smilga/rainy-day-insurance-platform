@@ -6,10 +6,9 @@ mock_provider "aws" {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
-  override_resource {
-    target          = aws_ecr_repository.api
-    values          = { repository_url = "registry.example.com/rainy-day-api" }
-    override_during = plan
+  override_data {
+    target = data.aws_ecr_repository.api
+    values = { repository_url = "registry.example.com/rainy-day-api" }
   }
   override_resource {
     target          = aws_iam_role.execution["production"]

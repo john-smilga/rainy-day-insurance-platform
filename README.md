@@ -11,7 +11,7 @@ flowchart TB
   browser([Browser]) -->|HTTPS| cloudfront[CloudFront]
   cloudfront -->|pages and assets| s3[(Private S3 bucket)]
   cloudfront -->|"/api/* and /health"| alb[Application Load Balancer]
-  subgraph vpc ["VPC, two availability zones"]
+  subgraph vpc ["VPC of production, two availability zones"]
     subgraph public ["Public subnets"]
       alb
       nat[NAT gateway]
@@ -31,7 +31,26 @@ flowchart TB
   nat --> secrets[Secrets Manager]
 ```
 
-The drawing shows production. Staging, at `staging.rainydayplatform.com`, is a copy with its own CloudFront distribution, bucket, container, database, roles and logs. Both use the same network, load balancer and image store. The load balancer tells them apart by the name in the request.
+The drawing shows production. Staging, at `staging.rainydayplatform.com`, is a copy with everything of its own: CloudFront distribution, bucket, network, NAT gateway, load balancer, container, database, roles and logs. The two networks are not connected.
+
+```mermaid
+flowchart TB
+  subgraph shared ["Shared"]
+    images[(Image store)]
+    zone[Domain and DNS]
+    cluster[ECS cluster]
+  end
+  subgraph stagingNetwork ["Network of staging, 10.1.0.0/16"]
+    stagingBalancer[Load balancer] --> stagingApi[API] --> stagingData[(PostgreSQL)]
+  end
+  subgraph productionNetwork ["Network of production, 10.0.0.0/16"]
+    productionBalancer[Load balancer] --> productionApi[API] --> productionData[(PostgreSQL)]
+  end
+  images --> stagingApi
+  images --> productionApi
+```
+
+The two environments share the AWS account, the image store, the domain and the ECS cluster.
 
 - The bucket is private. Only this CloudFront distribution can read it, with signed requests.
 - The container accepts traffic from the load balancer's security group and from nothing else.
@@ -91,6 +110,24 @@ flowchart TB
 - One command puts an earlier API version back live from its stored image, without a build. It picks the last version that worked from the history ECS keeps. After that, merges stop releasing the API to production until someone starts a release by hand, so the bad version cannot return by accident. The rollback has its own role, which can upload and register nothing.
 - Assets have a hash in their name and are cached for a year. `index.html` is checked on every visit, so a new version shows up at once, and pages that are already open keep their older assets. A release can add assets but never replace one, and on production it replaces the page only if it is still the one it compared.
 
+## How everything is built and destroyed
+
+One command builds both environments from nothing, and one destroys them again, databases included.
+
+```mermaid
+flowchart LR
+  up([Build]) --> databases[Networks and databases]
+  databases --> versions[API image and its versions]
+  versions --> services["Load balancers, containers, CloudFront, DNS"]
+  services --> data[Made-up data]
+  data --> web[Web app]
+  web --> checks[Checks of both sites]
+  checks --> down([Destroy])
+```
+
+- Three things outlive it, kept in a Terraform folder of their own: the state, the zone of the domain with its name servers, and the images of the API.
+- The databases cannot be reached from outside. For a moment, one more container from the API's own image runs in the private network and fills three tables: insurance companies, their policies and the claims. The same script fills the local database.
+
 ## What a pull request goes through
 
 `main` changes only through a pull request, and only when three checks pass on GitHub.
@@ -131,7 +168,7 @@ apps/
 packages/
   eslint-config/  Lint rules for the whole repository
 infra/            Terraform: production and staging, with network, APIs, databases, load balancer, sites, DNS, release roles
-  scripts/        Release scripts
-  state/          Terraform: the bucket that holds the state
+  scripts/        Scripts for releases, and for building and destroying everything
+  state/          Terraform: what stays, which is the state, the domain's zone and the image store
 tests/            Checks of a running site, used on staging after each release
 ```

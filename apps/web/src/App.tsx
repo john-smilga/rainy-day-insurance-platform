@@ -7,16 +7,83 @@ import { Heading, Subheading } from "./components/heading";
 import { Navbar } from "./components/navbar";
 import { Sidebar, SidebarBody, SidebarHeader, SidebarItem, SidebarLabel, SidebarSection } from "./components/sidebar";
 import { SidebarLayout } from "./components/sidebar-layout";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./components/table";
+import { Text } from "./components/text";
+import { loadOverview, type Overview } from "./overview";
 
 const badgeColor = { checking: "zinc", up: "lime", down: "red" } as const;
+const claimColor: Record<string, "amber" | "sky" | "lime" | "red"> = { open: "amber", "in review": "sky", approved: "lime", rejected: "red" };
+
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const money = (cents: number) => dollars.format(cents / 100);
+const count = new Intl.NumberFormat("en-US");
+
+function DatabaseContent({ companies, latestClaims }: Overview) {
+  if (companies.length === 0) return <Text className="mt-2">The database is empty.</Text>;
+  return (
+    <>
+      <Table className="mt-2">
+        <TableHead>
+          <TableRow>
+            <TableHeader>Company</TableHeader>
+            <TableHeader className="text-right">Policies</TableHeader>
+            <TableHeader className="text-right">Claims</TableHeader>
+            <TableHeader className="text-right">Claimed</TableHeader>
+          </TableRow>
+        </TableHead>
+        <TableBody>
+          {companies.map((company) => (
+            <TableRow key={company.name}>
+              <TableCell className="font-medium">{company.name}</TableCell>
+              <TableCell className="text-right tabular-nums">{count.format(company.policies)}</TableCell>
+              <TableCell className="text-right tabular-nums">{count.format(company.claims)}</TableCell>
+              <TableCell className="text-right tabular-nums">{money(company.claimedCents)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      <Subheading className="mt-10">Latest claims</Subheading>
+      <Table className="mt-2">
+        <TableHead>
+          <TableRow>
+            <TableHeader>Policy</TableHeader>
+            <TableHeader>Company</TableHeader>
+            <TableHeader>What happened</TableHeader>
+            <TableHeader>Status</TableHeader>
+            <TableHeader className="text-right">Amount</TableHeader>
+            <TableHeader>Reported</TableHeader>
+          </TableRow>
+        </TableHead>
+        <TableBody>
+          {latestClaims.map((claim) => (
+            <TableRow key={claim.policyNumber}>
+              <TableCell className="tabular-nums">{claim.policyNumber}</TableCell>
+              <TableCell>{claim.company}</TableCell>
+              <TableCell>{claim.description}</TableCell>
+              <TableCell>
+                <Badge color={claimColor[claim.status] ?? "zinc"}>{claim.status}</Badge>
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{money(claim.amountCents)}</TableCell>
+              <TableCell className="tabular-nums">{claim.reportedOn}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </>
+  );
+}
 
 export function App() {
   const [api, setApi] = useState<ApiStatus | "checking">("checking");
+  const [overview, setOverview] = useState<Overview | "loading" | undefined>("loading");
 
   useEffect(() => {
     const controller = new AbortController();
     void checkApi(controller.signal).then((status) => {
       if (!controller.signal.aborted) setApi(status);
+    });
+    void loadOverview(controller.signal).then((answer) => {
+      if (!controller.signal.aborted) setOverview(answer);
     });
     return () => controller.abort();
   }, []);
@@ -51,6 +118,10 @@ export function App() {
           <Badge color={badgeColor[api]}>{api}</Badge>
         </DescriptionDetails>
       </DescriptionList>
+      <Subheading className="mt-10">Insurance companies</Subheading>
+      {overview === "loading" && <Text className="mt-2">Loading…</Text>}
+      {overview === undefined && <Text className="mt-2">The data cannot be loaded.</Text>}
+      {typeof overview === "object" && <DatabaseContent {...overview} />}
     </SidebarLayout>
   );
 }

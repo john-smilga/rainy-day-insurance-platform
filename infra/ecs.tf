@@ -10,6 +10,11 @@ resource "aws_cloudwatch_log_group" "api" {
   retention_in_days = 7
 }
 
+# Made by infra/state, so the images outlive everything here.
+data "aws_ecr_repository" "api" {
+  name = local.api_name
+}
+
 # Used by ECS itself to download the image and write logs.
 resource "aws_iam_role" "execution" {
   for_each = local.environments
@@ -52,7 +57,7 @@ resource "aws_iam_role_policy" "execution" {
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
         ]
-        Resource = aws_ecr_repository.api.arn
+        Resource = data.aws_ecr_repository.api.arn
       },
       {
         Effect   = "Allow"
@@ -115,7 +120,7 @@ resource "aws_ecs_task_definition" "api" {
 
   container_definitions = jsonencode([{
     name                   = local.api_container
-    image                  = "${aws_ecr_repository.api.repository_url}:set-by-release"
+    image                  = "${data.aws_ecr_repository.api.repository_url}:set-by-release"
     essential              = true
     readonlyRootFilesystem = true
 
@@ -181,7 +186,7 @@ resource "aws_ecs_service" "api" {
   health_check_grace_period_seconds = 30
 
   network_configuration {
-    subnets          = [aws_subnet.private.id, aws_subnet.private_b.id]
+    subnets          = [aws_subnet.private[each.key].id, aws_subnet.private_b[each.key].id]
     security_groups  = [aws_security_group.api[each.key].id]
     assign_public_ip = false
   }
@@ -217,12 +222,14 @@ resource "aws_ecs_service" "api" {
     aws_iam_role_policy.api,
     aws_iam_role_policy.execution,
     aws_lb_listener.https,
-    aws_lb_listener_rule.api,
     aws_route.nat,
     aws_route_table_association.private,
     aws_route_table_association.private_b,
     aws_vpc_security_group_egress_rule.https,
     aws_vpc_security_group_egress_rule.database,
     aws_vpc_security_group_ingress_rule.database,
+    aws_vpc_security_group_ingress_rule.api,
+    aws_vpc_security_group_ingress_rule.load_balancer,
+    aws_vpc_security_group_egress_rule.load_balancer,
   ]
 }
