@@ -1,8 +1,12 @@
 import { createApp } from "./app.js";
+import { readDatabaseConfig } from "./database-config.js";
+import { createDatabaseCheck, createPool, poolSettings } from "./database.js";
+import { createShutdown } from "./shutdown.js";
 import { configureTimeouts } from "./timeouts.js";
 
 const port = Number(process.env.PORT ?? 4000);
-const app = createApp();
+const database = createPool(poolSettings(readDatabaseConfig(process.env)));
+const app = createApp({ checkDatabase: createDatabaseCheck((sql) => database.query(sql)) });
 
 const server = app.listen(port, () => {
   // eslint-disable-next-line no-console -- shows in the logs that the API started
@@ -10,13 +14,13 @@ const server = app.listen(port, () => {
 });
 configureTimeouts(server);
 
-// ECS sends SIGTERM before it stops a container. Finish open requests, then exit.
-function shutdown(signal: string): void {
-  // eslint-disable-next-line no-console -- shows in the logs why the API stopped
-  console.log(`${signal} received, shutting down`);
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 10_000).unref();
-}
+const shutdown = createShutdown({ server, closeDatabase: () => database.end(), exit: (code) => process.exit(code) });
 
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+// ECS sends SIGTERM before it stops a container.
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.once(signal, () => {
+    // eslint-disable-next-line no-console -- shows in the logs why the API stopped
+    console.log(`${signal} received, shutting down`);
+    shutdown();
+  });
+}

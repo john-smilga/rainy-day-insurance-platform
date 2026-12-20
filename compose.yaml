@@ -1,0 +1,26 @@
+# The database for local development. The password is made up and protects nothing.
+services:
+  database:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: rainy_day
+      POSTGRES_PASSWORD: rainy_day
+      POSTGRES_DB: rainy_day
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - database:/var/lib/postgresql
+    healthcheck:
+      # Over the network, because PostgreSQL answers on its socket before its first setup is finished.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rainy_day", "-d", "rainy_day"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+networks:
+  default:
+    name: rainy-day
+
+volumes:
+  database:
+    name: rainy-day-database

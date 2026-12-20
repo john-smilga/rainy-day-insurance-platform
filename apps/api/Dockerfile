@@ -24,6 +24,7 @@ ENV NODE_ENV=production
 COPY --from=build /out/node_modules ./node_modules
 COPY --from=build /out/package.json ./
 COPY --from=build /out/dist ./dist
+COPY apps/api/certs ./certs
 
 USER node
 EXPOSE 4000

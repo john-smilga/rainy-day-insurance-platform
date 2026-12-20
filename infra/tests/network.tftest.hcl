@@ -180,7 +180,7 @@ run "the_container_reaches_out_through_the_nat_gateway_only" {
       aws_vpc_security_group_egress_rule.https.from_port == 443 &&
       aws_vpc_security_group_egress_rule.https.to_port == 443
     )
-    error_message = "The container may only open HTTPS connections."
+    error_message = "To the internet, the container may only open HTTPS connections."
   }
 }
 

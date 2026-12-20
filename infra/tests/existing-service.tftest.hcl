@@ -32,6 +32,22 @@ mock_provider "aws" {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
   }
+  override_resource {
+    target = aws_db_instance.main["production"]
+    values = {
+      address            = "production.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production", secret_status = "active" }]
+    }
+
+  }
+  override_resource {
+    target = aws_db_instance.main["staging"]
+    values = {
+      address            = "staging.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging", secret_status = "active" }]
+    }
+
+  }
 }
 
 run "create" {

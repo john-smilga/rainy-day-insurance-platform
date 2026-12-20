@@ -45,6 +45,27 @@ mock_provider "aws" {
     values          = { id = "subnet-private-b" }
     override_during = plan
   }
+  override_resource {
+    target = aws_db_instance.main["production"]
+    values = {
+      address            = "production.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production", secret_status = "active" }]
+    }
+    override_during = plan
+  }
+  override_resource {
+    target = aws_db_instance.main["staging"]
+    values = {
+      address            = "staging.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging", secret_status = "active" }]
+    }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.api
+    values          = { arn = "arn:aws:iam::000000000000:role/api" }
+    override_during = plan
+  }
 }
 
 variables {
@@ -96,7 +117,7 @@ run "the_release_role_can_only_release_the_api" {
       ], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
       RegisterVersion            = ["Allow", "ecs:RegisterTaskDefinition", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
       TagVersionWhileRegistering = ["Allow", "ecs:TagResource", "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*"]
-      HandOverExecutionRole      = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/execution"]
+      HandOverRoles              = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/execution", "arn:aws:iam::000000000000:role/api"]]
       ReadService                = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       RunVersion                 = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       ListContainers             = ["Allow", "ecs:ListTasks", "*"]
@@ -122,7 +143,7 @@ run "the_release_role_can_only_release_the_api" {
         NumericEquals               = { "ecs:task-cpu" = "256", "ecs:task-memory" = "512" }
       })
       TagVersionWhileRegistering = jsonencode({ StringEquals = { "ecs:CreateAction" = "RegisterTaskDefinition" } })
-      HandOverExecutionRole      = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      HandOverRoles              = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
       ReadService                = "null"
       RunVersion = jsonencode({
         ArnLike                     = { "ecs:task-definition" = "arn:aws:ecs:us-east-1:000000000000:task-definition/rainy-day-api:*" }
@@ -211,14 +232,14 @@ run "only_the_rollback_workflow_on_main_goes_back" {
 
   assert {
     condition = { for s in jsondecode(aws_iam_role_policy.rollback.policy).Statement : s.Sid => [s.Effect, s.Action, s.Resource] } == {
-      ReadTaskDefinitions   = ["Allow", "ecs:DescribeTaskDefinition", "*"]
-      ReadImages            = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
-      ReadService           = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
-      RunVersion            = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
-      HandOverExecutionRole = ["Allow", "iam:PassRole", "arn:aws:iam::000000000000:role/execution"]
-      ListContainers        = ["Allow", "ecs:ListTasks", "*"]
-      ReadContainers        = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
-      ListDeployments       = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      ReadTaskDefinitions = ["Allow", "ecs:DescribeTaskDefinition", "*"]
+      ReadImages          = ["Allow", ["ecr:DescribeImages", "ecr:DescribeRepositories"], "arn:aws:ecr:us-east-1:000000000000:repository/rainy-day-api"]
+      ReadService         = ["Allow", "ecs:DescribeServices", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      RunVersion          = ["Allow", "ecs:UpdateService", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
+      HandOverRoles       = ["Allow", "iam:PassRole", ["arn:aws:iam::000000000000:role/execution", "arn:aws:iam::000000000000:role/api"]]
+      ListContainers      = ["Allow", "ecs:ListTasks", "*"]
+      ReadContainers      = ["Allow", "ecs:DescribeTasks", "arn:aws:ecs:us-east-1:000000000000:task/rainy-day/*"]
+      ListDeployments     = ["Allow", "ecs:ListServiceDeployments", "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api"]
       ReadDeployments = ["Allow", ["ecs:DescribeServiceDeployments", "ecs:DescribeServiceRevisions"], [
         "arn:aws:ecs:us-east-1:000000000000:service/rainy-day/rainy-day-api",
         "arn:aws:ecs:us-east-1:000000000000:service-deployment/rainy-day/rainy-day-api/*",
@@ -246,11 +267,11 @@ run "only_the_rollback_workflow_on_main_goes_back" {
           "ecs:propagate-tags"         = "SERVICE"
         }
       })
-      HandOverExecutionRole = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
-      ListContainers        = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
-      ReadContainers        = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
-      ListDeployments       = "null"
-      ReadDeployments       = "null"
+      HandOverRoles   = jsonencode({ StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } })
+      ListContainers  = jsonencode({ ArnEquals = { "ecs:cluster" = "arn:aws:ecs:us-east-1:000000000000:cluster/rainy-day" } })
+      ReadContainers  = jsonencode({ StringEquals = { "aws:ResourceTag/Project" = "rainy-day-insurance-platform" } })
+      ListDeployments = "null"
+      ReadDeployments = "null"
     }
     error_message = "Each right must keep its limits."
   }

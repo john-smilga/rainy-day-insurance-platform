@@ -8,6 +8,12 @@ const OLD = "aaaaaaaaaaaa";
 const ARN = "arn:aws:ecs:us-east-1:000000000000:task-definition";
 const TAGS = [{ key: "Project", value: "rainy-day-insurance-platform" }];
 
+const ENVIRONMENT = [
+  { name: "PORT", value: "4000" },
+  { name: "DATABASE_HOST", value: "database.example.com" },
+  { name: "DATABASE_SECRET_ARN", value: "made-up-secret-arn" },
+];
+
 const template = (changes = {}) => ({
   taskDefinitionArn: `${ARN}/rainy-day-api-template:3`,
   family: "rainy-day-api-template",
@@ -18,10 +24,11 @@ const template = (changes = {}) => ({
   registeredAt: "2026-01-01",
   registeredBy: "someone",
   executionRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-execution",
+  taskRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-task",
   requiresCompatibilities: ["FARGATE"],
   cpu: "256",
   memory: "512",
-  containerDefinitions: [{ name: "api", image: `${REPO}:set-by-release`, environment: [{ name: "PORT", value: "4000" }] }],
+  containerDefinitions: [{ name: "api", image: `${REPO}:set-by-release`, environment: ENVIRONMENT }],
   ...changes,
 });
 
@@ -202,10 +209,11 @@ test("a version is the template with another family and image, without what AWS 
   assert.deepEqual(io.versions[6], {
     family: "rainy-day-api",
     executionRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-execution",
+    taskRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-task",
     requiresCompatibilities: ["FARGATE"],
     cpu: "256",
     memory: "512",
-    containerDefinitions: [{ name: "api", image: `${REPO}:${NEW}`, environment: [{ name: "PORT", value: "4000" }] }],
+    containerDefinitions: [{ name: "api", image: `${REPO}:${NEW}`, environment: ENVIRONMENT }],
     tags: TAGS,
   });
 });
@@ -262,7 +270,9 @@ for (const [name, change] of [
   ["its tags", (io) => (io.tags = [])],
   ["its tags", (io) => (io.tags = [...TAGS, { key: "Extra", value: "made-up" }])],
   ["its execution role", (io) => (io.template = template({ executionRoleArn: "arn:aws:iam::000000000000:role/other" }))],
-  ["a role for the API itself", (io) => (io.template = template({ taskRoleArn: "arn:aws:iam::000000000000:role/other" }))],
+  ["the role of the API itself", (io) => (io.template = template({ taskRoleArn: undefined }))],
+  ["the role of the API itself", (io) => (io.template = template({ taskRoleArn: "arn:aws:iam::000000000000:role/other" }))],
+  ["the role of the API itself", (io) => (io.template = template({ taskRoleArn: "arn:aws:iam::999999999999:role/rainy-day-api-task" }))],
   ["its image", (io) => (io.template.containerDefinitions[0].image = "other.example.com/api:set-by-release")],
   ["its container", (io) => (io.template.containerDefinitions[0].name = "other")],
 ]) {
@@ -732,6 +742,14 @@ test("never goes back to a version that would leave automatic releases on", asyn
   changedNothing(io);
   await rollback(io, { from: 8, to: 6 });
   await assert.rejects(releaseNext(io, { byMerge: true }), /paused/);
+});
+
+test("a version from before the database can be put back, without the role of the API", async () => {
+  const io = withVersions([7, 8]);
+  delete io.versions[7].taskRoleArn;
+  io.versions[7].containerDefinitions[0].environment = [{ name: "PORT", value: "4000" }];
+  await rollback(io, { from: 8, to: 7 });
+  assert.equal(runs(io), 7);
 });
 
 test("says so when there is nothing to go back to", async () => {

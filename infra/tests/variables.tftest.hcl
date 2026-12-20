@@ -21,6 +21,27 @@ mock_provider "aws" {
     values          = { arn = "arn:aws:logs:us-east-1:000000000000:log-group:example" }
     override_during = plan
   }
+  override_resource {
+    target = aws_db_instance.main["production"]
+    values = {
+      address            = "production.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production", secret_status = "active" }]
+    }
+    override_during = plan
+  }
+  override_resource {
+    target = aws_db_instance.main["staging"]
+    values = {
+      address            = "staging.example.com"
+      master_user_secret = [{ kms_key_id = "made-up", secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-staging", secret_status = "active" }]
+    }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.api
+    values          = { arn = "arn:aws:iam::000000000000:role/api" }
+    override_during = plan
+  }
 }
 
 run "the_template_is_never_a_version_to_run" {
@@ -34,6 +55,27 @@ run "the_template_is_never_a_version_to_run" {
       jsondecode(aws_ecs_task_definition.api.container_definitions)[0].image == "registry.example.com/rainy-day-api:set-by-release"
     )
     error_message = "The template must have its own family and no real image."
+  }
+}
+
+run "the_api_gets_the_production_database_and_no_password" {
+  command = plan
+  variables { api_task_definition = "rainy-day-api:1" }
+
+  assert {
+    condition = jsondecode(aws_ecs_task_definition.api.container_definitions)[0].environment == [
+      { name = "PORT", value = "4000" },
+      { name = "DATABASE_HOST", value = "production.example.com" },
+      { name = "DATABASE_NAME", value = "rainy_day" },
+      { name = "DATABASE_USER", value = "rainy_day_admin" },
+      { name = "DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production" },
+    ]
+    error_message = "The container must get where the database is, and only where its password is kept."
+  }
+
+  assert {
+    condition     = aws_ecs_task_definition.api.task_role_arn == "arn:aws:iam::000000000000:role/api"
+    error_message = "The API must run with its own role."
   }
 }
 

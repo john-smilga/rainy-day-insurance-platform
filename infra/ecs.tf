@@ -8,7 +8,7 @@ resource "aws_cloudwatch_log_group" "api" {
   retention_in_days = 7
 }
 
-# Used by ECS itself to download the image and write logs. The API has no role of its own.
+# Used by ECS itself to download the image and write logs.
 resource "aws_iam_role" "execution" {
   name = "${local.api_name}-execution"
 
@@ -57,6 +57,27 @@ resource "aws_iam_role_policy" "execution" {
   })
 }
 
+# Used by the API while it runs.
+resource "aws_iam_role" "api" {
+  name               = "${local.api_name}-task"
+  assume_role_policy = aws_iam_role.execution.assume_role_policy
+}
+
+resource "aws_iam_role_policy" "api" {
+  name = "read-the-database-password"
+  role = aws_iam_role.api.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = aws_db_instance.main["production"].master_user_secret[0].secret_arn
+      Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
+    }]
+  })
+}
+
 resource "aws_ecs_cluster" "main" {
   name = "rainy-day"
 }
@@ -70,6 +91,7 @@ resource "aws_ecs_task_definition" "api" {
   cpu                      = 256
   memory                   = 512
   execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = aws_iam_role.api.arn
 
   # Terraform never removes a version from AWS.
   skip_destroy = true
@@ -85,7 +107,14 @@ resource "aws_ecs_task_definition" "api" {
     essential              = true
     readonlyRootFilesystem = true
 
-    environment  = [{ name = "PORT", value = tostring(local.api_port) }]
+    # None of these is secret. The API reads the password itself, see the role above.
+    environment = [
+      { name = "PORT", value = tostring(local.api_port) },
+      { name = "DATABASE_HOST", value = aws_db_instance.main["production"].address },
+      { name = "DATABASE_NAME", value = aws_db_instance.main["production"].db_name },
+      { name = "DATABASE_USER", value = aws_db_instance.main["production"].username },
+      { name = "DATABASE_SECRET_ARN", value = aws_db_instance.main["production"].master_user_secret[0].secret_arn },
+    ]
     portMappings = [{ containerPort = local.api_port, hostPort = local.api_port, protocol = "tcp" }]
 
     # ECS ignores the HEALTHCHECK in the Dockerfile, so the same check is repeated here.
@@ -164,11 +193,14 @@ resource "aws_ecs_service" "api" {
   }
 
   depends_on = [
+    aws_iam_role_policy.api,
     aws_iam_role_policy.execution,
     aws_lb_listener.https,
     aws_route.nat,
     aws_route_table_association.private,
     aws_route_table_association.private_b,
     aws_vpc_security_group_egress_rule.https,
+    aws_vpc_security_group_egress_rule.database,
+    aws_vpc_security_group_ingress_rule.database,
   ]
 }
