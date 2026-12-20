@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { makePreview, removePreview } from "./preview.mjs";
+import { makePreview, removePreview, sweepPreviews } from "./preview.mjs";
 
 const SETTINGS = {
   bucket: `rainy-day-web-preview-${"0".repeat(26)}`,
@@ -17,11 +17,12 @@ const COMMIT = "b".repeat(40);
 const BUILD = { "index.html": `<meta name="commit" content="${COMMIT}">`, "assets/app-aaa.js": "start()" };
 const SITE = "https://pr-25.preview.rainydayplatform.com";
 
-function fakeAccount({ stacks = ["pr-25", "pr-2"], outputs = { taskDefinition: "preview:7" }, exitCode = 0, settings = SETTINGS } = {}) {
+function fakeAccount({ closed = [], stacks = ["pr-25", "pr-2"], outputs = { taskDefinition: "preview:7" }, exitCode = 0, settings = SETTINGS } = {}) {
   const asked = [];
   const run = (program, args, options = {}) => {
     asked.push({ program, args, options });
     const words = [program, ...args].join(" ");
+    if (program === "gh") return closed.some((number) => args[1].endsWith(`/pulls/${number}`)) ? "closed" : "open";
     if (program === "git") return args[0] === "status" ? "" : COMMIT;
     if (args[1] === "describe-images") throw new Error("ImageNotFoundException");
     if (words.startsWith("aws s3 cp")) return JSON.stringify(settings);
@@ -146,7 +147,7 @@ const file = readFileSync(new URL("../../.github/workflows/preview.yml", import.
 const [makeJob, removeJob] = ["make", "remove"].map((name) => new RegExp(`^ {2}${name}:\\n(?: {4}.*\\n|\\n(?= {4}))+`, "m").exec(file)[0]);
 
 test("a preview is made from exactly the commit of the pull request, then its site is tested", () => {
-  assert.match(makeJob, /if: github\.event_name == 'pull_request' && vars\.STAGING_EXISTS == 'true' && .*head\.repo\.full_name == github\.repository/);
+  assert.match(makeJob, /if: github\.event_name == 'pull_request' && github\.event\.action != 'closed' && vars\.STAGING_EXISTS == 'true' && .*head\.repo\.full_name == github\.repository/);
   assert.match(makeJob, /^ {10}ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m);
   // An old job that is started again must not bring back a preview that is gone, or an older commit.
   assert.ok(makeJob.includes('test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq \'.state + " " + .head.sha\')" = "open $COMMIT"'));
@@ -162,11 +163,13 @@ test("a preview is made from exactly the commit of the pull request, then its si
   assert.match(makeJob, /persist-credentials: false/);
 });
 
-test("the workflow removes with the code of main, and takes only the number from the pull request", () => {
+test("the workflow removes with the scripts of main, and takes only the number from the pull request", () => {
   const workflow = file.replace(makeJob, "");
-  assert.match(removeJob, /if: github\.event_name == 'pull_request_target' && /);
+  assert.match(removeJob, /if: github\.event_name == 'pull_request' && github\.event\.action == 'closed' && /);
   assert.match(workflow, /^name: Preview$/m);
-  assert.match(workflow, /^ {2}pull_request_target:\n {4}types: \[closed\]$/m);
+  assert.match(workflow, /^ {4}types: \[opened, synchronize, reopened, closed\]$/m);
+  // GitHub refuses the other event in a public repository.
+  assert.doesNotMatch(workflow, /pull_request_target/);
   assert.match(workflow, /^ {10}ref: main$/m);
   assert.deepEqual(removeJob.match(/run: .*/g), [
     'run: test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .state)" = closed',
@@ -185,4 +188,18 @@ test("a person cannot make a preview that no pull request would remove", async (
   const { io, asked } = fakeAccount();
   await assert.rejects(makePreview({ ...io, onGitHub: false }, 25), /Only the workflow/);
   assert.equal(asked.length, 0);
+});
+
+test("the daily round removes only the previews of closed pull requests, and goes on after a failure", async () => {
+  const { io, asked } = fakeAccount({ stacks: ["pr-25", "pr-2", "pr-7", "other"], closed: [25, 7] });
+  const run = (program, args, options) => {
+    if (args[0] === "destroy" && args.includes("pr-25")) throw new Error("made up");
+    return io.run(program, args, options);
+  };
+  await assert.rejects(sweepPreviews({ ...io, run }), /^Error: Not removed completely: pr-25\.$/);
+  assert.deepEqual(asked.filter(({ args }) => args[0] === "destroy").map(({ args }) => args[2]), ["pr-7"]);
+});
+
+test("Pulumi can remove a preview without the compiled program", () => {
+  assert.doesNotMatch(readFileSync(new URL("../preview/Pulumi.yaml", import.meta.url), "utf8"), /^main:/m);
 });

@@ -143,3 +143,18 @@ export async function removePreview(io, number) {
   }
   io.log(`Nothing is left of the preview ${name}.`);
 }
+
+/** Removes the previews whose pull request is closed. One that fails does not keep the others. */
+export async function sweepPreviews(io) {
+  const failed = [];
+  for (const name of listStacks(io)) {
+    const number = Number(/^pr-([1-9][0-9]{0,4})$/.exec(name)?.[1]);
+    if (!number) continue;
+    try {
+      if (io.run("gh", ["api", `repos/{owner}/{repo}/pulls/${number}`, "--jq", ".state"]) === "closed") await removePreview(io, number);
+    } catch {
+      failed.push(name);
+    }
+  }
+  if (failed.length > 0) throw new PublicError(`Not removed completely: ${failed.join(", ")}.`);
+}

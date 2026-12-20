@@ -4,10 +4,11 @@ name: Preview
 on:
   pull_request:
     branches: [main]
-  # When one closes. GitHub starts nothing else for a pull request with a conflict. It runs this file and the code
-  # from main, never anything from the pull request.
-  pull_request_target:
-    types: [closed]
+    types: [opened, synchronize, reopened, closed]
+  # GitHub starts nothing when a pull request with a conflict closes, so once a day the rest is removed.
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +17,7 @@ permissions:
 
 # One at a time for each pull request, never stopped halfway, and a waiting removal is never dropped.
 concurrency:
-  group: preview-${{ github.event.pull_request.number }}
+  group: preview-${{ github.event.pull_request.number || 'sweep' }}
   cancel-in-progress: false
   queue: max
 
@@ -24,7 +25,7 @@ jobs:
   make:
     name: Make the preview
     # A pull request from a fork gets no access to AWS. Without staging, start the job again once everything is built.
-    if: github.event_name == 'pull_request' && vars.STAGING_EXISTS == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && vars.STAGING_EXISTS == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     # The container on AWS is ARM, so the image is built on ARM.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -69,7 +70,7 @@ jobs:
   remove:
     name: Remove the preview
     # A pull request from a fork never had one, and without staging there are none.
-    if: github.event_name == 'pull_request_target' && vars.STAGING_EXISTS == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && vars.STAGING_EXISTS == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
@@ -98,3 +99,29 @@ jobs:
       - run: node infra/scripts/cli.mjs preview-remove "$NUMBER"
         env:
           NUMBER: ${{ github.event.pull_request.number }}
+
+  sweep:
+    name: Remove the previews of closed pull requests
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.STAGING_EXISTS == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: preview
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
+        with:
+          pulumi-version: 3.281.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/rainy-day-preview
+          mask-aws-account-id: true
+      - run: node infra/scripts/cli.mjs preview-sweep
+        env:
+          GH_TOKEN: ${{ github.token }}

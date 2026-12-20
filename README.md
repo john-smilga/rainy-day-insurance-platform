@@ -176,7 +176,7 @@ flowchart TB
 - Every new commit updates the preview. While its API is stopped, short-lived containers make the database new, run the migrations of the branch and fill it. Then the API starts, the web app is uploaded and the tests of the site run.
 - Previews have their own image store, so production can never start an image from one.
 - They share the database users of staging, because all data there is made up. Pull requests from forks get no preview and no access to AWS.
-- The removal runs the workflow and scripts of `main`. An address without a preview gives an error and never shows staging.
+- The removal runs the scripts of `main`. A daily job removes the previews of closed pull requests that are still there. An address without a preview gives an error and never shows staging.
 
 ## Tech
 
