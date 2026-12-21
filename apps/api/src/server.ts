@@ -11,6 +11,7 @@ import { chooseFileStore, fileStoreFor } from "./documents/file-store.js";
 import { readEnvironmentName } from "./environment-name.js";
 import { createHistoryStore } from "./history.js";
 import { log } from "./log.js";
+import { createNoteStore } from "./note-store.js";
 import { createOrganisationLookup } from "./organisations.js";
 import { createOrganisationOverview, createOverview } from "./overview.js";
 import { createShutdown } from "./shutdown.js";
@@ -36,6 +37,7 @@ const app = createApp({
   conditions: createConditionStore(query, transaction),
   templates: createTemplateStore(query, transaction),
   tasks: createTaskStore(query),
+  notes: createNoteStore(query, transaction),
 });
 
 const server = app.listen(port, () => {

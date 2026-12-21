@@ -630,7 +630,7 @@ describe("the decision on a claim", () => {
     );
   });
 
-  it("draws the incident details, the stage, the owner, the decision, the documents and the history as sections without keys of their own, so they never share one", () => {
+  it("draws the incident details, the stage, the owner, the decision, the documents, the notes and the history as sections without keys of their own, so they never share one", () => {
     const props = {
       organisationId: 2,
       claim: { ...OPEN, ownerId: null, owner: null },
@@ -654,22 +654,62 @@ describe("the decision on a claim", () => {
     };
     const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null, null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null, null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
-    for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "History"]) expect(html).toContain(text);
+    for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "Notes", "History"]) expect(html).toContain(text);
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
     // The history comes last, below the documents, and follows every load of the claim.
-    expect(html.indexOf(">Documents<")).toBeLessThan(html.indexOf(">History<"));
+    expect(html.indexOf(">Documents<")).toBeLessThan(html.indexOf(">Notes<"));
+    expect(html.indexOf(">Notes<")).toBeLessThan(html.indexOf(">History<"));
     expect(Array.isArray(children) && children.at(-1)?.props).toEqual({ organisationId: 2, claimId: OPEN.id, loadedAt: 0, pending: false, uploads: 0 });
     // A confirmed upload counts one more, which the history follows.
     const onUploaded = () => undefined;
     const counted = SectionStack({ ...props, busy: false, onBusy: () => undefined, uploads: 2, onUploaded });
     const parts: unknown = counted.props.children;
-    expect(Array.isArray(parts) && [parts.at(-2)?.props.onUploaded, parts.at(-1)?.props.uploads]).toEqual([onUploaded, 2]);
+    expect(Array.isArray(parts) && [parts.at(-3)?.props.onUploaded, parts.at(-1)?.props.uploads]).toEqual([onUploaded, 2]);
     // The history holds a downloaded file while the session is checked again, as the documents do.
     const checking = SectionStack({ ...props, pending: true, busy: false, onBusy: () => undefined });
     const held: unknown = checking.props.children;
-    expect(Array.isArray(held) && [held.at(-2)?.props.pending, held.at(-1)?.props.pending]).toEqual([true, true]);
+    expect(Array.isArray(held) && [held.at(-3)?.props.pending, held.at(-1)?.props.pending]).toEqual([true, true]);
+  });
+
+  it("draws the notes between the documents and the history, with the permission of the person, and counts a confirmed note as an upload", () => {
+    const props = {
+      organisationId: 2,
+      claim: { ...OPEN, ownerId: null, owner: null },
+      loadedAt: 5,
+      pending: false,
+      canDecide: false,
+      ownClaim: false,
+      canUpload: false,
+      canOwn: false,
+      canAssign: false,
+      canEdit: false,
+      canStage: false,
+      canClose: false,
+      personId: 6,
+      onAttempt: () => 1,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
+      onReload: () => undefined,
+      note: "",
+      onNote: () => undefined,
+    };
+    let counted = 0;
+    const notesOf = (extra: { canAddNotes?: boolean }) => {
+      const children: unknown = SectionStack({ ...props, ...extra, busy: false, onBusy: () => undefined, onUploaded: () => (counted += 1) }).props.children;
+      return Array.isArray(children) ? children.at(-2) : undefined;
+    };
+    expect(notesOf({ canAddNotes: true })?.props).toMatchObject({ organisationId: 2, claimId: OPEN.id, loadedAt: 5, canAdd: true });
+    expect(notesOf({})?.props.canAdd).toBe(false);
+    // The draft is the page's, passed down, so it stays while the sections are gone for a while.
+    const kept = { body: "Made-up kept note", target: { id: 11, author: "Avery Made-up", createdAt: "2026-12-20T15:00:00.000Z" } };
+    const onNoteDraft = () => undefined;
+    const children: unknown = SectionStack({ ...props, noteDraft: kept, onNoteDraft, busy: false, onBusy: () => undefined }).props.children;
+    expect(Array.isArray(children) && [children.at(-2)?.props.draft, children.at(-2)?.props.onDraft]).toEqual([kept, onNoteDraft]);
+    expect(notesOf({})?.props.draft).toEqual({ body: "", target: null });
+    notesOf({ canAddNotes: true })?.props.onAdded();
+    expect(counted).toBe(1);
   });
 
   it("turns Approve off while blocking conditions are open, with the reason, and keeps Reject on", () => {

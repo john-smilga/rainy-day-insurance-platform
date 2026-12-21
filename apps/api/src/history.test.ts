@@ -230,6 +230,14 @@ describe("pickFields", () => {
     }
   });
 
+  it("reads only the note a note corrects, never the hash of its text", () => {
+    const sha = "a".repeat(64);
+    expect(Object.keys(HISTORY_FIELDS["note.added"])).toEqual(["correctsId"]);
+    expect(pickFields("note.added", { correctsId: null, bodySha256: sha })).toEqual({ correctsId: null });
+    expect(pickFields("note.added", { correctsId: 11, bodySha256: sha, body: "Made-up note." })).toEqual({ correctsId: 11 });
+    for (const correctsId of [0, 1.5, "11", 2_147_483_648]) expect(pickFields("note.added", { correctsId, bodySha256: sha })).toEqual({});
+  });
+
   it("keeps a status of a condition of the right form even when it is not known yet, and drops any other, and a title past 120", () => {
     for (const status of ["cleared", "on_hold"]) expect(pickFields("condition.status_changed", { status })).toEqual({ status });
     for (const status of ["Cleared", "on hold", "_x", "x".repeat(41), null, 7]) expect(pickFields("condition.status_changed", { status })).toEqual({});

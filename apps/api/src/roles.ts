@@ -13,7 +13,8 @@ export type Role = (typeof ROLES)[number];
  * an open or received condition, with a note, and reopen a waived one. A role with `conditions.waive` has
  * `conditions.clear`, and one with `conditions.clear` has `conditions.manage`. `library.manage`: may add entries to the
  * organisation's library of standard conditions, change them and turn them off or on again; everyone who views claims
- * may read the library.
+ * may read the library. `notes.add`: may add a staff note to any claim of the organisation, decided ones too, and
+ * correct any earlier note of it with a later one; everyone who views claims may read the notes, and nobody changes one.
  */
 export const PERMISSIONS = [
   "claims.view",
@@ -29,6 +30,7 @@ export const PERMISSIONS = [
   "conditions.clear",
   "conditions.waive",
   "library.manage",
+  "notes.add",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -37,8 +39,19 @@ export type Permission = (typeof PERMISSIONS)[number];
  * apart from the people who decide claims; the admin keeps the organisation's settings, such as its library.
  */
 const GRANTS: Record<Role, readonly Permission[]> = {
-  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage"],
-  adjuster: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage", "conditions.manage", "conditions.clear"],
+  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage", "notes.add"],
+  adjuster: [
+    "claims.view",
+    "claims.file",
+    "claims.edit",
+    "documents.upload",
+    "claims.decide",
+    "claims.own",
+    "claims.stage",
+    "conditions.manage",
+    "conditions.clear",
+    "notes.add",
+  ],
   manager: [
     "claims.view",
     "claims.file",
@@ -52,6 +65,7 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     "conditions.clear",
     "conditions.waive",
     "library.manage",
+    "notes.add",
   ],
   admin: ["claims.view", "library.manage"],
 };

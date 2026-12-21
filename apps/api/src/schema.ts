@@ -349,6 +349,44 @@ export const conditionDocuments = pgTable(
 );
 
 /**
+ * Staff notes on a claim, never changed and never shown to a customer. A mistake is fixed by a correction: a later note
+ * that names the note it corrects. The rules every writer keeps are in 0017_claim_notes.sql.
+ */
+export const claimNotes = pgTable(
+  "claim_notes",
+  {
+    // By default, so the seed can still give its own ids. It then moves the sequence past them.
+    id: integer().primaryKey().generatedByDefaultAsIdentity({ name: "claim_notes_id_seq" }),
+    // Not empty, said for each column: a composite foreign key with one empty column is not checked.
+    tenantId: integer("tenant_id").notNull(),
+    claimId: integer("claim_id").notNull(),
+    // The person who wrote it, of the note's organisation.
+    authorId: integer("author_id").notNull(),
+    body: text().notNull(),
+    // The earlier note of the same claim this one corrects. Empty for a note that corrects nothing.
+    correctsId: integer("corrects_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    // A seed of an older API deletes claims without knowing this table, so the notes go with their claim.
+    foreignKey({ name: "claim_notes_claim", columns: [table.tenantId, table.claimId], foreignColumns: [claims.tenantId, claims.id] }).onDelete("cascade"),
+    foreignKey({ name: "claim_notes_author", columns: [table.tenantId, table.authorId], foreignColumns: [people.tenantId, people.id] }),
+    // A correction names a note of the same claim and organisation.
+    foreignKey({
+      name: "claim_notes_corrects",
+      columns: [table.tenantId, table.claimId, table.correctsId],
+      foreignColumns: [table.tenantId, table.claimId, table.id],
+    }).onDelete("cascade"),
+    // The key a correction points at, and the notes of one claim, newest first.
+    unique("claim_notes_tenant_id_claim_id_id").on(table.tenantId, table.claimId, table.id),
+    // Counted in code points, as the API counts them, with more than spaces, tabs or newlines.
+    check("claim_notes_body", sql`char_length(${table.body}) BETWEEN 1 AND 2000`),
+    check("claim_notes_body_text", sql`${table.body} ~ '[^[:space:]]'`),
+    check("claim_notes_corrects_earlier", sql`${table.correctsId} < ${table.id}`),
+  ],
+);
+
+/**
  * The history: one row for each change of a claim or a document. Triggers of the database write it in the same
  * transaction as the change, so a change never commits without its row. The API's user may only read it. No foreign
  * keys, because the history outlives what it describes.

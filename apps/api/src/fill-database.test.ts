@@ -23,11 +23,13 @@ test("fills the tables in one go, with the history off and on again, and counts 
     conditions: 24,
     // The ten starter entries of each of the two organisations with people.
     templates: 20,
+    // A note on every third claim of each tenant, four, and a second one on every sixth, two.
+    notes: 12,
     // Every claim filed by someone, every change of owner, every condition added and the eight that moved, every
-    // claim's state, and every entry of the library.
-    auditEntries: 20 + 18 + 24 + 8 + 20 + 20,
+    // note, every claim's state, and every entry of the library.
+    auditEntries: 20 + 18 + 24 + 8 + 12 + 20 + 20,
   });
-  expect(done.slice(0, 15)).toEqual([
+  expect(done.slice(0, 16)).toEqual([
     "BEGIN",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
@@ -42,15 +44,17 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
+    "ALTER TABLE claim_notes",
     "TRUNCATE audit_log RESTART",
   ]);
   // The links first: they point at documents and conditions.
-  expect(done.slice(15, 24)).toEqual([
+  expect(done.slice(16, 26)).toEqual([
     "DELETE FROM condition_documents",
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
     "DELETE FROM claim_conditions",
     "DELETE FROM condition_templates",
+    "DELETE FROM claim_notes",
     "DELETE FROM claims",
     "DELETE FROM policies",
     "DELETE FROM people",
@@ -66,6 +70,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
       "INSERT INTO claim_assignments",
       "INSERT INTO condition_templates",
       "INSERT INTO claim_conditions",
+      "INSERT INTO claim_notes",
       "INSERT INTO audit_log",
       "INSERT INTO audit_log_start",
     ]),
@@ -74,15 +79,19 @@ test("fills the tables in one go, with the history off and on again, and counts 
   // The library of each organisation goes in right before its conditions, which name its entries.
   expect(inserts.indexOf("INSERT INTO condition_templates")).toBe(inserts.indexOf("INSERT INTO claim_assignments") + 1);
   expect(inserts.indexOf("INSERT INTO claim_conditions")).toBe(inserts.indexOf("INSERT INTO condition_templates") + 1);
+  // The notes after the conditions, before their history.
+  expect(inserts.indexOf("INSERT INTO claim_notes")).toBe(inserts.indexOf("INSERT INTO claim_conditions") + 1);
+  expect(inserts.indexOf("INSERT INTO audit_log")).toBe(inserts.indexOf("INSERT INTO claim_notes") + 1);
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
   expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
   expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
-  expect(done.slice(-19)).toEqual([
+  expect(done.slice(-21)).toEqual([
     "ALTER SEQUENCE claims_id_seq",
     "ALTER SEQUENCE claim_assignments_id_seq",
     "ALTER SEQUENCE claim_conditions_id_seq",
     "ALTER SEQUENCE condition_templates_id_seq",
     "ALTER SEQUENCE condition_documents_id_seq",
+    "ALTER SEQUENCE claim_notes_id_seq",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
     "ALTER TABLE documents",
@@ -96,6 +105,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
+    "ALTER TABLE claim_notes",
     "COMMIT",
   ]);
   expect(done.some((sql) => sql.includes("setval"))).toBe(false);
@@ -125,6 +135,7 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_guard",
     "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_insert",
     "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_update",
+    "ALTER TABLE claim_notes DISABLE TRIGGER audit_claim_notes_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
@@ -138,10 +149,13 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_guard",
     "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_insert",
     "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_update",
+    "ALTER TABLE claim_notes ENABLE TRIGGER audit_claim_notes_insert",
   ]);
-  // The guard of approvals and the version of library entries stay on: the seed only inserts claims and entries.
+  // The guard of approvals, the version of library entries and the guard of the notes stay on: the seed only inserts
+  // claims, entries and notes.
   expect(triggers.join()).not.toContain("claims_approval_guard");
   expect(triggers.join()).not.toContain("condition_templates_version");
+  expect(triggers.join()).not.toContain("claim_notes_no_update");
   // The highest seeded claim is policy 58, the highest change of owner that claim too.
   expect(said.filter(({ sql }) => sql.startsWith("ALTER SEQUENCE")).map(({ sql }) => sql)).toEqual([
     "ALTER SEQUENCE claims_id_seq RESTART WITH 59",
@@ -152,6 +166,8 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER SEQUENCE condition_templates_id_seq RESTART WITH 21",
     // The seed makes no links.
     "ALTER SEQUENCE condition_documents_id_seq RESTART WITH 1",
+    // The highest note is the first of the claim of policy 58.
+    "ALTER SEQUENCE claim_notes_id_seq RESTART WITH 116",
   ]);
   const start = said.find(({ sql }) => sql.startsWith("INSERT INTO audit_log_start"));
   expect(start?.sql).toContain("now()");
@@ -350,5 +366,31 @@ test("seeds each organisation's library with every column, before its conditions
   ]) {
     const ids = new Set(library?.rows.map((row) => row.id));
     for (const row of conditions?.rows ?? []) expect(ids.has(row.template_id)).toBe(true);
+  }
+});
+
+test("writes every column of each note, with the note it corrects, and its history row with the hash of its text", async () => {
+  const written: { table: string; rows: Record<string, unknown>[] }[] = [];
+  await fillDatabase(
+    async (sql, values) => {
+      const table = /^INSERT INTO (\w+) \(/.exec(sql)?.[1];
+      if (table === "claim_notes" || table === "audit_log") written.push({ table, rows: JSON.parse(String(values?.[0])) });
+      return { rows: [] };
+    },
+    { tenants: 2, policiesPerTenant: 30 },
+  );
+  const notes = written.filter(({ table }) => table === "claim_notes").flatMap(({ rows }) => rows);
+  expect(Object.keys(notes[0] ?? {})).toEqual(["id", "tenant_id", "claim_id", "author_id", "body", "corrects_id", "created_at"]);
+  expect(notes.filter((note) => note.corrects_id !== null).map((note) => [note.tenant_id, note.corrects_id])).toEqual([
+    [1, 1],
+    [2, 61],
+  ]);
+  const rows = written.filter(({ table }) => table === "audit_log").flatMap(({ rows }) => rows);
+  const added = rows.filter((row) => row.action === "note.added");
+  expect(added).toHaveLength(notes.length);
+  for (const row of added) {
+    expect(row.entity_type).toBe("note");
+    expect(Object.keys(Object(row.new_values))).toEqual(["correctsId", "bodySha256"]);
+    expect(JSON.stringify(row)).not.toContain("Made-up");
   }
 });

@@ -259,7 +259,7 @@ jobs:
           # The rows of the seed. The moment of the seed itself is left out: its own history rows and its start.
           rows() {
             {
-              for table in tenants people policies claims claim_assignments condition_templates claim_conditions condition_documents; do query "SELECT * FROM $table ORDER BY id"; done
+              for table in tenants people policies claims claim_assignments condition_templates claim_conditions condition_documents claim_notes; do query "SELECT * FROM $table ORDER BY id"; done
               query "SELECT id, tenant_id, actor_type, actor_id, action, entity_type, entity_id, claim_id, old_values, new_values, request_id, CASE WHEN actor_type = 'system' THEN NULL ELSE occurred_at END FROM audit_log ORDER BY id"
               query 'SELECT last_claim_before, last_audit_before FROM audit_log_start'
             } | sha256sum
@@ -462,6 +462,19 @@ jobs:
               WHERE a.action = 'template.changed' AND a.tenant_id = t.tenant_id AND a.entity_type = 'template' AND a.entity_id = t.id::text
             )
             UNION ALL
+            -- Each note has exactly one row of its adding, naming the note it corrects and the fingerprint of its text, never the text.
+            SELECT 'note without its adding', count(*) FROM claim_notes AS n
+            WHERE (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action = 'note.added' AND a.tenant_id = n.tenant_id AND a.claim_id = n.claim_id AND a.entity_type = 'note' AND a.entity_id = n.id::text
+                AND (a.new_values ->> 'correctsId') IS NOT DISTINCT FROM n.corrects_id::text
+                AND (a.new_values ->> 'bodySha256') = encode(sha256(convert_to(n.body, 'UTF8')), 'hex')
+            ) <> 1
+            UNION ALL
+            SELECT 'row of a note without its note', count(*) FROM audit_log AS a
+            WHERE a.action = 'note.added'
+              AND NOT EXISTS (SELECT 1 FROM claim_notes AS n WHERE n.tenant_id = a.tenant_id AND n.claim_id = a.claim_id AND n.id::text = a.entity_id)
+            UNION ALL
             SELECT 'approved claim with an open blocking condition', count(*) FROM claims
             WHERE claims.status = 'approved' AND EXISTS (
               SELECT 1 FROM claim_conditions AS c WHERE c.tenant_id = claims.tenant_id AND c.claim_id = claims.id AND c.blocking AND c.status IN ('open', 'received')
@@ -599,7 +612,7 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.owner_changed'")" = "$(query 'SELECT count(*) FROM claim_assignments')"
           test "$(query "SELECT count(*) FROM claims WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.recorded' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.actor_type = 'system') <> 1")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.recorded'")" = "$(query 'SELECT count(*) FROM claims')"
-          test "$(query "SELECT count(*) FROM audit_log WHERE action NOT IN ('claim.filed', 'claim.owner_changed', 'claim.recorded', 'condition.added', 'condition.status_changed', 'template.added')")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action NOT IN ('claim.filed', 'claim.owner_changed', 'claim.recorded', 'condition.added', 'condition.status_changed', 'template.added', 'note.added')")" = 0
           # Each condition has its adding, by who added it, and one that moved has its move, by who moved it.
           test "$(query "SELECT count(*) FROM claim_conditions AS c WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'condition.added' AND a.entity_type = 'condition' AND a.entity_id = c.id::text AND a.claim_id = c.claim_id AND a.actor_type = 'person' AND a.actor_id = c.created_by AND a.occurred_at = c.created_at) <> 1")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'condition.status_changed'")" = "$(query 'SELECT count(*) FROM claim_conditions WHERE version = 2')"
@@ -610,7 +623,7 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE actor_type = 'unknown' OR request_id IS NOT NULL")" = 0
           test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           # The two partial indexes of the task list, each with its condition. The quotes inside are left out for the shell.
           test "$(query "SELECT string_agg(replace(indexdef, chr(39), ''), ' | ' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('claim_conditions_open_tenant_id_owner_id_due_on', 'claims_undecided_tenant_id_owner_id_decide_by')")" = 'CREATE INDEX claim_conditions_open_tenant_id_owner_id_due_on ON public.claim_conditions USING btree (tenant_id, owner_id, due_on, id) WHERE (status = open::text) | CREATE INDEX claims_undecided_tenant_id_owner_id_decide_by ON public.claims USING btree (tenant_id, owner_id, decide_by, id) WHERE (status = ANY (ARRAY[open::text, in review::text]))'
           test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
@@ -662,6 +675,19 @@ jobs:
           test -z "$(audit_problems_after "$evidence_twice")"
           audit_problems_after "$evidence_twice; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'condition.document_linked')" |
             grep -Fxq 'link without its row: 1'
+          test -z "$(audit_problems)"
+          test "$(rows)" = "$first"
+          # The notes of the seed: only in the first two companies, one correction in each, each added by a person who may
+          # add notes, with one row of its adding. The guard that keeps notes unchanged is on again after the seed.
+          test "$(query "SELECT string_agg(tenant_id || ' ' || corrections, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(corrects_id) AS corrections FROM claim_notes GROUP BY tenant_id) AS counted")" = '1 1,2 1'
+          test "$(query "SELECT count(*) FROM claim_notes AS n LEFT JOIN people ON people.tenant_id = n.tenant_id AND people.id = n.author_id AND people.role IN ('handler', 'adjuster', 'manager') WHERE people.id IS NULL")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action = 'note.added' AND actor_type = 'person'")" = "$(query 'SELECT count(*) FROM claim_notes')"
+          test "$(query "SELECT tgname || ' ' || tgenabled::text FROM pg_trigger WHERE tgname = 'claim_notes_no_update'")" = 'claim_notes_no_update O'
+          # The rules about notes bite, each undone at once: a body changed behind the guard and the history, and a note
+          # without the row of its adding.
+          audit_problems_after "ALTER TABLE claim_notes DISABLE TRIGGER claim_notes_no_update; UPDATE claim_notes SET body = 'Made-up changed note' WHERE id = (SELECT min(id) FROM claim_notes)" |
+            grep -Fxq 'note without its adding: 1'
+          audit_problems_after "DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'note.added')" | grep -Fxq 'note without its adding: 1'
           test -z "$(audit_problems)"
           test "$(rows)" = "$first"
           # The main user is refused too: a claim, owner or adder of another company, an empty title, a waiver without a
@@ -1510,6 +1536,123 @@ jobs:
           # 13. Gone again.
           rm -rf "$older"
           query "DROP DATABASE $database"
+      - name: The claim-notes migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_claim_notes_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d "$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for this user with this error code and, when named, on this constraint, with no row of history written.
+          refused() {
+            local answer before
+            before=$(as_main 'SELECT count(*) FROM audit_log')
+            if answer=$("$1" "$2"); then echo "Taken: $2" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $3: "
+            if [ -n "${4:-}" ]; then printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $4\$"; fi
+            test "$(as_main 'SELECT count(*) FROM audit_log')" = "$before"
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          # A write of the API naming a person and a request, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true), set_config('rainy_day.request_id', '${3:-}', true); $2; COMMIT"; }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0016, as the API of the tasks left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 16 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 16))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 17
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.tables WHERE table_name = 'claim_notes'")" = 0
+
+          # 2. Made-up rows: two companies, four people, a policy each and three claims, written as that API writes them.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 1500, '2026-01-02')"
+          file() { as_api "$(named "${1:-3}" "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause) VALUES (${2:-1}, ${2:-1}, 'open', 'Made-up claim', 5000, '2026-03-01', 'web', ${1:-3}, '2026-02-28', 'Made-up Lane 1, Drizzleton', 'theft') RETURNING id")" | tail -n 1; }
+          claim=$(file)
+          other_claim=$(file)
+          riley_claim=$(file 2 2)
+          history_before=$(as_main 'SELECT count(*) FROM audit_log')
+
+          # 3. The image's full migration: no history written, and no note.
+          migrate_with
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = "$history_before"
+          test "$(as_main 'SELECT count(*) FROM claim_notes')" = 0
+          test -z "$(audit_problems "$database")"
+
+          # 4. As the API's user, a note: one row of its adding by the person in the request, with no note to correct and
+          # the fingerprint of its text. A correction of it: one row naming the note it corrects.
+          note() { echo "INSERT INTO claim_notes (tenant_id, claim_id, author_id, body, corrects_id) VALUES (1, ${4:-$claim}, ${3:-3}, $1, ${2:-NULL})"; }
+          request=7b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          first_note=$(as_api "$(named 3 "$(note "'Made-up note: called the holder.'") RETURNING id" "$request")" | tail -n 1)
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || actor_id || ' ' || entity_type || ' ' || entity_id || ' ' || claim_id || ' ' || request_id, ',') FROM audit_log WHERE id > $last")" = "note.added person 3 note $first_note $claim $request"
+          test "$(as_main "SELECT new_values = jsonb_build_object('correctsId', NULL, 'bodySha256', encode(sha256(convert_to('Made-up note: called the holder.', 'UTF8')), 'hex')) AND old_values IS NULL FROM audit_log WHERE id > $last")" = t
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          correction=$(as_api "$(named 4 "$(note "'Made-up correction: the holder called back.'" "$first_note" 4) RETURNING id")" | tail -n 1)
+          test "$correction" -gt "$first_note"
+          test "$(as_main "SELECT action || ' ' || actor_id || ' ' || (new_values ->> 'correctsId') FROM audit_log WHERE id > $last")" = "note.added 4 $first_note"
+          test "$(as_main "SELECT created_at IS NOT NULL FROM claim_notes WHERE id = $correction")" = t
+          test -z "$(audit_problems "$database")"
+
+          # 5. Refused for the API's user: no claim, no text or a claim of no one's; a change or removal of a note; naming the
+          # moment; a correction of a note of another claim; an author of the other company; a text of spaces only; and
+          # 2,001 characters.
+          refused as_api_verbose "$(named 3 "INSERT INTO claim_notes (tenant_id, author_id, body) VALUES (1, 3, 'Made-up note')")" 23502
+          refused as_api_verbose "$(named 3 "INSERT INTO claim_notes (tenant_id, claim_id, author_id) VALUES (1, $claim, 3)")" 23502
+          refused as_api_verbose "$(named 3 "$(note "'Made-up note'" NULL 3 999999)")" 23503 claim_notes_claim
+          refused as_api_verbose "UPDATE claim_notes SET body = 'Made-up change' WHERE id = $first_note" 42501
+          refused as_api_verbose "DELETE FROM claim_notes WHERE id = $first_note" 42501
+          refused as_api_verbose "$(named 3 "INSERT INTO claim_notes (tenant_id, claim_id, author_id, body, created_at) VALUES (1, $claim, 3, 'Made-up note', now())")" 42501
+          refused as_api_verbose "$(named 3 "$(note "'Made-up correction'" "$first_note" 3 "$other_claim")")" 23503 claim_notes_corrects
+          refused as_api_verbose "$(named 3 "$(note "'Made-up note'" NULL 2)")" 23503 claim_notes_author
+          refused as_api_verbose "$(named 3 "$(note "' ' || chr(10) || chr(9) || ' '")")" 23514 claim_notes_body_text
+          refused as_api_verbose "$(named 3 "$(note "repeat('a', 2001)")")" 23514 claim_notes_body
+          test "$(as_api "$(named 3 "$(note "repeat('a', 2000)") RETURNING char_length(body)")" | tail -n 1)" = 2000
+
+          # 6. Refused for the main user too: a change of a note's text, by the guard, and a correction of a later note.
+          refused as_main_verbose "UPDATE claim_notes SET body = 'Made-up change' WHERE id = $first_note" 23514 claim_notes_append_only
+          refused as_main_verbose "INSERT INTO claim_notes (id, tenant_id, claim_id, author_id, body, corrects_id) OVERRIDING SYSTEM VALUE VALUES (1, 1, $claim, 3, 'Made-up early note', $correction)" 23514 claim_notes_corrects_earlier
+          test "$(as_main "SELECT count(*) FROM claim_notes WHERE tenant_id = 2 OR claim_id = $riley_claim")" = 0
+          test -z "$(audit_problems "$database")"
+
+          # 7. Running the migration again changes nothing, and its checks of the triggers and their owner still pass.
+          everything() { for table in tenants claims claim_notes audit_log; do as_main "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          before=$(everything)
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 8. Once this migration is in its journal, a release refuses a database without the table of the notes, or with
+          # its guard turned off, naming what is wrong. Each is put back after.
+          refuses_setup() {
+            local answer
+            if answer=$(migrate_with 2>&1); then echo "The migration passed without: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "$1"
+          }
+          as_main 'ALTER TABLE claim_notes RENAME TO made_up_notes'
+          refuses_setup 'the table of the notes is missing'
+          as_main 'ALTER TABLE made_up_notes RENAME TO claim_notes'
+          as_main 'ALTER TABLE claim_notes DISABLE TRIGGER claim_notes_no_update'
+          refuses_setup 'the guard of the notes is missing or off'
+          as_main 'ALTER TABLE claim_notes ENABLE TRIGGER claim_notes_no_update'
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 9. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
         run: |
           # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
@@ -1873,12 +2016,15 @@ jobs:
           import { answerStageMove } from "/app/dist/stages.js";
           import { createTaskStore } from "/app/dist/task-store.js";
           import { answerTasks } from "/app/dist/tasks.js";
+          import { createNoteStore } from "/app/dist/note-store.js";
+          import { answerNoteAdding, answerNotes } from "/app/dist/notes.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
           const find = createOrganisationLookup(query);
           const store = createClaimStore(query, createTransaction(pool));
           const taskParts = { find, tasks: createTaskStore(query) };
+          const noteParts = { find, claims: store, notes: createNoteStore(query, createTransaction(pool)) };
           const parts = { find, store };
           const documentParts = { find, claims: store, documents: createDocumentStore(query, createTransaction(pool)), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const conditionParts = { find, claims: store, conditions: createConditionStore(query, createTransaction(pool)) };
@@ -1919,6 +2065,18 @@ jobs:
               ensure((await answerClaim(item.email, own(item), claim, parts)).status === 200, `${item.email} sees a claim`);
               ensure((await answerDocumentList(item.email, own(item), claim, documentParts)).status === 200, `${item.email} sees the documents`);
               ensure((await answerTasks(item.email, own(item), {}, taskParts)).status === 200, `${item.email} sees their tasks`);
+              ensure((await answerNotes(item.email, own(item), claim, {}, noteParts)).status === 200, `${item.email} sees the notes`);
+            }
+
+            // 1a. Notes: the staff who work claims add them; the admins do not, and nothing is written for them.
+            for (const key of ["avery", "morgan", "jordan", "taylor", "casey", "riley"]) {
+              const added = await answerNoteAdding(person[key].email, own(person[key]), seeded(person[key].tenantId), { body: `Made-up note by ${key}.` }, noteParts);
+              ensure(added.status === 201 && added.body.authorId === person[key].id, `${key} adds a note`);
+            }
+            for (const key of ["quinn", "drew"]) {
+              const notesBefore = (await query("SELECT count(*) AS n FROM claim_notes")).rows[0].n;
+              ensure(refused(await answerNoteAdding(person[key].email, own(person[key]), seeded(person[key].tenantId), { body: "Made-up note." }, noteParts), "not_permitted"), `${key} cannot add a note`);
+              ensure((await query("SELECT count(*) AS n FROM claim_notes")).rows[0].n === notesBefore, `nothing is added for ${key}`);
             }
 
             // 2. Filing.
@@ -2091,6 +2249,8 @@ jobs:
                 await answerTemplateAdding(item.email, organisation, { title: "Made-up entry", reason: "Made-up reason", blocking: true, dueInDays: null }, libraryParts),
                 await answerTemplateChange(item.email, organisation, "1", { version: 1, active: false }, libraryParts),
                 await answerTasks(item.email, organisation, {}, taskParts),
+                await answerNotes(item.email, organisation, claim, {}, noteParts),
+                await answerNoteAdding(item.email, organisation, claim, { body: "Made-up note." }, noteParts),
               ];
               ensure(answers.every(notFound), `${item.email} gets 404 at every route of the other organisation`);
               ensure(!read.called, `the file ${item.email} sent to the other organisation is never read`);
@@ -4057,6 +4217,173 @@ jobs:
           seed
           test "$(query "SELECT count(*) FROM people WHERE email = 'second-adjuster@example.com'")" = 0
           test "$(rows)" = "$SEEDED"
+      - name: "Claim notes: add and correct by role, read by every role, kept out of every other answer, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import pg from "pg";
+          import { answerClaim, answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { createConditionStore } from "/app/dist/condition-store.js";
+          import { answerConditionList } from "/app/dist/conditions.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerDocumentList, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { answerHistory, createHistoryStore } from "/app/dist/history.js";
+          import { prepareHistoryFile } from "/app/dist/history-file.js";
+          import { describeEntry } from "/app/dist/history-sentences.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createNoteStore } from "/app/dist/note-store.js";
+          import { answerNoteAdding, answerNotes, encodeNoteCursor } from "/app/dist/notes.js";
+          import { answerOrganisationOverview, createOrganisationLookup } from "/app/dist/organisations.js";
+          import { createOrganisationOverview } from "/app/dist/overview.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const parts = { find, store };
+          const noteParts = { find, claims: store, notes: createNoteStore(query, transaction) };
+          const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction) };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const history = createHistoryStore(query);
+          const historyParts = { find, claims: store, history };
+          const loadOverview = createOrganisationOverview(query);
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const fieldOf = (answer) => answer.body?.error?.field;
+          const MARKER = "Made-up marker 7Q4";
+          const countNotes = async () => Number((await query("SELECT count(*) AS n FROM claim_notes")).rows[0].n);
+          const add = (who, organisation, claim, body) => inRequest(() => answerNoteAdding(who.email, organisation, String(claim), body, noteParts));
+          const list = (who, organisation, claim, query = {}) => inRequest(() => answerNotes(who.email, organisation, String(claim), query, noteParts));
+          /** Every page of an answer that pages, joined, as JSON. */
+          async function allPagesText(load) {
+            const texts = [];
+            let cursor;
+            for (let pages = 0; pages < 500; pages += 1) {
+              const page = await load(cursor === undefined ? {} : { cursor });
+              texts.push(JSON.stringify(page.body));
+              cursor = page.body?.nextCursor;
+              if (!cursor) break;
+            }
+            return texts.join("\n");
+          }
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+            const newClaim = async (at) =>
+              (await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[at].policyNumber, description: "Made-up leak under the made-up sink", amountCents: 3_100 }, parts))).body.id;
+
+            // 1. avery adds a note with the marker to a fresh claim, morgan corrects it, and jordan adds one to a decided claim.
+            const claim = await newClaim(80);
+            const first = await add(avery, "1", claim, { body: `  ${MARKER}: the made-up holder called.\nPhotos by Monday.  ` });
+            ensure(first.status === 201 && first.body.authorId === avery.id && first.body.author === avery.name && first.body.corrects === null, "avery adds a note");
+            ensure(first.body.body === `${MARKER}: the made-up holder called.\nPhotos by Monday.`, "the note is trimmed at both ends, its new line kept");
+            const correction = await add(morgan, "1", claim, { body: "Made-up correction: the photos come on Tuesday.", correctsId: first.body.id });
+            ensure(correction.status === 201 && correction.body.corrects?.id === first.body.id && correction.body.corrects?.author === avery.name, "morgan corrects avery's note");
+            const shown = await list(quinn, "1", claim);
+            ensure(shown.status === 200 && shown.body.data.map((note) => note.id).join() === `${correction.body.id},${first.body.id}`, "quinn lists both, the correction first");
+            ensure(shown.body.data[1]?.corrected === true && shown.body.data[0]?.corrected === false, "avery's note shows as corrected");
+            const decided = (await query("SELECT min(id) AS id FROM claims WHERE tenant_id = 1 AND status IN ('approved', 'rejected')")).rows[0].id;
+            ensure((await add(jordan, "1", decided, { body: "Made-up note on a decided claim." })).status === 201, "jordan adds a note to a decided claim");
+
+            // 2. quinn may read but not add; riley neither reads nor adds under organisation 1's address.
+            let before = await countNotes();
+            const byQuinn = await add(quinn, "1", claim, { body: "Made-up note by quinn." });
+            ensure(byQuinn.status === 403 && codeOf(byQuinn) === "not_permitted", "quinn cannot add a note");
+            ensure((await list(riley, "1", claim)).status === 404, "riley cannot read the notes of organisation 1");
+            ensure((await add(riley, "1", claim, { body: "Made-up note by riley." })).status === 404, "riley cannot add a note to organisation 1");
+            ensure((await countNotes()) === before, "nothing is written for quinn or riley");
+
+            // 3. Refusals of the body and the address.
+            const other = await newClaim(81);
+            const otherNote = await add(avery, "1", other, { body: "Made-up note of another claim." });
+            const wrongTarget = await add(avery, "1", claim, { body: "Made-up correction.", correctsId: otherNote.body.id });
+            ensure(wrongTarget.status === 422 && codeOf(wrongTarget) === "unknown_note" && fieldOf(wrongTarget) === "correctsId", "a correction of another claim's note is refused");
+            before = await countNotes();
+            for (const [body, field, what] of [
+              [{ body: " \n\t " }, "body", "a body of spaces"],
+              [{ body: "a".repeat(2_001) }, "body", "2,001 characters"],
+              [{ body: "Made-up\u0000note" }, "body", "a null character"],
+            ]) {
+              const answer = await add(avery, "1", other, body);
+              ensure(answer.status === 400 && fieldOf(answer) === field, `${what} is refused`);
+            }
+            const extra = await add(avery, "1", other, { body: "Made-up.", author: 1 });
+            ensure(extra.status === 400 && fieldOf(extra) === undefined, "a key more is refused without a field");
+            const nullCharacter = await add(avery, "1", other, { body: "Made-up\u0000note" });
+            ensure(nullCharacter.body.error?.message === "Remove the null character from this text.", "a null character has its own message");
+            const rileysClaim = (await query("SELECT min(id) AS id FROM claims WHERE tenant_id = 2")).rows[0].id;
+            ensure((await add(avery, "1", rileysClaim, { body: "Made-up." })).status === 404, "a claim of organisation 2 under organisation 1 is 404");
+            ensure((await countNotes()) === before, "nothing is written for a refusal");
+            const emoji = await add(avery, "1", other, { body: "🌧".repeat(2_000) });
+            ensure(emoji.status === 201 && [...emoji.body.body].length === 2_000, "2,000 emoji are taken");
+
+            // 4. Staff only: the marker is in the notes and in no other answer; the history says only that notes were added.
+            const notesText = JSON.stringify((await list(avery, "1", claim)).body);
+            ensure(notesText.includes(MARKER), "the notes hold the marker");
+            const elsewhere = {
+              claim: JSON.stringify((await answerClaim(avery.email, "1", String(claim), parts)).body),
+              list: await allPagesText((query) => answerClaimList(avery.email, "1", { limit: "50", ...query }, parts)),
+              overview: JSON.stringify((await answerOrganisationOverview(avery.email, "1", find, loadOverview)).body),
+              conditions: JSON.stringify((await answerConditionList(avery.email, "1", String(claim), conditionParts)).body),
+              documents: JSON.stringify((await answerDocumentList(avery.email, "1", String(claim), documentParts)).body),
+              history: await allPagesText((query) => inRequest(() => answerHistory(avery.email, "1", String(claim), query, historyParts))),
+            };
+            const file = await inRequest(() => prepareHistoryFile(avery.email, "1", String(claim), historyParts));
+            let fileText = "head" in file ? file.head : "";
+            if ("rest" in file) for await (const chunk of file.rest) fileText += chunk;
+            elsewhere.file = fileText;
+            for (const [where, text] of Object.entries(elsewhere)) ensure(text.length > 0 && !text.includes(MARKER) && !text.includes("Made-up correction: the photos"), `the ${where} answer holds no note`);
+            const page = (await inRequest(() => answerHistory(avery.email, "1", String(claim), {}, historyParts))).body;
+            const noteRows = page.data.filter((entry) => entry.action === "note.added").sort((a, b) => Number(a.id) - Number(b.id));
+            ensure(noteRows.length === 2, "the history holds the two notes");
+            ensure(JSON.stringify(noteRows[0]?.after) === JSON.stringify({ correctsId: null }) && noteRows[0]?.before === null, "avery's row holds only that it corrects nothing");
+            ensure(JSON.stringify(noteRows[1]?.after) === JSON.stringify({ correctsId: first.body.id }), "morgan's row names the note it corrects");
+            ensure(!JSON.stringify(page).includes("bodySha256"), "the history never gives the fingerprint");
+            const names = new Map(page.people.map((item) => [item.id, item.name]));
+            const sentences = noteRows.map((entry) => describeEntry(entry, (id) => names.get(id) ?? "Unknown").text);
+            ensure(sentences.join("|") === `${avery.name} added a note.|${morgan.name} added a correction of an earlier note.`, `the history says ${sentences.join("|")}`);
+            ensure(fileText.includes(`${avery.name} added a note.`) && fileText.includes(`${morgan.name} added a correction of an earlier note.`), "the file holds the same two sentences");
+
+            // 5. Paging, on another claim: 25 notes in pages of 10, each once, newest first; a cursor of another claim is refused.
+            const paged = await newClaim(82);
+            for (let index = 1; index <= 25; index += 1) await add(morgan, "1", paged, { body: `Made-up note ${index}.` });
+            const seen = [];
+            let cursor;
+            for (let pages = 0; pages < 10; pages += 1) {
+              const answer = await list(avery, "1", paged, { limit: "10", ...(cursor ? { cursor } : {}) });
+              ensure(answer.status === 200 && answer.body.data.length <= 10, "a page of notes loads");
+              seen.push(...answer.body.data.map((note) => note.id));
+              cursor = answer.body.nextCursor;
+              if (!cursor) break;
+            }
+            ensure(seen.length === 25 && new Set(seen).size === 25 && seen.every((id, index) => index === 0 || id < seen[index - 1]), "the pages give every note once, newest first");
+            const foreignCursor = await list(avery, "1", paged, { cursor: encodeNoteCursor({ claimId: claim, id: 999 }) });
+            ensure(foreignCursor.status === 400 && fieldOf(foreignCursor) === "cursor", "a cursor of another claim is refused");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          # 6. Nothing here breaks a rule of the history, and a new seed leaves nothing of the above.
+          test -z "$(audit_problems)"
+          seed
+          test "$(rows)" = "$SEEDED"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -4078,6 +4405,8 @@ jobs:
           import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
           import { duringRequest } from "/app/dist/log.js";
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createNoteStore } from "/app/dist/note-store.js";
+          import { answerNoteAdding } from "/app/dist/notes.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
@@ -4088,6 +4417,7 @@ jobs:
           const find = createOrganisationLookup(query);
           const store = createClaimStore(query, transaction);
           const parts = { find, store };
+          const noteParts = { find, claims: store, notes: createNoteStore(query, transaction) };
           const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction) };
           const libraryParts = { find, templates: createTemplateStore(query, transaction) };
@@ -4333,6 +4663,36 @@ jobs:
             ensure(takenTitle.status === 422 && codeOf(takenTitle) === "template_title_taken", "a title the library has is refused");
             ensure((await lastId()) === total, "refused changes of the library write no row");
 
+            // 7d. A note and a correction of it: one row each, by the person, in that request, with the note it corrects and
+            // the fingerprint of its text. Refused ones write none: a note of another claim to correct, and an admin.
+            const noted = await freshClaim();
+            before = await lastId();
+            const noteAdded = await inRequest(() => answerNoteAdding(avery.email, "1", String(noted), { body: "Made-up audit note." }, noteParts));
+            const noteFixed = await inRequest(() => answerNoteAdding(morgan.email, "1", String(noted), { body: "Made-up audit correction.", correctsId: noteAdded.answer.body.id }, noteParts));
+            ensure([noteAdded, noteFixed].map(({ answer }) => answer.status).join() === "201,201", "avery adds a note and morgan corrects it");
+            rows = await rowsAfter(before);
+            ensure(
+              isDeepStrictEqual(
+                rows.map((row) => [row.action, row.entity_type, row.entity_id, row.claim_id, row.actor_id, row.request_id, row.old_values]),
+                [noteAdded, noteFixed].map(({ id, answer }, index) => ["note.added", "note", String(answer.body.id), noted, [avery.id, morgan.id][index], id, null]),
+              ),
+              "each note writes one row, by its author, in its request",
+            );
+            const fingerprint = async (text) => (await asMain("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex') AS hash", [text]))[0].hash;
+            ensure(
+              isDeepStrictEqual(rows.map((row) => row.new_values), [
+                { correctsId: null, bodySha256: await fingerprint("Made-up audit note.") },
+                { correctsId: noteAdded.answer.body.id, bodySha256: await fingerprint("Made-up audit correction.") },
+              ]),
+              "each row keeps the note it corrects and the fingerprint of its text, never the text",
+            );
+            total = await lastId();
+            const elsewhereNote = await answerNoteAdding(avery.email, "1", String(claim), { body: "Made-up correction.", correctsId: noteAdded.answer.body.id }, noteParts);
+            const byAdmin = await answerNoteAdding(person.quinn.email, "1", String(noted), { body: "Made-up note by quinn." }, noteParts);
+            ensure(elsewhereNote.status === 422 && codeOf(elsewhereNote) === "unknown_note", "a correction of a note of another claim is refused");
+            ensure(byAdmin.status === 403 && codeOf(byAdmin) === "not_permitted", "an admin cannot add a note");
+            ensure((await lastId()) === total, "refused notes write no row");
+
             // 8. Riley files in the second organisation.
             before = await lastId();
             const policyOfRiley = makePolicies(tenants[1], size).policies[5];
@@ -4443,7 +4803,7 @@ jobs:
           broken "UPDATE audit_log SET new_values = new_values || '{\"madeUp\": 1}' WHERE id = $filing" 'row with a key outside its action'
 
           # 14. A seed that fails at its very end changes nothing: not the rows, not the history, not the numbers.
-          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq condition_templates_id_seq condition_documents_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
+          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq condition_templates_id_seq condition_documents_id_seq claim_notes_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
           numbers_before=$(numbers)
           rows_before=$(rows)
           start_before=$(query 'SELECT started_at FROM audit_log_start')
@@ -4455,10 +4815,11 @@ jobs:
           test "$(query 'SELECT started_at FROM audit_log_start')" = "$start_before"
           query 'DROP TRIGGER made_up_refuse ON audit_log_start'
           query 'DROP FUNCTION made_up_refuse()'
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'claim_conditions_guard'")" = O
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = O
           test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'condition_documents_%'")" = 'condition_documents_guard O,condition_documents_step_insert O,condition_documents_step_update O'
+          test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'claim_notes_no_update'")" = O
 
           # 15. A new seed leaves nothing of the above.
           seed

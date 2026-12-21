@@ -16,6 +16,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["handler", "conditions.clear", false],
   ["handler", "conditions.waive", false],
   ["handler", "library.manage", false],
+  ["handler", "notes.add", true],
   ["adjuster", "claims.view", true],
   ["adjuster", "claims.file", true],
   ["adjuster", "claims.edit", true],
@@ -29,6 +30,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["adjuster", "conditions.clear", true],
   ["adjuster", "conditions.waive", false],
   ["adjuster", "library.manage", false],
+  ["adjuster", "notes.add", true],
   ["manager", "claims.view", true],
   ["manager", "claims.file", true],
   ["manager", "claims.edit", true],
@@ -42,6 +44,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["manager", "conditions.clear", true],
   ["manager", "conditions.waive", true],
   ["manager", "library.manage", true],
+  ["manager", "notes.add", true],
   ["admin", "claims.view", true],
   ["admin", "claims.file", false],
   ["admin", "claims.edit", false],
@@ -55,6 +58,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["admin", "conditions.clear", false],
   ["admin", "conditions.waive", false],
   ["admin", "library.manage", true],
+  ["admin", "notes.add", false],
 ];
 
 describe("can", () => {
@@ -63,17 +67,17 @@ describe("can", () => {
   });
 
   it("covers every role and permission in the table", () => {
-    expect(TABLE).toHaveLength(52);
+    expect(TABLE).toHaveLength(56);
     expect(TABLE).toHaveLength(ROLES.length * PERMISSIONS.length);
   });
 });
 
 describe("permissionsOf", () => {
   it.each([
-    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage"]],
+    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage", "notes.add"]],
     [
       "adjuster",
-      ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage", "conditions.manage", "conditions.clear"],
+      ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage", "conditions.manage", "conditions.clear", "notes.add"],
     ],
     [
       "manager",
@@ -90,6 +94,7 @@ describe("permissionsOf", () => {
         "conditions.clear",
         "conditions.waive",
         "library.manage",
+        "notes.add",
       ],
     ],
     ["admin", ["claims.view", "library.manage"]],
@@ -138,6 +143,13 @@ describe("conditions", () => {
 describe("the library", () => {
   it("is kept by the manager and the admin, never by who only picks from it", () => {
     expect(rolesWith("library.manage")).toEqual(["manager", "admin"]);
+  });
+});
+
+describe("notes", () => {
+  it("are added by the handler, adjuster and manager, the staff who work claims, never by the admin", () => {
+    expect(rolesWith("notes.add")).toEqual(["handler", "adjuster", "manager"]);
+    expect(can("admin", "notes.add")).toBe(false);
   });
 });
 

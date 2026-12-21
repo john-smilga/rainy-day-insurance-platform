@@ -191,6 +191,9 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       const detail = conditionChanges(before, after, name);
       return detail === "" ? { text } : { text, detail };
     }
+    // Never the text of the note: the history may be shown outside the claims team.
+    case "note.added":
+      return { text: wholeOf(after, "correctsId") === undefined ? `${actor} added a note.` : `${actor} added a correction of an earlier note.` };
     default:
       return { text: `${actor} changed the claim.` };
   }

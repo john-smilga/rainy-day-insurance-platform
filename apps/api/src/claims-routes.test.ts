@@ -18,6 +18,7 @@ import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 import type { StageMove } from "./stages.js";
 import type { TaskStore } from "./tasks.js";
+import type { ClaimNote, NewNote, NoteStore } from "./notes.js";
 
 const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
 
@@ -200,7 +201,7 @@ function someTemplates(): TemplateStore {
   };
 }
 
-function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore, templates?: TemplateStore, tasks?: TaskStore) {
+function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore, templates?: TemplateStore, tasks?: TaskStore, notes?: NoteStore) {
   const local = createLocalCognito({});
   const auth = createAuthRoutes({
     provider: local.provider,
@@ -210,7 +211,7 @@ function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, condit
     findOrganisation,
   });
   const organisations = { find: findOrganisation, loadOverview: async () => ({ companies: [], latestClaims: [] }) };
-  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions, templates, tasks });
+  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions, templates, tasks, notes });
 }
 
 /** Signs in, and gives the cookies to send and the CSRF token. */
@@ -683,6 +684,90 @@ describe("the task route", () => {
     const res = await request(app).get(TASKS).set("Cookie", cookie);
     expect(res.status).toBe(404);
     expectErrorShape(res.body, "not_found");
+  });
+});
+
+describe("the note routes", () => {
+  const NOTES = "/api/v1/organisations/1/claims/4/notes";
+  const NOTE: ClaimNote = { id: 11, claimId: 4, body: "Made-up note: called the holder.", authorId: 3, author: "Avery Made-up", createdAt: "2026-12-20T09:00:00.000Z", corrects: null, corrected: false };
+  /** The notes of claim 4 of organisation 1: note 11, which a new note may correct. */
+  const someNotes = (): NoteStore => ({
+    list: vi.fn(async (tenant: number, claimId: number) => (tenant === 1 && claimId === 4 ? [NOTE] : [])),
+    find: vi.fn(async (tenant: number, claimId: number, id: number) => (tenant === 1 && claimId === 4 && id === NOTE.id ? NOTE : undefined)),
+    add: vi.fn(async (tenant: number, claimId: number, note: NewNote) =>
+      tenant === 1 && claimId === 4 && (note.correctsId === null || note.correctsId === NOTE.id) ? { ...NOTE, id: 12, body: note.body, corrects: null } : undefined,
+    ),
+  });
+  const notesApp = (notes = someNotes()) => ({ notes, app: appWith(oneClaim(), undefined, undefined, undefined, undefined, notes) });
+
+  it("lists the notes of a claim for every role, never kept, and answers 401 without a sign-in", async () => {
+    const { app } = notesApp();
+    expect((await request(app).get(NOTES)).status).toBe(401);
+    const { cookie } = await signIn(app, "quinn@example.com");
+    const res = await request(app).get(NOTES).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [NOTE], nextCursor: null }]);
+  });
+
+  it("adds a note as the signed-in person, never kept", async () => {
+    const { app, notes } = notesApp();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ body: "  Made-up note\nwith two lines.  " });
+    expect([res.status, res.headers["cache-control"], res.body.body]).toEqual([201, "no-store", "Made-up note\nwith two lines."]);
+    expect(vi.mocked(notes.add).mock.calls[0]?.slice(0, 4)).toEqual([1, 4, { body: "Made-up note\nwith two lines.", correctsId: null }, "avery@example.com"]);
+  });
+
+  it("refuses a write without the CSRF token, without a sign-in, or with a form body, and writes nothing", async () => {
+    const { app, notes } = notesApp();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const withoutToken = await request(app).post(NOTES).set("Cookie", cookie).send({ body: "Made-up." });
+    expect(withoutToken.status).toBe(403);
+    expectErrorShape(withoutToken.body, "csrf_failed");
+    const signedOut = await request(app).post(NOTES).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf).send({ body: "Made-up." });
+    expect(signedOut.status).toBe(401);
+    const form = await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("body=Made-up");
+    expect(form.status).toBe(415);
+    expect(notes.add).not.toHaveBeenCalled();
+  });
+
+  it("refuses a body above 32 kB before it is read, and takes 2,000 characters written as JSON escapes", async () => {
+    const { app, notes } = notesApp();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const big = await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", "application/json").send(JSON.stringify({ body: "a".repeat(33_000) }));
+    expect([big.status, big.headers["cache-control"]]).toEqual([413, "no-store"]);
+    expect(notes.add).not.toHaveBeenCalled();
+    const escaped = `{"body": "${"\\u00e9".repeat(2_000)}"}`;
+    expect(Buffer.byteLength(escaped)).toBeGreaterThan(8_000);
+    const taken = await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", "application/json").send(escaped);
+    expect(taken.status).toBe(201);
+  });
+
+  it("answers 422 for a note of another claim to correct, naming the field", async () => {
+    const { app } = notesApp();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ body: "Made-up correction.", correctsId: 99 });
+    expect([res.status, res.body.error.code, res.body.error.field]).toEqual([422, "unknown_note", "correctsId"]);
+  });
+
+  it("answers 404 for another organisation and for a claim it does not have, and reads nothing of another", async () => {
+    const { app, notes } = notesApp();
+    const riley = await signIn(app, "riley@example.com");
+    const other = await request(app).get(NOTES).set("Cookie", riley.cookie);
+    expect([other.status, other.headers["cache-control"]]).toEqual([404, "no-store"]);
+    const added = await request(app).post(NOTES).set("Cookie", riley.cookie).set("X-CSRF-Token", riley.csrf).send({ body: "Made-up." });
+    expect(added.status).toBe(404);
+    expect(notes.list).not.toHaveBeenCalled();
+    expect(notes.add).not.toHaveBeenCalled();
+    const avery = await signIn(app, "avery@example.com");
+    const missing = await request(app).get("/api/v1/organisations/1/claims/77/notes").set("Cookie", avery.cookie);
+    expect(missing.status).toBe(404);
+    expect(notes.list).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 from an API without the notes", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    expect((await request(app).get(NOTES).set("Cookie", cookie)).status).toBe(404);
+    expect((await request(app).post(NOTES).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ body: "Made-up." })).status).toBe(404);
   });
 });
 

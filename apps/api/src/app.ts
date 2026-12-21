@@ -26,6 +26,7 @@ import { apiError, type ErrorAnswer, sendError } from "./errors.js";
 import { answerHistory, type HistoryStore } from "./history.js";
 import { HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile, prepareHistoryFile } from "./history-file.js";
 import { log } from "./log.js";
+import { answerNoteAdding, answerNotes, type NoteStore } from "./notes.js";
 import { answerOrganisationOverview, type FindOrganisation } from "./organisations.js";
 import type { LoadOrganisationOverview, LoadOverview } from "./overview.js";
 import { answerError, requestLog } from "./request-log.js";
@@ -52,6 +53,8 @@ interface AppParts {
   templates?: TemplateStore | undefined;
   /** The tasks of each person, worked out from the claims and conditions. Needed with `auth`, `organisations` and `claims`. */
   tasks?: TaskStore | undefined;
+  /** The staff notes of each claim. Needed with `auth`, `organisations` and `claims`. */
+  notes?: NoteStore | undefined;
 }
 
 /**
@@ -228,7 +231,7 @@ export async function sendHistoryFile(
   }
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions, templates, tasks }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions, templates, tasks, notes }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -474,6 +477,25 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
     app.get(
       "/api/v1/organisations/:organisationId/tasks",
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerTasks(user.email, req.params.organisationId, req.query, parts))),
+    );
+  }
+
+  // Notes are for staff only and come from nowhere else: no other answer reads them, and the history records them
+  // without their text. No customer role may ever reach these routes. A note is only ever added; a correction is a note.
+  if (auth && organisations && claims && notes) {
+    const parts = { find: organisations.find, claims, notes };
+    const notesPath = "/api/v1/organisations/:organisationId/claims/:claimId/notes";
+    app.get(
+      notesPath,
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerNotes(user.email, req.params.organisationId, req.params.claimId, req.query, parts))),
+    );
+    // 2,000 characters can take up to 24,000 bytes once written as JSON escapes.
+    app.post(
+      notesPath,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "32kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerNoteAdding(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
     );
   }
 

@@ -13,6 +13,7 @@ const CLAIM_STAGES = readFileSync(new URL("../migrations/0012_claim_stages.sql",
 const CLAIM_CONDITIONS = readFileSync(new URL("../migrations/0013_claim_conditions.sql", import.meta.url), "utf8");
 const CONDITION_LIBRARY = readFileSync(new URL("../migrations/0014_condition_library.sql", import.meta.url), "utf8");
 const CONDITION_EVIDENCE = readFileSync(new URL("../migrations/0015_condition_evidence.sql", import.meta.url), "utf8");
+const CLAIM_NOTES = readFileSync(new URL("../migrations/0017_claim_notes.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
@@ -69,6 +70,7 @@ describe("the fields of the history", () => {
       "template.changed": ["title", "reason", "blocking", "dueInDays", "active"],
       "condition.document_linked": ["linkId", "title", "documentId", "fileName"],
       "condition.document_unlinked": ["linkId", "title", "documentId", "fileName"],
+      "note.added": ["correctsId", "bodySha256"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
     expect(AUDIT_ACTIONS).toEqual([
@@ -87,8 +89,9 @@ describe("the fields of the history", () => {
       "template.changed",
       "condition.document_linked",
       "condition.document_unlinked",
+      "note.added",
     ]);
-    expect(ENTITY_TYPES).toEqual(["claim", "document", "condition", "template"]);
+    expect(ENTITY_TYPES).toEqual(["claim", "document", "condition", "template", "note"]);
   });
 
   it("name no email, no name of a person and no key of a file", () => {
@@ -678,5 +681,73 @@ describe("the condition evidence migration", () => {
   it("writes no rows and never builds a whole row", () => {
     expect(CONDITION_EVIDENCE).not.toMatch(/INSERT INTO "?(audit_log|condition_documents)/);
     expect(CONDITION_EVIDENCE).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
+  });
+});
+
+describe("the claim notes migration", () => {
+  const made = functionsOf(CLAIM_NOTES);
+  const audit = made.audit_claim_note_insert ?? "";
+  const guard = made.claim_note_no_update ?? "";
+  const hand = CLAIM_NOTES.slice(CLAIM_NOTES.indexOf("-- Hand-written from here on"));
+
+  it("makes the guard and the function of the history, and nothing else", () => {
+    expect(Object.keys(made).toSorted()).toEqual(["audit_claim_note_insert", "claim_note_no_update"]);
+    for (const name of Object.keys(made)) expect(CLAIM_NOTES).toContain(`CREATE FUNCTION public.${name}()`);
+  });
+
+  it("runs the history as its owner with a fixed search path, schema names and no caller", () => {
+    expect(audit).toContain("SECURITY DEFINER");
+    expect(audit).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(audit).toContain("PERFORM public.audit_write(");
+    expect(CLAIM_NOTES).toMatch(/REVOKE EXECUTE ON FUNCTION public\.audit_claim_note_insert\(\) FROM PUBLIC;/);
+  });
+
+  it("runs the guard as the caller, with a fixed search path and no caller", () => {
+    expect(guard).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(guard).not.toContain("SECURITY DEFINER");
+    expect(CLAIM_NOTES).toMatch(/REVOKE EXECUTE ON FUNCTION public\.claim_note_no_update\(\) FROM PUBLIC;/);
+  });
+
+  it("refuses every change of a note, whoever makes it, with a constraint of its own", () => {
+    const body = guard.slice(guard.indexOf("BEGIN"), guard.indexOf("END;"));
+    expect(body.trim()).toBe(
+      "BEGIN\n  RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'claim_notes_append_only', MESSAGE = 'claim_notes: notes are never changed';",
+    );
+    expect(CLAIM_NOTES).toContain('CREATE TRIGGER "claim_notes_no_update" BEFORE UPDATE ON "claim_notes" FOR EACH ROW EXECUTE FUNCTION public.claim_note_no_update();');
+  });
+
+  it("writes the keys of the history of a note, the note it corrects and the hash of its text, never the text", () => {
+    // The two quoted words of the hash, its encoding and its form, are no keys.
+    const keys = callsOf("jsonb_build_object", audit).map((call) => keysOf(call).filter((word) => word !== "UTF8" && word !== "hex"));
+    expect(keys).toEqual([[...AUDIT_FIELDS["note.added"]]]);
+    expect(audit).toContain("'note.added', 'note', NEW.id::text, NEW.claim_id, NULL,");
+    expect(audit).toContain("'correctsId', NEW.corrects_id");
+    expect(audit).toContain("'bodySha256', encode(sha256(convert_to(NEW.body, 'UTF8')), 'hex')");
+    expect(audit.replace("convert_to(NEW.body", "")).not.toContain("NEW.body");
+    expect(CLAIM_NOTES).toContain('CREATE TRIGGER "audit_claim_notes_insert" AFTER INSERT ON "claim_notes" FOR EACH ROW EXECUTE FUNCTION public.audit_claim_note_insert();');
+  });
+
+  it("makes the table with its keys and checks, every column but the corrected note not empty", () => {
+    for (const column of ['"tenant_id" integer NOT NULL', '"claim_id" integer NOT NULL', '"author_id" integer NOT NULL', '"body" text NOT NULL', '"created_at" timestamp with time zone DEFAULT now() NOT NULL']) {
+      expect(CLAIM_NOTES).toContain(column);
+    }
+    expect(CLAIM_NOTES).toContain('"corrects_id" integer,');
+    expect(CLAIM_NOTES).toContain('CONSTRAINT "claim_notes_tenant_id_claim_id_id" UNIQUE("tenant_id","claim_id","id")');
+    expect(CLAIM_NOTES).toContain(`CONSTRAINT "claim_notes_body" CHECK (char_length("claim_notes"."body") BETWEEN 1 AND 2000)`);
+    expect(CLAIM_NOTES).toContain(`CONSTRAINT "claim_notes_body_text" CHECK ("claim_notes"."body" ~ '[^[:space:]]')`);
+    expect(CLAIM_NOTES).toContain(`CONSTRAINT "claim_notes_corrects_earlier" CHECK ("claim_notes"."corrects_id" < "claim_notes"."id")`);
+    expect(CLAIM_NOTES).toContain(
+      'ADD CONSTRAINT "claim_notes_claim" FOREIGN KEY ("tenant_id","claim_id") REFERENCES "public"."claims"("tenant_id","id") ON DELETE cascade',
+    );
+    expect(CLAIM_NOTES).toContain('ADD CONSTRAINT "claim_notes_author" FOREIGN KEY ("tenant_id","author_id") REFERENCES "public"."people"("tenant_id","id") ON DELETE no action');
+    expect(CLAIM_NOTES).toContain(
+      'ADD CONSTRAINT "claim_notes_corrects" FOREIGN KEY ("tenant_id","claim_id","corrects_id") REFERENCES "public"."claim_notes"("tenant_id","claim_id","id") ON DELETE cascade',
+    );
+  });
+
+  it("writes no rows, never builds a whole row and guards no delete", () => {
+    expect(CLAIM_NOTES).not.toMatch(/INSERT INTO "?(audit_log|claim_notes)/);
+    expect(CLAIM_NOTES).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
+    expect(hand).not.toMatch(/BEFORE DELETE|ON DELETE ON/);
   });
 });
