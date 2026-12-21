@@ -431,6 +431,8 @@ jobs:
           seed
           first=$(rows)
           echo "seeded=$first" >> "$GITHUB_OUTPUT"
+          # Later steps read it from the environment, so their scripts hold no expression and no length limit applies.
+          echo "SEEDED=$first" >> "$GITHUB_ENV"
           seed
           test "$(rows)" = "$first"
           # Only the API's address, for another database: the seed stops before it empties anything.
@@ -1841,7 +1843,7 @@ jobs:
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: A claim's history, newest first, in pages, for its own organisation only, then fill the database again
         run: |
           # The history functions of the built API, as the API's own user, against the database the seed filled. Each call
@@ -1986,7 +1988,7 @@ jobs:
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: A claim's history as a file, whole, for its own organisation only, then fill the database again
         run: |
           # The file functions of the built API, as the API's own user, against the database the seed filled. Each call runs
@@ -2217,7 +2219,7 @@ jobs:
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: "The claim file: incident facts on filing, edits and decisions with a version, deadlines and cover, and their history, for one organisation only, then fill the database again"
         run: |
           # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
@@ -2392,7 +2394,7 @@ jobs:
           . "$RUNNER_TEMP/seeded-rows.sh"
           test -z "$(audit_problems)"
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: "Claim stages: moves by role, conflicts and history, for one organisation only, then fill the database again"
         run: |
           # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
@@ -2589,7 +2591,7 @@ jobs:
           test -z "$(audit_problems)"
           # 11. A new seed leaves nothing of the above.
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: "Claim conditions: add, change, moves by role, conflicts, the approve guard and history, for one organisation only, then fill the database again"
         run: |
           # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
@@ -2909,7 +2911,7 @@ jobs:
           test -z "$(audit_problems)"
           # 13. A new seed leaves nothing of the above.
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -3235,7 +3237,7 @@ jobs:
 
           # 15. A new seed leaves nothing of the above.
           seed
-          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+          test "$(rows)" = "$SEEDED"
       - name: The user of the API cannot change tables
         run: |
           as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -c "$1"; }
