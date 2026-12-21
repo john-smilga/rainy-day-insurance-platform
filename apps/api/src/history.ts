@@ -109,6 +109,8 @@ export const HISTORY_FIELDS: Allowed = {
   "template.changed": template,
   "condition.document_linked": link,
   "condition.document_unlinked": link,
+  // A note's text never leaves its own route, and its fingerprint stays inside: only the note it corrects is shown.
+  "note.added": { correctsId: z.int().min(1).max(LARGEST_ID).nullable() },
 };
 
 const isAuditAction = (action: string): action is AuditAction => AUDIT_ACTIONS.some((known) => known === action);

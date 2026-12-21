@@ -440,6 +440,19 @@ describe("documentRows and historyRows", () => {
   });
 });
 
+describe("the notes in the file", () => {
+  it("give a note and a correction as their sentences, never their text", () => {
+    const entries: HistoryEntry[] = [
+      { id: "1", action: "note.added", occurredAt: "2026-12-21T15:00:00.000Z", actor: { kind: "person", id: 3 }, before: null, after: { correctsId: null } },
+      { id: "2", action: "note.added", occurredAt: "2026-12-21T16:00:00.000Z", actor: { kind: "person", id: 4 }, before: null, after: { correctsId: 1 } },
+    ];
+    expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
+      ["History", "2026-12-21 15:00:00", "Avery Made-up", "Avery Made-up added a note.", ""],
+      ["History", "2026-12-21 16:00:00", "Morgan Made-up", "Morgan Made-up added a correction of an earlier note.", ""],
+    ]);
+  });
+});
+
 describe("prepareHistoryFile", () => {
   const readsOf = (parts: ReturnType<typeof partsOf>) =>
     [parts.claims.find, parts.history.list, parts.history.listForward, parts.history.documents, parts.history.names].map((method) => vi.mocked(method).mock.calls.length);

@@ -17,6 +17,7 @@ import {
   checkSameDatabase,
   MigrationRefused,
   newestMigration,
+  noteMigrationMoment,
   originalError,
   prepareApiUser,
   refuseNewerDatabase,
@@ -44,6 +45,7 @@ const newestFile = newestMigration(journal);
 const auditMigration = auditMigrationMoment(journal);
 const conditionMigration = conditionMigrationMoment(journal);
 const evidenceMigration = evidenceMigrationMoment(journal);
+const noteMigration = noteMigrationMoment(journal);
 /** One whole run: the tables in one transaction, then the rights in another, then the checks. */
 async function migrateOnce(): Promise<void> {
   const client = new pg.Client({ ...poolSettings(main), query_timeout: TIME_LIMIT_MS, lock_timeout: LOCK_TIMEOUT_MS });
@@ -56,7 +58,7 @@ async function migrateOnce(): Promise<void> {
     await migrate(drizzle(client), { migrationsFolder: FOLDER });
     await prepareApiUser(query, api.user, () => readPassword(api));
     // A wrong answer stops the release before the new API starts.
-    await checkAuditSetup(query, api.user, auditMigration, conditionMigration, evidenceMigration);
+    await checkAuditSetup(query, api.user, auditMigration, conditionMigration, evidenceMigration, noteMigration);
     // Only a user that can sign in and read counts as ready.
     const asApi = new pg.Client(poolSettings(api));
     try {

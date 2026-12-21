@@ -47,6 +47,8 @@ import { ClaimFacts, DetailsSection, IncidentFields } from "./claim-file-section
 import { ConditionsSection } from "./conditions-section";
 import { DocumentsSection } from "./documents-section";
 import { HistorySection } from "./history-section";
+import { type NoteDraftValue, NotesSection } from "./notes-section";
+import { noteDraftFor, type StaffNoteDraft } from "./notes";
 import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleAnswer } from "./owner-section";
 import { centsFromDollars, money } from "./money";
 import { allows, isOwnClaim } from "./permissions";
@@ -875,7 +877,7 @@ type StackProps = DecisionSectionProps & {
   reloading?: Reloading | undefined;
   pending: boolean;
   canUpload: boolean;
-  /** The uploads confirmed on the page, and how to count one more; the history loads again after each. */
+  /** The uploads and notes confirmed on the page, and how to count one more; the history loads again after each. */
   uploads?: number | undefined;
   onUploaded?: (() => void) | undefined;
   canOwn: boolean;
@@ -889,14 +891,22 @@ type StackProps = DecisionSectionProps & {
   canManage?: boolean;
   canClear?: boolean;
   canWaive?: boolean;
+  /** Whether the person's role may add notes, and corrections of them. */
+  canAddNotes?: boolean;
+  /** The note being written on this claim, kept by the page, and how to change it. */
+  noteDraft?: NoteDraftValue;
+  onNoteDraft?: (draft: NoteDraftValue) => void;
   /** A change of a condition was confirmed: the claim loads again, and every change waits for it. */
   onConditionChanged?: ((answered: Answered) => void) | undefined;
   personId: number | null | undefined;
 };
 
+const EMPTY_NOTE_DRAFT: NoteDraftValue = { body: "", target: null };
+const ignoreNoteDraft = () => undefined;
+
 /**
- * The incident details, the stage, the owner, the conditions, the decision, the documents and the history of one claim,
- * drawn with the page's sending state. Without state.
+ * The incident details, the stage, the owner, the conditions, the decision, the documents, the notes and the history of
+ * one claim, drawn with the page's sending state. Without state.
  */
 export function SectionStack({
   pending,
@@ -911,6 +921,9 @@ export function SectionStack({
   canManage = false,
   canClear = false,
   canWaive = false,
+  canAddNotes = false,
+  noteDraft = EMPTY_NOTE_DRAFT,
+  onNoteDraft = ignoreNoteDraft,
   onConditionChanged,
   personId,
   reloading,
@@ -942,6 +955,16 @@ export function SectionStack({
       />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
+      {/* A confirmed note counts as an upload, so the history loads again and shows it. */}
+      <NotesSection
+        organisationId={organisationId}
+        claimId={claim.id}
+        loadedAt={decision.loadedAt}
+        canAdd={canAddNotes}
+        draft={noteDraft}
+        onDraft={onNoteDraft}
+        onAdded={() => onUploaded?.()}
+      />
       <HistorySection organisationId={organisationId} claimId={claim.id} loadedAt={decision.loadedAt} pending={pending} uploads={uploads} />
     </>
   );
@@ -1063,6 +1086,8 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
   const key = `${organisation.id} ${id ?? ""}`;
   const [shown, setShown] = useState<ShownClaim>();
   const [draft, setDraft] = useState<DraftNote>();
+  // The staff note being written, kept here as the decision note is, so it stays while the sections are gone.
+  const [noteDraft, setNoteDraft] = useState<StaffNoteDraft>();
   // Counts the times the claim is asked for again, as after someone else decided it first, or a "Try again".
   const [reloads, setReloads] = useState(0);
   const [loads] = useState(createClaimLoads);
@@ -1112,6 +1137,9 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           canManage={allows(confirmedBy, "conditions.manage")}
           canClear={allows(confirmedBy, "conditions.clear")}
           canWaive={allows(confirmedBy, "conditions.waive")}
+          canAddNotes={allows(confirmedBy, "notes.add")}
+          noteDraft={noteDraftFor(noteDraft, sectionsKey(organisation.id, outcome.value.id))}
+          onNoteDraft={(next) => setNoteDraft({ key: sectionsKey(organisation.id, outcome.value.id), ...next })}
           personId={confirmedBy.kind === "signed-in" ? confirmedBy.personId : undefined}
           onAttempt={() => loads.attempt()}
           onAnswered={(attemptAt) => loads.answered(attemptAt)}

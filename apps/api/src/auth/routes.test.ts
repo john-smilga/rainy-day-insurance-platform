@@ -358,6 +358,7 @@ describe("organisations", () => {
         "conditions.clear",
         "conditions.waive",
         "library.manage",
+        "notes.add",
       ],
       personId: 1,
     });

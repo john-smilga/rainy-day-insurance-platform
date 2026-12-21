@@ -38,6 +38,7 @@ export const PERMISSIONS = [
   "conditions.clear",
   "conditions.waive",
   "library.manage",
+  "notes.add",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 

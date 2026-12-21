@@ -1,6 +1,7 @@
 // The history of changes. Triggers of the database write it, in the same transaction as each change; see the
 // migrations 0010_audit_log.sql, 0011_claim_file.sql, 0012_claim_stages.sql, 0013_claim_conditions.sql,
-// 0014_condition_library.sql and 0015_condition_evidence.sql. The API only says who makes the change and in which request.
+// 0014_condition_library.sql, 0015_condition_evidence.sql and 0017_claim_notes.sql. The API only says who makes the change
+// and in which request.
 
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
@@ -21,10 +22,11 @@ export const AUDIT_ACTIONS = [
   "template.changed",
   "condition.document_linked",
   "condition.document_unlinked",
+  "note.added",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
-export const ENTITY_TYPES = ["claim", "document", "condition", "template"] as const;
+export const ENTITY_TYPES = ["claim", "document", "condition", "template", "note"] as const;
 export type EntityType = (typeof ENTITY_TYPES)[number];
 
 const DOCUMENT_FIELDS = ["fileName", "contentType", "sizeBytes", "uploadedById"] as const;
@@ -41,7 +43,7 @@ const LINK_FIELDS = ["linkId", "title", "documentId", "fileName"] as const;
  * changed, always some of these three; a change of a condition's owner or due day keeps its title and only those of the
  * two that changed; a change of a library entry keeps its title and only the others that changed. A condition added
  * before 0014 has no `templateId`. A link of a document and its removal keep the link's id, the condition's title and
- * the document's id and name.
+ * the document's id and name. A note keeps the note it corrects and the SHA-256 of its text, never the text itself.
  */
 export const AUDIT_FIELDS = {
   "claim.filed": ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById", ...INCIDENT_FIELDS],
@@ -59,6 +61,7 @@ export const AUDIT_FIELDS = {
   "template.changed": TEMPLATE_FIELDS,
   "condition.document_linked": LINK_FIELDS,
   "condition.document_unlinked": LINK_FIELDS,
+  "note.added": ["correctsId", "bodySha256"],
 } as const satisfies Record<AuditAction, readonly string[]>;
 
 /** Who makes a change: a person of the organisation, or the system itself. */

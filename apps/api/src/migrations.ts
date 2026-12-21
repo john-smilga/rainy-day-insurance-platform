@@ -27,7 +27,7 @@ type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly 
  * at the moment of the database, and only its status, note, owner and due day change. A new library entry is active at
  * version 1 with the moment of the database; what it holds and whether it is active change. A link of a document to a
  * condition gets its moments from the database, and is only ever marked removed; the number of a condition's links is
- * moved by a trigger that runs as its owner.
+ * moved by a trigger that runs as its owner. A note is only ever added, at the moment of the database; nobody changes it.
  */
 export const API_WRITES: readonly Write[] = [
   {
@@ -52,10 +52,18 @@ export const API_WRITES: readonly Write[] = [
   { privilege: "UPDATE", table: "condition_templates", columns: ["title", "reason", "blocking", "due_in_days", "active"] },
   { privilege: "INSERT", table: "condition_documents", columns: ["tenant_id", "claim_id", "condition_id", "document_id", "linked_by"] },
   { privilege: "UPDATE", table: "condition_documents", columns: ["unlinked_by"] },
+  { privilege: "INSERT", table: "claim_notes", columns: ["tenant_id", "claim_id", "author_id", "body", "corrects_id"] },
 ];
 
 /** The sequences of the identity columns the API's user fills: enough to number a new row, not to move the numbers. */
-export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq", "condition_templates_id_seq", "condition_documents_id_seq"] as const;
+export const API_SEQUENCES = [
+  "claims_id_seq",
+  "claim_assignments_id_seq",
+  "claim_conditions_id_seq",
+  "condition_templates_id_seq",
+  "condition_documents_id_seq",
+  "claim_notes_id_seq",
+] as const;
 
 const AUDIT_FUNCTIONS = [
   "public.audit_write(integer, text, text, text, integer, jsonb, jsonb)",
@@ -114,6 +122,17 @@ const EVIDENCE_TRIGGERS = [
 
 /** The guard of the links runs as the caller, so it is only checked to be on: without it, the locks and rules are gone. */
 const EVIDENCE_GUARD = [["condition_documents", "condition_documents_guard"]] as const;
+
+/** The function and trigger of the notes' history, held to the same rules, once the migration of the notes has run. */
+const NOTE_FUNCTIONS = ["public.audit_claim_note_insert()"] as const;
+
+const NOTE_TRIGGERS = [["claim_notes", "audit_claim_notes_insert"]] as const;
+
+/** The guard that refuses every change of a note runs as the caller, so it is only checked to be on. */
+const NOTE_GUARD = [["claim_notes", "claim_notes_no_update"]] as const;
+
+/** The guard's own function, which must be there with the table. */
+const NOTE_GUARD_FUNCTIONS = ["public.claim_note_no_update()"] as const;
 
 const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
 
@@ -300,6 +319,24 @@ const EVIDENCE_SETUP = `
     ${allOn(EVIDENCE_GUARD)} AS "guardOn"
 `;
 
+const notePresence = z.object({ noteTable: z.boolean(), functions: z.boolean(), notesRan: z.boolean() });
+
+// Whether the notes' migration ran comes from its moment in the journal ($1), nothing when the journal lacks it.
+const NOTE_PRESENCE = `
+  SELECT
+    to_regclass('public.claim_notes') IS NOT NULL AS "noteTable",
+    ${allThere([...NOTE_FUNCTIONS, ...NOTE_GUARD_FUNCTIONS])} AS functions,
+    $1::bigint IS NOT NULL AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS "notesRan"
+`;
+
+const NOTE_SETUP = `
+  SELECT
+    ${callsAny(NOTE_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(NOTE_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(NOTE_TRIGGERS)} AS "triggersOn",
+    ${allOn(NOTE_GUARD)} AS "guardOn"
+`;
+
 const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
 
 /**
@@ -310,7 +347,8 @@ const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean
  * conditions has run (`conditionMigration`), anything of the conditions too. Before that, nothing more is asked of
  * them. Those of the library are asked for once its table is there. Once the migration of the links of documents to
  * conditions has run (`evidenceMigration`), their table and the count of a condition's links must be there; before
- * that, they are asked for once their table is. Throws naming the first rule that fails, never a value.
+ * that, they are asked for once their table is. The notes follow the same rule with their own migration
+ * (`noteMigration`). Throws naming the first rule that fails, never a value.
  */
 export async function checkAuditSetup(
   query: Query,
@@ -318,6 +356,7 @@ export async function checkAuditSetup(
   auditMigration: number | undefined,
   conditionMigration: number | undefined,
   evidenceMigration: number | undefined,
+  noteMigration: number | undefined,
 ): Promise<void> {
   if (auditMigration === undefined) return;
   const { rows } = await query(
@@ -350,7 +389,7 @@ export async function checkAuditSetup(
   if (answers.callsFunction) fail("the API's user can call a function of the history");
   if (!answers.functionsSafe) fail("a function of the history is not owned by the main user with a fixed search path");
   if (!answers.triggersOn) fail("a trigger of the history is missing or off");
-  // A database migrated up to a migration before the conditions has none of these yet.
+  // A database migrated up to a migration before the conditions has none of these yet, nor anything that came after them.
   const conditions = conditionPresence.parse((await query(CONDITION_PRESENCE, [conditionMigration ?? null])).rows[0]);
   if (!conditions.conditionTable) {
     if (conditions.conditionsRan) fail("the table of the conditions is missing");
@@ -376,13 +415,24 @@ export async function checkAuditSetup(
   const evidence = evidencePresence.parse((await query(EVIDENCE_PRESENCE, [evidenceMigration ?? null])).rows[0]);
   if (evidence.evidenceRan && !evidence.evidenceTable) fail("the table of the evidence is missing");
   if (evidence.evidenceRan && !evidence.countColumn) fail("the count of the evidence is missing");
-  if (!evidence.evidenceTable) return;
-  if (!evidence.functions) fail("a function of the evidence is missing");
-  const linked = conditionAnswers.parse((await query(EVIDENCE_SETUP, [user])).rows[0]);
-  if (linked.callsFunction) fail("the API's user can call a function of the evidence");
-  if (!linked.functionsSafe) fail("a function of the evidence is not owned by the main user with a fixed search path");
-  if (!linked.triggersOn) fail("a trigger of the evidence is missing or off");
-  if (!linked.guardOn) fail("the guard of the evidence is missing or off");
+  if (evidence.evidenceTable) {
+    if (!evidence.functions) fail("a function of the evidence is missing");
+    const linked = conditionAnswers.parse((await query(EVIDENCE_SETUP, [user])).rows[0]);
+    if (linked.callsFunction) fail("the API's user can call a function of the evidence");
+    if (!linked.functionsSafe) fail("a function of the evidence is not owned by the main user with a fixed search path");
+    if (!linked.triggersOn) fail("a trigger of the evidence is missing or off");
+    if (!linked.guardOn) fail("the guard of the evidence is missing or off");
+  }
+  // A database migrated up to a migration before the notes has none of these yet; one that ran it has them all.
+  const notes = notePresence.parse((await query(NOTE_PRESENCE, [noteMigration ?? null])).rows[0]);
+  if (notes.notesRan && !notes.noteTable) fail("the table of the notes is missing");
+  if (!notes.noteTable) return;
+  if (!notes.functions) fail("a function of the notes is missing");
+  const kept = conditionAnswers.parse((await query(NOTE_SETUP, [user])).rows[0]);
+  if (kept.callsFunction) fail("the API's user can call a function of the notes");
+  if (!kept.functionsSafe) fail("a function of the notes is not owned by the main user with a fixed search path");
+  if (!kept.triggersOn) fail("a trigger of the notes is missing or off");
+  if (!kept.guardOn) fail("the guard of the notes is missing or off");
 }
 
 const auditEntry = z.object({ tag: z.string(), when: z.int().min(0) });
@@ -403,6 +453,9 @@ export const CONDITION_MIGRATION = "0013_claim_conditions";
 /** The migration that links documents to conditions. */
 export const EVIDENCE_MIGRATION = "0015_condition_evidence";
 
+/** The migration that makes the notes. */
+export const NOTE_MIGRATION = "0017_claim_notes";
+
 /** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
 export const auditMigrationMoment = (contents: unknown) => migrationMoment(contents, AUDIT_MIGRATION);
 
@@ -411,6 +464,9 @@ export const conditionMigrationMoment = (contents: unknown) => migrationMoment(c
 
 /** The moment of the migration that links documents to conditions, from Drizzle's journal, or nothing when it lacks it. */
 export const evidenceMigrationMoment = (contents: unknown) => migrationMoment(contents, EVIDENCE_MIGRATION);
+
+/** The moment of the migration that makes the notes, from Drizzle's journal, or nothing when the journal lacks it. */
+export const noteMigrationMoment = (contents: unknown) => migrationMoment(contents, NOTE_MIGRATION);
 
 const sameList = (first: readonly string[], second: readonly string[]) => JSON.stringify(first.toSorted()) === JSON.stringify(second.toSorted());
 

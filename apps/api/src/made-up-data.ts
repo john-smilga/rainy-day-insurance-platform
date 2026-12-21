@@ -1,5 +1,6 @@
 /** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
 
+import { createHash } from "node:crypto";
 import { AUDIT_FIELDS, type AuditAction } from "./audit.js";
 import type { Cause } from "./claims.js";
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
@@ -387,13 +388,77 @@ export function makeConditions(claims: readonly Claim[], people: readonly Person
   });
 }
 
+/** A staff note on a claim, as the seed adds it. */
+export interface Note {
+  id: number;
+  tenantId: number;
+  claimId: number;
+  authorId: number;
+  body: string;
+  /** The earlier note of the same claim this one corrects, or nothing. */
+  correctsId: number | null;
+  createdAt: string;
+}
+
+/** The made-up texts of a claim's first note, picked in turn. */
+export const NOTE_TEXTS = [
+  "Made-up note: called the policy holder; photos of the damage promised by Friday.",
+  "Made-up note: the repairer will send a second quote next week.",
+  "Made-up note: the holder asked about the payment date; told them it follows the decision.",
+  "Made-up note: the place of the incident matches the made-up police record.",
+] as const;
+
+export const CORRECTION_TEXT = "Made-up correction: the photos are promised by Monday, not Friday.";
+
+export const SECOND_NOTE_TEXT = "Made-up note: checked the file; nothing is missing for now.";
+
+/**
+ * The notes of one tenant's claims, for a tenant with people who may add notes. Every third claim gets a note by its
+ * owner, else its filer, else the first person who may add notes, at 15:00 UTC of its report day. Every sixth also gets
+ * a second note by the first other person who may add notes, at 16:00 UTC: on the tenant's first claim it corrects the
+ * first note, so each such tenant has one correction. Ids follow the claim's id, so filling twice gives the same rows.
+ */
+export function makeNotes(claims: readonly Claim[], people: readonly Person[]): Note[] {
+  const writers = people.filter((person) => can(person.role, "notes.add")).toSorted((one, other) => one.id - other.id);
+  const first = writers[0];
+  if (first === undefined) return [];
+  return claims.flatMap((claim, position): Note[] => {
+    if (position % 3 !== 0) return [];
+    const authorId = claim.ownerId ?? claim.filedBy ?? first.id;
+    const noteA: Note = {
+      id: claim.id * 2 - 1,
+      tenantId: claim.tenantId,
+      claimId: claim.id,
+      authorId,
+      body: pick(NOTE_TEXTS, position / 3),
+      correctsId: null,
+      createdAt: `${claim.reportedOn}T15:00:00.000Z`,
+    };
+    const other = writers.find((person) => person.id !== authorId);
+    if (position % 6 !== 0 || other === undefined) return [noteA];
+    const noteB: Note = {
+      id: claim.id * 2,
+      tenantId: claim.tenantId,
+      claimId: claim.id,
+      authorId: other.id,
+      body: position === 0 ? CORRECTION_TEXT : SECOND_NOTE_TEXT,
+      correctsId: position === 0 ? noteA.id : null,
+      createdAt: `${claim.reportedOn}T16:00:00.000Z`,
+    };
+    return [noteA, noteB];
+  });
+}
+
+/** The fingerprint of a note's text the history keeps: SHA-256 of its UTF-8 bytes, as hex, as PostgreSQL makes it. */
+export const bodySha256 = (body: string) => createHash("sha256").update(body, "utf8").digest("hex");
+
 /** A row of the history the seed writes itself, since it fills the tables with the triggers off. */
 export interface AuditEntry {
   tenantId: number;
   actorType: "person" | "system";
   actorId: number | null;
   action: AuditAction;
-  entityType: "claim" | "condition" | "template";
+  entityType: "claim" | "condition" | "template" | "note";
   entityId: string;
   /** Nothing for a row of the library, which belongs to no claim. */
   claimId: number | null;
@@ -411,15 +476,16 @@ function valuesOf(action: AuditAction, values: Record<string, unknown>): Record<
 /**
  * The history of one tenant's seeded claims, in a fixed order, so filling twice gives the same rows: each filing by its
  * filer at 9:00 UTC of the day it was reported, then each change of owner by the person who made it, at its moment,
- * then each condition as it was added and, for one that moved, its move, then the state of every claim, by the system,
- * at the moment of the seed, then each library entry as it was added, by the system at the moment of the seed. Seeded
- * decisions name nobody, so they have no row of their own.
+ * then each condition as it was added and, for one that moved, its move, and each note by its author, all in the order
+ * they happened, then the state of every claim, by the system, at the moment of the seed, then each library entry as it
+ * was added, by the system at the moment of the seed. Seeded decisions name nobody, so they have no row of their own.
  */
 export function makeAuditEntries(
   claims: readonly Claim[],
   assignments: readonly Assignment[],
   conditions: readonly Condition[] = [],
   templates: readonly Template[] = [],
+  notes: readonly Note[] = [],
 ): AuditEntry[] {
   const byId = (first: { id: number }, second: { id: number }) => first.id - second.id;
   const ordered = claims.toSorted(byId);
@@ -461,7 +527,8 @@ export function makeAuditEntries(
       occurredAt: assignment.assignedAt,
     }),
   );
-  const conditionSteps = conditions.flatMap((condition): { entry: AuditEntry; conditionId: number; step: number }[] => {
+  // Conditions sort before notes of the same moment.
+  const conditionSteps = conditions.flatMap((condition): { entry: AuditEntry; kind: number; id: number; step: number }[] => {
     const subject = { tenantId: condition.tenantId, entityType: "condition" as const, entityId: String(condition.id), claimId: condition.claimId };
     const { title } = condition;
     const added: AuditEntry = {
@@ -481,7 +548,7 @@ export function makeAuditEntries(
       }),
       occurredAt: condition.createdAt,
     };
-    if (condition.movedBy === null || condition.movedAt === null) return [{ entry: added, conditionId: condition.id, step: 0 }];
+    if (condition.movedBy === null || condition.movedAt === null) return [{ entry: added, kind: 0, id: condition.id, step: 0 }];
     const moved: AuditEntry = {
       ...subject,
       actorType: "person",
@@ -492,14 +559,32 @@ export function makeAuditEntries(
       occurredAt: condition.movedAt,
     };
     return [
-      { entry: added, conditionId: condition.id, step: 0 },
-      { entry: moved, conditionId: condition.id, step: 1 },
+      { entry: added, kind: 0, id: condition.id, step: 0 },
+      { entry: moved, kind: 0, id: condition.id, step: 1 },
     ];
   });
-  // In the order they happened, so the history of a claim with several conditions reads as it went. Those of the same
-  // moment by the id of their condition, and of one condition the add before its move.
-  const conditionRows = conditionSteps
-    .toSorted((first, second) => Date.parse(first.entry.occurredAt ?? "") - Date.parse(second.entry.occurredAt ?? "") || first.conditionId - second.conditionId || first.step - second.step)
+  const noteSteps = notes.map((note) => {
+    const entry: AuditEntry = {
+      tenantId: note.tenantId,
+      actorType: "person",
+      actorId: note.authorId,
+      action: "note.added",
+      entityType: "note",
+      entityId: String(note.id),
+      claimId: note.claimId,
+      oldValues: null,
+      newValues: valuesOf("note.added", { correctsId: note.correctsId, bodySha256: bodySha256(note.body) }),
+      occurredAt: note.createdAt,
+    };
+    return { entry, kind: 1, id: note.id, step: 0 };
+  });
+  // In the order they happened, so the history of a claim with several conditions and notes reads as it went. Those of
+  // the same moment conditions first, then by id, and of one condition the add before its move.
+  const conditionRows = [...conditionSteps, ...noteSteps]
+    .toSorted(
+      (first, second) =>
+        Date.parse(first.entry.occurredAt ?? "") - Date.parse(second.entry.occurredAt ?? "") || first.kind - second.kind || first.id - second.id || first.step - second.step,
+    )
     .map(({ entry }) => entry);
   const states = ordered.map(
     (claim): AuditEntry => ({

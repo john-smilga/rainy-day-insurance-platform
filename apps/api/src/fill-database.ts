@@ -4,6 +4,7 @@ import {
   filersOf,
   makeAuditEntries,
   makeConditions,
+  makeNotes,
   makePeople,
   makePolicies,
   makeTemplates,
@@ -37,6 +38,7 @@ export interface Counts {
   assignments: number;
   conditions: number;
   templates: number;
+  notes: number;
   auditEntries: number;
 }
 
@@ -44,8 +46,9 @@ export interface Counts {
  * The triggers that write the history, and the guards of the conditions and of the links of documents. The seed turns
  * them off and writes its own rows: seeded conditions of decided claims are already in their end state, and the seed
  * writes their history itself. It makes no links, as it has no documents, so the evidence steps are off with them. The
- * triggers that set the deadlines, the version of the incident facts and the stage, the guard of approvals and the
- * version of library entries stay on: the seed only inserts claims and entries.
+ * triggers that set the deadlines, the version of the incident facts and the stage, the guard of approvals, the
+ * version of library entries and the guard that refuses a change of a note stay on: the seed only inserts claims,
+ * entries and notes.
  */
 const AUDIT_TRIGGERS = [
   ["claims", "audit_claims_insert"],
@@ -61,6 +64,7 @@ const AUDIT_TRIGGERS = [
   ["condition_documents", "condition_documents_guard"],
   ["condition_documents", "condition_documents_step_insert"],
   ["condition_documents", "condition_documents_step_update"],
+  ["claim_notes", "audit_claim_notes_insert"],
 ] as const;
 
 async function insertAuditEntries(query: Query, entries: readonly AuditEntry[], timed: boolean): Promise<void> {
@@ -101,15 +105,15 @@ async function insertAuditEntries(query: Query, entries: readonly AuditEntry[], 
  * without history.
  */
 export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
-  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0, assignments: 0, conditions: 0, templates: 0, auditEntries: 0 };
+  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0, assignments: 0, conditions: 0, templates: 0, notes: 0, auditEntries: 0 };
   await query("BEGIN");
   try {
     for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
     await query("TRUNCATE audit_log RESTART IDENTITY");
     // The seed signs in as the main user, the only one who may empty tables and the history. Links of documents first,
-    // then documents, changes of owner and conditions: they point at claims, people and library entries. The files stay
-    // in the store, as made-up uploads nothing points at any more.
-    for (const table of ["condition_documents", "documents", "claim_assignments", "claim_conditions", "condition_templates", "claims", "policies", "people", "tenants"]) {
+    // then documents, changes of owner, conditions and notes: they point at claims, people and library entries. The
+    // files stay in the store, as made-up uploads nothing points at any more.
+    for (const table of ["condition_documents", "documents", "claim_assignments", "claim_conditions", "condition_templates", "claim_notes", "claims", "policies", "people", "tenants"]) {
       await query(`DELETE FROM ${table}`);
     }
     const tenants = makeTenants(size);
@@ -132,6 +136,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     let lastAssignment = 0;
     let lastCondition = 0;
     let lastTemplate = 0;
+    let lastNote = 0;
     for (const tenant of tenants) {
       const own = people.filter((person) => person.tenantId === tenant.id);
       const { policies, claims, assignments } = makePolicies(tenant, size, filersOf(own), ownersOf(own), assignersOf(own)[0]);
@@ -279,14 +284,30 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           evidence_count: 0,
         })),
       );
+      const notes = makeNotes(claims, own);
+      await insert(
+        query,
+        "claim_notes",
+        { id: "integer", tenant_id: "integer", claim_id: "integer", author_id: "integer", body: "text", corrects_id: "integer", created_at: "timestamptz" },
+        notes.map((note) => ({
+          id: note.id,
+          tenant_id: note.tenantId,
+          claim_id: note.claimId,
+          author_id: note.authorId,
+          body: note.body,
+          corrects_id: note.correctsId,
+          created_at: note.createdAt,
+        })),
+      );
       counts.policies += policies.length;
       counts.claims += claims.length;
       counts.assignments += assignments.length;
       counts.conditions += conditions.length;
       counts.templates += templates.length;
+      counts.notes += notes.length;
       // The tenant's history right after its rows, so the ids follow the tenants. The rows without a moment come last in
       // each tenant, so the order holds when they go in apart.
-      const entries = makeAuditEntries(claims, assignments, conditions, templates);
+      const entries = makeAuditEntries(claims, assignments, conditions, templates, notes);
       await insertAuditEntries(query, entries.filter((entry) => entry.occurredAt !== null), true);
       await insertAuditEntries(query, entries.filter((entry) => entry.occurredAt === null), false);
       counts.auditEntries += entries.length;
@@ -294,6 +315,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       lastAssignment = assignments.reduce((highest, assignment) => Math.max(highest, assignment.id), lastAssignment);
       lastCondition = conditions.reduce((highest, condition) => Math.max(highest, condition.id), lastCondition);
       lastTemplate = templates.reduce((highest, template) => Math.max(highest, template.id), lastTemplate);
+      lastNote = notes.reduce((highest, note) => Math.max(highest, note.id), lastNote);
     }
     // From now on the triggers record every change: every row above the seed's own, every claim above the highest.
     await query(
@@ -309,6 +331,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     await query(`ALTER SEQUENCE claim_conditions_id_seq RESTART WITH ${lastCondition + 1}`);
     await query(`ALTER SEQUENCE condition_templates_id_seq RESTART WITH ${lastTemplate + 1}`);
     await query("ALTER SEQUENCE condition_documents_id_seq RESTART WITH 1");
+    await query(`ALTER SEQUENCE claim_notes_id_seq RESTART WITH ${lastNote + 1}`);
     for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`);
     await query("COMMIT");
   } catch (error) {

@@ -166,7 +166,7 @@ describe("describeEntry", () => {
 
   it("never shows a key or raw JSON", () => {
     const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
-    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "condition.added", "condition.status_changed", "condition.details_changed", "condition.document_linked", "condition.document_unlinked", "made.up"]) {
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "condition.added", "condition.status_changed", "condition.details_changed", "condition.document_linked", "condition.document_unlinked", "note.added", "made.up"]) {
       const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 }, stage: { x: 1 } }, after: { ...strange, incidentPlace: ["x"], stage: ["x"] } });
       expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote|incidentPlace|cause:/);
     }
@@ -245,6 +245,20 @@ describe("the sentences of conditions, as the web app's", () => {
     expect(say({ action: "condition.added", before: null, after: { blocking: true } }).text).toBe("Jordan Made-up added a condition.");
     expect(say({ action: "condition.status_changed", before: null, after: { status: "cleared" } }).text).toBe("Jordan Made-up cleared a condition.");
     expect(say({ action: "condition.details_changed", before: null, after: null }).text).toBe("Jordan Made-up changed a condition.");
+  });
+});
+
+describe("the sentences of notes, as the web app's", () => {
+  it("tell a note and a correction, never with a detail", () => {
+    expect(say({ action: "note.added", actor: { kind: "person", id: 3 }, before: null, after: { correctsId: null } })).toEqual({ text: "Avery Made-up added a note." });
+    expect(say({ action: "note.added", actor: { kind: "person", id: 4 }, before: null, after: { correctsId: 11 } })).toEqual({ text: "Morgan Made-up added a correction of an earlier note." });
+  });
+
+  it("say a note when the note it corrects is missing or not a whole number", () => {
+    expect(say({ action: "note.added", actor: { kind: "person", id: 3 }, before: null, after: {} })).toEqual({ text: "Avery Made-up added a note." });
+    expect(say({ action: "note.added", actor: { kind: "person", id: 3 }, before: null, after: null })).toEqual({ text: "Avery Made-up added a note." });
+    expect(say({ action: "note.added", actor: { kind: "person", id: 3 }, before: null, after: { correctsId: "11" } })).toEqual({ text: "Avery Made-up added a note." });
+    expect(say({ action: "note.added", actor: { kind: "person", id: 3 }, before: null, after: { correctsId: 1.5 } })).toEqual({ text: "Avery Made-up added a note." });
   });
 });
 

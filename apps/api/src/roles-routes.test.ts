@@ -14,6 +14,7 @@ import type { Condition } from "./conditions.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
 import type { HistoryStore } from "./history.js";
+import type { ClaimNote, NoteStore } from "./notes.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 import type { Role } from "./roles.js";
 import type { TaskStore } from "./tasks.js";
@@ -96,6 +97,9 @@ const CONDITION: Condition = {
 /** Entry 7 of the library of organisation 1, at version 1. */
 const TEMPLATE: ConditionTemplate = { id: 7, title: "Made-up survey report", reason: "A made-up survey.", blocking: true, dueInDays: 10, active: true, version: 1 };
 
+/** Note 11 of claim 4, by the manager. */
+const NOTE: ClaimNote = { id: 11, claimId: 4, body: "Made-up note: called the holder.", authorId: 1, author: "Jordan Example", createdAt: "2026-12-20T09:00:00.000Z", corrects: null, corrected: false };
+
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
 
 function fakes() {
@@ -156,6 +160,11 @@ function fakes() {
   const tasks: TaskStore = {
     list: vi.fn(async () => ({ counts: { all: 0, overdue: 0, condition: 0, deadline: 0, unassigned: 0, review: 0 }, tasks: [] })),
   };
+  const notes: NoteStore = {
+    list: vi.fn(async () => [NOTE]),
+    find: vi.fn(async () => NOTE),
+    add: vi.fn(async () => ({ ...NOTE, id: 12 })),
+  };
   const files: FileStore = {
     put: vi.fn(async () => undefined),
     open: vi.fn(async () => Readable.from([PDF])),
@@ -180,8 +189,9 @@ function fakes() {
     conditions,
     templates,
     tasks,
+    notes,
   });
-  return { app, loadOverview, claims, documents, files, history, conditions, templates, tasks };
+  return { app, loadOverview, claims, documents, files, history, conditions, templates, tasks, notes };
 }
 
 type App = ReturnType<typeof fakes>["app"];
@@ -198,6 +208,7 @@ const BASE = "/api/v1/organisations/:organisationId";
 const DOCUMENTS = `${BASE}/claims/:claimId/documents`;
 const CONDITIONS = `${BASE}/claims/:claimId/conditions`;
 const TEMPLATES = `${BASE}/condition-templates`;
+const NOTES = `${BASE}/claims/:claimId/notes`;
 
 /** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
 const ROUTES: { method: "get" | "post" | "patch" | "delete"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
@@ -323,6 +334,12 @@ const ROUTES: { method: "get" | "post" | "patch" | "delete"; path: string; call:
     call: (app, { cookie, csrf }) => request(app).patch("/api/v1/organisations/1/condition-templates/7").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 1, active: false }),
   },
   { method: "get", path: `${BASE}/tasks`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/tasks").set("Cookie", cookie) },
+  { method: "get", path: NOTES, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/notes").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: NOTES,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/notes").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ body: "Made-up note." }),
+  },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -356,6 +373,8 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`POST ${TEMPLATES}`]: { handler: 403, adjuster: 403, manager: 201, admin: 201 },
   [`PATCH ${TEMPLATES}/:templateId`]: { handler: 403, adjuster: 403, manager: 200, admin: 200 },
   [`GET ${BASE}/tasks`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${NOTES}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`POST ${NOTES}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -487,23 +506,49 @@ describe("the tasks", () => {
   });
 });
 
+describe("the notes", () => {
+  it("are added by no admin, and nothing is read or written for one", async () => {
+    const { app, notes, claims } = fakes();
+    const route = ROUTES.find((item) => item.method === "post" && item.path === NOTES);
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.status).toBe(403);
+    for (const call of [notes.add, notes.find, notes.list, claims.find]) expect(call).not.toHaveBeenCalled();
+  });
+
+  it("are read by every role, an admin included", async () => {
+    const { app } = fakes();
+    const route = ROUTES.find((item) => item.method === "get" && item.path === NOTES);
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.body).toEqual({ data: [NOTE], nextCursor: null });
+  });
+
+  it.each(["get", "post"] as const)("are never read or written for another organisation, by %s", async (method) => {
+    const { app, notes, claims } = fakes();
+    const { cookie, csrf } = await signIn(app, PEOPLE.manager.email);
+    const address = "/api/v1/organisations/2/claims/4/notes";
+    const res = method === "get" ? await request(app).get(address).set("Cookie", cookie) : await request(app).post(address).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ body: "Made-up." });
+    expect(res.status).toBe(404);
+    for (const call of [notes.add, notes.find, notes.list, claims.find]) expect(call).not.toHaveBeenCalled();
+  });
+});
+
 describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the ten read routes", () => {
-    expect(READS).toHaveLength(10);
+  it("covers the eleven read routes", () => {
+    expect(READS).toHaveLength(11);
   });
 
   for (const route of READS) {
     it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
-      const { app, loadOverview, claims, documents, files, history, conditions, templates, tasks } = fakes();
+      const { app, loadOverview, claims, documents, files, history, conditions, templates, tasks, notes } = fakes();
       const session = await signIn(app, PEOPLE.manager.email);
       refuseView.on = true;
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners, templates.list, tasks.list]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners, templates.list, tasks.list, notes.list, notes.find]) {
         expect(method).not.toHaveBeenCalled();
       }
     });

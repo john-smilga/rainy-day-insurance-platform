@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, test } from "vitest";
 import { AUDIT_FIELDS } from "./audit.js";
@@ -8,11 +9,15 @@ import {
   COVER,
   filersOf,
   makeAuditEntries,
+  bodySha256,
+  CORRECTION_TEXT,
   makeConditions,
+  makeNotes,
   makePeople,
   makePolicies,
   makeTemplates,
   makeTenants,
+  NOTE_TEXTS,
   ownersOf,
   type Person,
   STARTER_TEMPLATES,
@@ -524,5 +529,100 @@ describe("the library of the seed", () => {
       expect(Object.keys(entry.newValues)).toEqual([...AUDIT_FIELDS["template.added"]]);
     }
     expect(entries.at(-1)?.newValues).toEqual({ title: "Proof of ownership", reason: STARTER_TEMPLATES.at(-1)?.reason, blocking: true, dueInDays: 14, active: false });
+  });
+});
+
+describe("the notes of the seed", () => {
+  const big = { tenants: 3, policiesPerTenant: 100 };
+  const tenants = makeTenants(big);
+  const people = makePeople(tenants);
+  const library = makeTemplates(tenants, people);
+  const seeded = (index: number) => {
+    const tenant = tenants[index];
+    if (tenant === undefined) throw new Error("no such tenant");
+    const own = people.filter((person) => person.tenantId === tenant.id);
+    const made = makePolicies(tenant, big, filersOf(own), ownersOf(own), assignersOf(own)[0]);
+    const templates = library.filter((template) => template.tenantId === tenant.id);
+    const conditions = makeConditions(made.claims, own, templates);
+    return { own, ...made, templates, conditions, notes: makeNotes(made.claims, own) };
+  };
+  const first = seeded(0);
+
+  it("are the same on every call, and only in organisations with people", () => {
+    expect(makeNotes(first.claims, first.own)).toEqual(first.notes);
+    expect(first.notes.length).toBeGreaterThan(0);
+    expect(seeded(1).notes.length).toBeGreaterThan(0);
+    expect(seeded(2).notes).toEqual([]);
+  });
+
+  it("go on a third of the claims, with a second note on every sixth", () => {
+    const claimsWithNotes = new Set(first.notes.map((note) => note.claimId));
+    expect(claimsWithNotes.size).toBe(Math.ceil(first.claims.length / 3));
+    expect(first.notes).toHaveLength(Math.ceil(first.claims.length / 3) + Math.ceil(first.claims.length / 6));
+  });
+
+  it("are written by a person of the note's organisation who may add notes", () => {
+    for (const index of [0, 1]) {
+      const { own, notes } = seeded(index);
+      for (const note of notes) {
+        const author = own.find((person) => person.id === note.authorId);
+        expect(author?.tenantId).toBe(note.tenantId);
+        expect(author !== undefined && can(author.role, "notes.add")).toBe(true);
+      }
+    }
+  });
+
+  it("hold one correction in each organisation with people, of an earlier note of the same claim, by someone else", () => {
+    for (const index of [0, 1]) {
+      const { notes } = seeded(index);
+      const corrections = notes.filter((note) => note.correctsId !== null);
+      expect(corrections).toHaveLength(1);
+      const [correction] = corrections;
+      const corrected = notes.find((note) => note.id === correction?.correctsId);
+      expect(corrected?.claimId).toBe(correction?.claimId);
+      expect(corrected !== undefined && correction !== undefined && corrected.id < correction.id).toBe(true);
+      expect(corrected?.authorId).not.toBe(correction?.authorId);
+      expect(correction?.body).toBe(CORRECTION_TEXT);
+    }
+  });
+
+  it("keep the limits of the database and are made up", () => {
+    for (const note of first.notes) {
+      expect([...note.body].length).toBeLessThanOrEqual(2_000);
+      expect(note.body).toMatch(/^Made-up /);
+    }
+    expect(new Set(first.notes.map((note) => note.body))).toEqual(new Set([...NOTE_TEXTS, CORRECTION_TEXT, "Made-up note: checked the file; nothing is missing for now."]));
+  });
+
+  it("write one adding of each note by its author, with exactly the keys of its action and the hash of its text", () => {
+    const entries = makeAuditEntries(first.claims, first.assignments, first.conditions, first.templates, first.notes).filter((entry) => entry.action === "note.added");
+    expect(entries).toHaveLength(first.notes.length);
+    for (const note of first.notes) {
+      const entry = entries.find((row) => row.entityId === String(note.id));
+      expect(entry).toMatchObject({ tenantId: note.tenantId, actorType: "person", actorId: note.authorId, entityType: "note", claimId: note.claimId, oldValues: null, occurredAt: note.createdAt });
+      expect(Object.keys(entry?.newValues ?? {})).toEqual([...AUDIT_FIELDS["note.added"]]);
+      expect(entry?.newValues).toEqual({ correctsId: note.correctsId, bodySha256: createHash("sha256").update(note.body, "utf8").digest("hex") });
+      expect(JSON.stringify(entry)).not.toContain(note.body);
+    }
+    // An emoji is hashed by its UTF-8 bytes, as PostgreSQL's convert_to gives them.
+    expect(bodySha256("🌧")).toBe(createHash("sha256").update(Buffer.from([0xf0, 0x9f, 0x8c, 0xa7])).digest("hex"));
+  });
+
+  it("write the history of a claim with conditions and notes in the order it happened, conditions first at one moment", () => {
+    const entries = makeAuditEntries(first.claims, first.assignments, first.conditions, first.templates, first.notes);
+    const claim = first.claims[0];
+    const rows = entries.filter((entry) => entry.claimId === claim?.id && entry.occurredAt !== null);
+    const moments = rows.map((entry) => Date.parse(entry.occurredAt ?? ""));
+    expect(moments).toEqual(moments.toSorted((one, other) => one - other));
+    expect(rows.map((entry) => entry.action)).toContain("note.added");
+    expect(rows.map((entry) => entry.action)).toContain("condition.added");
+    const sameMoment = makeAuditEntries(
+      first.claims,
+      [],
+      first.conditions.filter((condition) => condition.claimId === claim?.id).map((condition) => ({ ...condition, createdAt: "2026-07-01T15:00:00.000Z", movedBy: null, movedAt: null })),
+      [],
+      first.notes.filter((note) => note.claimId === claim?.id).map((note) => ({ ...note, createdAt: "2026-07-01T15:00:00.000Z" })),
+    ).filter((entry) => entry.occurredAt !== null && entry.action !== "claim.filed");
+    expect(sameMoment.map((entry) => entry.action)).toEqual(["condition.added", "condition.added", "note.added", "note.added"]);
   });
 });

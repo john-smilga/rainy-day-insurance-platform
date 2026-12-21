@@ -235,6 +235,9 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       return { text: `${actor} linked ${documentNamed(after)} to ${conditionNamed(after)}.` };
     case "condition.document_unlinked":
       return { text: `${actor} removed ${documentNamed(after)} from ${conditionNamed(after)}.` };
+    // Never the text of the note: the history may be shown outside the claims team.
+    case "note.added":
+      return { text: wholeOf(after, "correctsId") === undefined ? `${actor} added a note.` : `${actor} added a correction of an earlier note.` };
     default:
       return { text: `${actor} changed the claim.` };
   }
