@@ -11,6 +11,7 @@ import { Text } from "./components/text";
 import { Textarea } from "./components/textarea";
 import { todayInUtc } from "./claim-file";
 import { type Claim, isUndecided } from "./claims";
+import { type ConditionTemplate, dueOnFor, loadTemplates, type TemplateList } from "./condition-library";
 import {
   addCondition,
   changeCondition,
@@ -18,6 +19,7 @@ import {
   checkCondition,
   type Condition,
   type ConditionErrors,
+  type ConditionInput,
   type ConditionList,
   conditionMessage,
   type ConditionMove,
@@ -33,6 +35,7 @@ import {
   loadConditions,
   moveCondition,
   movesFor,
+  type NewCondition,
   REASON_LIMIT,
   TITLE_LIMIT,
   waiveNoteError,
@@ -71,11 +74,39 @@ const MOVE_WORDS: Record<string, string> = {
 export const moveWords = (move: ConditionMove) => MOVE_WORDS[`${move.from} ${move.to}`] ?? `Move to ${conditionStatusLabel(move.to)}`;
 
 /**
+ * The add form as typed, with the library entry picked, if any. `libraryOff` hides the library's choice once an API
+ * without the library refused an add that named an entry.
+ */
+export type AddForm = { kind: "add"; errors: ConditionErrors; draft: ConditionInput; templateId: number | null; libraryOff?: boolean };
+
+export const NEW_ADD_FORM: AddForm = { kind: "add", errors: {}, draft: { title: "", reason: "", blocking: true, ownerId: null, dueOn: "" }, templateId: null };
+
+/** The add form after a pick of the library's choice: an entry fills the fields and the due day; "Write my own" empties nothing. */
+export function pickTemplate(form: AddForm, template: ConditionTemplate | undefined, today: string): AddForm {
+  if (template === undefined) return { ...form, templateId: null };
+  const draft = { ...form.draft, title: template.title, reason: template.reason, blocking: template.blocking, dueOn: dueOnFor(template, today) };
+  return { ...form, draft, templateId: template.id, errors: {} };
+}
+
+/**
+ * The add form after an answer about its library entry. The entry is dropped, so the next add never sends it unseen,
+ * and everything typed stays. After an API without the library, its choice also hides.
+ */
+export function addFormAfterAnswer(form: AddForm, answer: ConditionResult): AddForm {
+  if (answer.kind === "template-turned-off") return { ...form, templateId: null };
+  if (answer.kind === "library-refused") return { ...form, templateId: null, libraryOff: true };
+  return form;
+}
+
+/** The condition the add form sends, naming its entry only while one is picked. */
+export const withTemplate = (condition: NewCondition, templateId: number | null): NewCondition => (templateId === null ? condition : { ...condition, templateId });
+
+/**
  * The form open in the section: the add form, or a change or waiver of one condition, tied to the version and status
  * it was opened on, so a draft never goes out on a condition that changed since.
  */
 export type ConditionForm =
-  | { kind: "add"; errors: ConditionErrors }
+  | AddForm
   | { kind: "change"; id: number; version: number; status: string; ownerId: number | null; dueOn: string; error?: string | undefined }
   | { kind: "waive"; id: number; version: number; status: string; note: string; error?: string | undefined };
 
@@ -121,7 +152,10 @@ export function withCondition(conditions: readonly Condition[], changed: Conditi
 const ENDS = new Set<ConditionResult["kind"]>(["not-available", "signed-out"]);
 
 /** The fields each form has, so an API error about one of them shows next to it. */
-const FORM_FIELDS: Record<ConditionForm["kind"], readonly string[]> = { add: ["title", "reason", "blocking", "ownerId", "dueOn"], change: ["ownerId", "dueOn"], waive: ["note"] };
+const FORM_FIELDS: Record<ConditionForm["kind"], readonly string[]> = { add: ["title", "reason", "blocking", "ownerId", "dueOn", "templateId"], change: ["ownerId", "dueOn"], waive: ["note"] };
+
+/** The answers about the library entry of an add, said next to the add form with a way to send without it. */
+const LIBRARY_ANSWERS = new Set<ConditionResult["kind"]>(["template-turned-off", "library-refused"]);
 
 export type ConditionsAreaProps = {
   claim: Claim;
@@ -136,13 +170,17 @@ export type ConditionsAreaProps = {
   busy: boolean;
   reloading?: Reloading | undefined;
   result: ConditionResult | undefined;
+  /** The entries of the organisation's library, loaded when the add form opened; empty when it has none or cannot load. */
+  templates?: readonly ConditionTemplate[];
   /** Someone came first, and the list shown is out of date until a fresh one arrives: nothing in it can be used. */
   outdated?: boolean;
   /** The last load of the list failed. */
   loadFailed?: boolean;
   onRetry?: () => void;
   onForm: (form: ConditionForm | undefined) => void;
-  onAdd: (form: FormData) => void;
+  onAdd: () => void;
+  /** Sends the add form again without its library entry. */
+  onAddWithout: () => void;
   onSave: (condition: Condition) => void;
   onMove: (condition: Condition, move: ConditionMove) => void;
   onWaive: (condition: Condition) => void;
@@ -154,21 +192,15 @@ function ownerChoices(owners: readonly ConditionOwner[], condition?: Condition):
   return [...owners, { id: condition.ownerId, name: condition.owner ?? `Person ${condition.ownerId}`, role: "" }];
 }
 
-function OwnerSelect({ owners, value, invalid, onChange }: { owners: readonly ConditionOwner[]; value: number | null; invalid: boolean; onChange?: (ownerId: number | null) => void }) {
-  const options = owners.map((owner) => (
-    <option key={owner.id} value={String(owner.id)}>
-      {ownerLabel(owner, owners)}
-    </option>
-  ));
-  return onChange === undefined ? (
-    <Select name="ownerId" defaultValue={optionValue(value)} invalid={invalid}>
-      <option value="">Unassigned</option>
-      {options}
-    </Select>
-  ) : (
+function OwnerSelect({ owners, value, invalid, onChange }: { owners: readonly ConditionOwner[]; value: number | null; invalid: boolean; onChange: (ownerId: number | null) => void }) {
+  return (
     <Select name="ownerId" value={optionValue(value)} invalid={invalid} onChange={(event) => onChange(ownerFromOption(event.target.value))}>
       <option value="">Unassigned</option>
-      {options}
+      {owners.map((owner) => (
+        <option key={owner.id} value={String(owner.id)}>
+          {ownerLabel(owner, owners)}
+        </option>
+      ))}
     </Select>
   );
 }
@@ -185,11 +217,13 @@ export function ConditionsArea({
   busy,
   reloading,
   result,
+  templates = [],
   outdated = false,
   loadFailed = false,
   onRetry,
   onForm,
   onAdd,
+  onAddWithout,
   onSave,
   onMove,
   onWaive,
@@ -202,7 +236,8 @@ export function ConditionsArea({
   const waiting = reloading !== undefined && (result?.kind === "condition-changed" || result?.kind === "claim-decided");
   const fieldError = result?.kind === "refused" && result.field !== undefined && form !== undefined && FORM_FIELDS[form.kind].includes(result.field) ? result : undefined;
   const errorOf = (field: string) => (fieldError?.field === field ? fieldError.message : undefined);
-  const message = waiting || fieldError !== undefined ? undefined : conditionMessage(result);
+  const libraryAnswer = form?.kind === "add" && result !== undefined && LIBRARY_ANSWERS.has(result.kind) ? conditionMessage(result) : undefined;
+  const message = waiting || fieldError !== undefined || libraryAnswer !== undefined ? undefined : conditionMessage(result);
   const loaded = list !== "loading" && list.kind === "loaded" ? list : undefined;
   const conditions = loaded?.conditions ?? [];
   const owners = loaded?.owners ?? [];
@@ -329,60 +364,25 @@ export function ConditionsArea({
       )}
       {loaded && writes && allows("conditions.manage") && shownForm?.kind !== "add" && (
         <div className="mt-6">
-          <Button outline disabled={busy} onClick={() => onForm({ kind: "add", errors: {} })}>
+          <Button outline disabled={busy} onClick={() => onForm(NEW_ADD_FORM)}>
             Add a condition
           </Button>
         </div>
       )}
       {shownForm?.kind === "add" && (
-        <form
-          className="mt-6 max-w-xl"
-          noValidate
-          onSubmit={(event: FormEvent<HTMLFormElement>) => {
-            event.preventDefault();
-            onAdd(new FormData(event.currentTarget));
-          }}
-        >
-          <FieldGroup>
-            <Field disabled={busy}>
-              <Label>Title</Label>
-              <FieldHint>Up to {TITLE_LIMIT} characters.</FieldHint>
-              <Input name="title" invalid={(shownForm.errors.title ?? errorOf("title")) !== undefined} />
-              {(shownForm.errors.title ?? errorOf("title")) && <ErrorMessage>{shownForm.errors.title ?? errorOf("title")}</ErrorMessage>}
-            </Field>
-            <Field disabled={busy}>
-              <Label>Reason</Label>
-              <FieldHint>Why it is needed. Up to {REASON_LIMIT.toLocaleString("en-US")} characters.</FieldHint>
-              <Textarea name="reason" rows={3} invalid={(shownForm.errors.reason ?? errorOf("reason")) !== undefined} />
-              {(shownForm.errors.reason ?? errorOf("reason")) && <ErrorMessage>{shownForm.errors.reason ?? errorOf("reason")}</ErrorMessage>}
-            </Field>
-            <CheckboxField disabled={busy}>
-              <Checkbox name="blocking" defaultChecked />
-              <Label>Blocking</Label>
-              <FieldHint>The claim cannot be approved until it is cleared or waived.</FieldHint>
-            </CheckboxField>
-            {errorOf("blocking") && <ErrorMessage>{errorOf("blocking")}</ErrorMessage>}
-            <Field disabled={busy}>
-              <Label>Owner</Label>
-              <OwnerSelect owners={owners} value={null} invalid={errorOf("ownerId") !== undefined} />
-              {errorOf("ownerId") && <ErrorMessage>{errorOf("ownerId")}</ErrorMessage>}
-            </Field>
-            <Field disabled={busy}>
-              <Label>Due date</Label>
-              <FieldHint>Optional.</FieldHint>
-              <Input type="date" name="dueOn" min={today} invalid={(shownForm.errors.dueOn ?? errorOf("dueOn")) !== undefined} />
-              {(shownForm.errors.dueOn ?? errorOf("dueOn")) && <ErrorMessage>{shownForm.errors.dueOn ?? errorOf("dueOn")}</ErrorMessage>}
-            </Field>
-          </FieldGroup>
-          <div className="mt-6 flex gap-2">
-            <Button type="submit" disabled={busy}>
-              {sending === "add" ? "Adding…" : "Add condition"}
-            </Button>
-            <Button plain disabled={busy} onClick={() => onForm(undefined)}>
-              Cancel
-            </Button>
-          </div>
-        </form>
+        <AddConditionForm
+          form={shownForm}
+          owners={owners}
+          templates={templates}
+          today={today}
+          busy={busy}
+          sending={sending === "add"}
+          errorOf={errorOf}
+          libraryAnswer={libraryAnswer}
+          onForm={onForm}
+          onAdd={onAdd}
+          onAddWithout={onAddWithout}
+        />
       )}
       {loaded && outdated && !loadFailed && reloading === undefined && <Text className="mt-4">{CONDITIONS_OUTDATED}</Text>}
       {loaded && loadFailed && (
@@ -412,13 +412,105 @@ export function ConditionsArea({
   );
 }
 
-/** The inputs of the add form. */
-export function readConditionForm(form: FormData): { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string } {
-  const text = (name: string) => {
-    const value = form.get(name);
-    return typeof value === "string" ? value : "";
-  };
-  return { title: text("title"), reason: text("reason"), blocking: form.get("blocking") !== null, ownerId: ownerFromOption(text("ownerId")), dueOn: text("dueOn") };
+type AddConditionFormProps = {
+  form: AddForm;
+  owners: readonly ConditionOwner[];
+  templates: readonly ConditionTemplate[];
+  today: string;
+  busy: boolean;
+  sending: boolean;
+  errorOf: (field: string) => string | undefined;
+  /** What the API said about the library entry, with a way to send without it. */
+  libraryAnswer: string | undefined;
+  onForm: (form: AddForm | undefined) => void;
+  onAdd: () => void;
+  onAddWithout: () => void;
+};
+
+/** The add form, as typed, with the library's choice first while the library has an active entry. */
+function AddConditionForm({ form, owners, templates, today, busy, sending, errorOf, libraryAnswer, onForm, onAdd, onAddWithout }: AddConditionFormProps) {
+  const active = templates.filter((template) => template.active);
+  const picked = active.some((template) => template.id === form.templateId) ? String(form.templateId) : "";
+  const set = (draft: Partial<ConditionInput>) => onForm({ ...form, draft: { ...form.draft, ...draft } });
+  const errorFor = (field: keyof ConditionErrors) => form.errors[field] ?? errorOf(field);
+  return (
+    <form
+      className="mt-6 max-w-xl"
+      noValidate
+      onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        onAdd();
+      }}
+    >
+      <FieldGroup>
+        {form.libraryOff !== true && active.length > 0 && (
+          <Field disabled={busy}>
+            <Label>Start from the library</Label>
+            <FieldHint>An entry fills in the fields below, which you can still change.</FieldHint>
+            <Select
+              name="templateId"
+              value={picked}
+              invalid={errorOf("templateId") !== undefined}
+              onChange={(event) => onForm(pickTemplate(form, active.find((template) => String(template.id) === event.target.value), today))}
+            >
+              <option value="">Write my own</option>
+              {active.map((template) => (
+                <option key={template.id} value={String(template.id)}>
+                  {template.title}
+                </option>
+              ))}
+            </Select>
+            {errorOf("templateId") && <ErrorMessage>{errorOf("templateId")}</ErrorMessage>}
+          </Field>
+        )}
+        <Field disabled={busy}>
+          <Label>Title</Label>
+          <FieldHint>Up to {TITLE_LIMIT} characters.</FieldHint>
+          <Input name="title" value={form.draft.title} invalid={errorFor("title") !== undefined} onChange={(event) => set({ title: event.target.value })} />
+          {errorFor("title") && <ErrorMessage>{errorFor("title")}</ErrorMessage>}
+        </Field>
+        <Field disabled={busy}>
+          <Label>Reason</Label>
+          <FieldHint>Why it is needed. Up to {REASON_LIMIT.toLocaleString("en-US")} characters.</FieldHint>
+          <Textarea name="reason" rows={3} value={form.draft.reason} invalid={errorFor("reason") !== undefined} onChange={(event) => set({ reason: event.target.value })} />
+          {errorFor("reason") && <ErrorMessage>{errorFor("reason")}</ErrorMessage>}
+        </Field>
+        <CheckboxField disabled={busy}>
+          <Checkbox name="blocking" checked={form.draft.blocking} onChange={(blocking) => set({ blocking })} />
+          <Label>Blocking</Label>
+          <FieldHint>The claim cannot be approved until it is cleared or waived.</FieldHint>
+        </CheckboxField>
+        {errorOf("blocking") && <ErrorMessage>{errorOf("blocking")}</ErrorMessage>}
+        <Field disabled={busy}>
+          <Label>Owner</Label>
+          <OwnerSelect owners={owners} value={form.draft.ownerId} invalid={errorOf("ownerId") !== undefined} onChange={(ownerId) => set({ ownerId })} />
+          {errorOf("ownerId") && <ErrorMessage>{errorOf("ownerId")}</ErrorMessage>}
+        </Field>
+        <Field disabled={busy}>
+          <Label>Due date</Label>
+          <FieldHint>Optional.</FieldHint>
+          <Input type="date" name="dueOn" min={today} value={form.draft.dueOn} invalid={errorFor("dueOn") !== undefined} onChange={(event) => set({ dueOn: event.target.value })} />
+          {errorFor("dueOn") && <ErrorMessage>{errorFor("dueOn")}</ErrorMessage>}
+        </Field>
+      </FieldGroup>
+      {libraryAnswer && (
+        <div className="mt-6">
+          <Text role="alert">{libraryAnswer}</Text>
+          <Button outline className="mt-2" disabled={busy} onClick={onAddWithout}>
+            Add without the library link
+          </Button>
+        </div>
+      )}
+      <div className="mt-6 flex gap-2">
+        <Button type="submit" disabled={busy}>
+          {sending ? "Adding…" : "Add condition"}
+        </Button>
+        <Button plain disabled={busy} onClick={() => onForm(undefined)}>
+          Cancel
+        </Button>
+      </div>
+    </form>
+  );
 }
 
 export type ConditionsSectionProps = {
@@ -474,6 +566,9 @@ export function ConditionsSection({
   const [outdatedAt, setOutdatedAt] = useState<number>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [retries, setRetries] = useState(0);
+  // The library loads each time the add form opens, and again when an entry turned out to be turned off.
+  const [library, setLibrary] = useState<TemplateList>();
+  const [libraryAsks, setLibraryAsks] = useState(0);
   // Followed during the render, as the other sections follow a fresh claim.
   if (loaded !== claim) {
     setLoaded(claim);
@@ -503,6 +598,15 @@ export function ConditionsSection({
     return () => controller.abort();
   }, [organisationId, claim.id, loadedAt, available, retries]);
 
+  useEffect(() => {
+    if (libraryAsks === 0) return;
+    const controller = new AbortController();
+    void loadTemplates(organisationId, controller.signal).then((outcome) => {
+      if (!controller.signal.aborted) setLibrary(outcome);
+    });
+    return () => controller.abort();
+  }, [organisationId, libraryAsks]);
+
   const allows = (permission: ConditionPermission) => (permission === "conditions.waive" ? canWaive : permission === "conditions.clear" ? canClear : canManage);
 
   // A draft the person may no longer send, as the claim was decided, the condition went or moved out of reach, or the
@@ -516,7 +620,7 @@ export function ConditionsSection({
     if (retryReloadsClaim(outdatedAt, loadedAt)) onReload();
   };
 
-  const send = (what: "add" | number, change: () => Promise<ConditionResult>) => {
+  const send = (what: "add" | number, change: () => Promise<ConditionResult>, after?: (answer: ConditionResult) => void) => {
     if (busy) return;
     const at = onAttempt();
     setAttemptAt(at);
@@ -530,6 +634,7 @@ export function ConditionsSection({
       setSending(undefined);
       setResult(answer);
       if (answer.kind === "condition-changed" || answer.kind === "claim-decided") setOutdatedAt(answered.at);
+      after?.(answer);
       settleAnswer(answer.kind === "condition-changed" || answer.kind === "claim-decided", answered, { onBusy, onConflict, onReload });
       if (answer.kind !== "changed") return;
       setForm(undefined);
@@ -538,11 +643,24 @@ export function ConditionsSection({
     });
   };
 
-  const onAdd = (data: FormData) => {
-    const checked = checkCondition(readConditionForm(data), today);
-    if (!checked.ok) return setForm({ kind: "add", errors: checked.errors });
-    setForm({ kind: "add", errors: {} });
-    send("add", () => addCondition(organisationId, claim.id, checked.condition));
+  const sendAdd = (add: AddForm) => {
+    const checked = checkCondition(add.draft, today);
+    if (!checked.ok) return setForm({ ...add, errors: checked.errors });
+    setForm({ ...add, errors: {} });
+    send("add", () => addCondition(organisationId, claim.id, withTemplate(checked.condition, add.templateId)), (answer) => {
+      // The entry was turned off meanwhile: the list shows what is left to pick. Everything typed stays, without the entry.
+      if (answer.kind === "template-turned-off") setLibraryAsks((count) => count + 1);
+      // An API without the library: its choice hides. Only the person sends again, and never with the entry.
+      setForm((current) => (current?.kind === "add" ? addFormAfterAnswer(current, answer) : current));
+    });
+  };
+
+  const onAdd = () => {
+    if (form?.kind === "add") sendAdd(form);
+  };
+
+  const onAddWithout = () => {
+    if (form?.kind === "add") sendAdd({ ...form, templateId: null });
   };
 
   const onSave = (condition: Condition) => {
@@ -578,16 +696,21 @@ export function ConditionsSection({
       busy={busy}
       reloading={reloading}
       result={result}
+      templates={library?.kind === "loaded" ? library.templates : []}
       outdated={outdatedAt !== undefined}
       loadFailed={loadFailed}
       onRetry={onRetry}
       onForm={(next) => {
         setStale(false);
         // A refusal says nothing more once its input is edited, and no message outlives the form it was about.
-        if (result?.kind === "refused" || next?.kind !== form?.kind) setResult(undefined);
+        // A pick of another entry, or of none, leaves what was said about the last one behind.
+        const repicked = next?.kind === "add" && form?.kind === "add" && next.templateId !== form.templateId;
+        if (result?.kind === "refused" || next?.kind !== form?.kind || repicked) setResult(undefined);
+        if (next?.kind === "add" && form?.kind !== "add") setLibraryAsks((count) => count + 1);
         setForm(next);
       }}
       onAdd={onAdd}
+      onAddWithout={onAddWithout}
       onSave={onSave}
       onMove={onMove}
       onWaive={onWaive}

@@ -15,6 +15,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["handler", "conditions.manage", true],
   ["handler", "conditions.clear", false],
   ["handler", "conditions.waive", false],
+  ["handler", "library.manage", false],
   ["adjuster", "claims.view", true],
   ["adjuster", "claims.file", true],
   ["adjuster", "claims.edit", true],
@@ -27,6 +28,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["adjuster", "conditions.manage", true],
   ["adjuster", "conditions.clear", true],
   ["adjuster", "conditions.waive", false],
+  ["adjuster", "library.manage", false],
   ["manager", "claims.view", true],
   ["manager", "claims.file", true],
   ["manager", "claims.edit", true],
@@ -39,6 +41,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["manager", "conditions.manage", true],
   ["manager", "conditions.clear", true],
   ["manager", "conditions.waive", true],
+  ["manager", "library.manage", true],
   ["admin", "claims.view", true],
   ["admin", "claims.file", false],
   ["admin", "claims.edit", false],
@@ -51,6 +54,7 @@ const TABLE: [Role, Permission, boolean][] = [
   ["admin", "conditions.manage", false],
   ["admin", "conditions.clear", false],
   ["admin", "conditions.waive", false],
+  ["admin", "library.manage", true],
 ];
 
 describe("can", () => {
@@ -59,7 +63,7 @@ describe("can", () => {
   });
 
   it("covers every role and permission in the table", () => {
-    expect(TABLE).toHaveLength(48);
+    expect(TABLE).toHaveLength(52);
     expect(TABLE).toHaveLength(ROLES.length * PERMISSIONS.length);
   });
 });
@@ -85,16 +89,17 @@ describe("permissionsOf", () => {
         "conditions.manage",
         "conditions.clear",
         "conditions.waive",
+        "library.manage",
       ],
     ],
-    ["admin", ["claims.view"]],
+    ["admin", ["claims.view", "library.manage"]],
   ] as const)("gives the %s its permissions in order", (role, permissions) => {
     expect(permissionsOf(role)).toEqual(permissions);
   });
 
-  it("gives every role claims.view, and the admin nothing else", () => {
+  it("gives every role claims.view, and the admin nothing else but the library", () => {
     for (const role of ROLES) expect(permissionsOf(role)).toContain("claims.view");
-    expect(permissionsOf("admin")).toEqual(["claims.view"]);
+    expect(permissionsOf("admin")).toEqual(["claims.view", "library.manage"]);
   });
 });
 
@@ -127,6 +132,12 @@ describe("conditions", () => {
       if (can(role, "conditions.waive")) expect(can(role, "conditions.clear")).toBe(true);
       if (can(role, "conditions.clear")) expect(can(role, "conditions.manage")).toBe(true);
     }
+  });
+});
+
+describe("the library", () => {
+  it("is kept by the manager and the admin, never by who only picks from it", () => {
+    expect(rolesWith("library.manage")).toEqual(["manager", "admin"]);
   });
 });
 

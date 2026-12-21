@@ -17,7 +17,7 @@ export type ConditionStore = {
   /**
    * Adds an open condition to an undecided claim of the organisation with fewer than the most conditions, by the person
    * of the organisation with this email when their role is one of `adderRoles`, owned by a person with one of
-   * `ownerRoles` or nobody. Nothing when nothing was added.
+   * `ownerRoles` or nobody, from an active library entry of the organisation or none. Nothing when nothing was added.
    */
   add(
     organisationId: number,
@@ -66,7 +66,8 @@ const SELECT = `
   SELECT claim_conditions.id, claim_conditions.claim_id AS "claimId", claim_conditions.title, claim_conditions.reason, claim_conditions.blocking,
     claim_conditions.status, claim_conditions.status_note AS "statusNote", claim_conditions.owner_id AS "ownerId", owners.name AS owner,
     claim_conditions.due_on::text AS "dueOn", creators.name AS "createdBy",
-    to_char(claim_conditions.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "createdOn", claim_conditions.version
+    to_char(claim_conditions.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "createdOn", claim_conditions.version,
+    claim_conditions.template_id AS "templateId"
   FROM claim_conditions
   LEFT JOIN people AS owners ON owners.tenant_id = claim_conditions.tenant_id AND owners.id = claim_conditions.owner_id
   LEFT JOIN people AS creators ON creators.tenant_id = claim_conditions.tenant_id AND creators.id = claim_conditions.created_by
@@ -97,18 +98,20 @@ const LOCK_CLAIM = `
   FOR UPDATE
 `;
 
-// One statement, after the lock: the claim, the person who adds and the owner with their roles are all looked up inside
-// the organisation, and only an undecided claim with fewer than the most conditions takes one. The status, the version
-// and the moment are the database's, and its triggers check the claim again and record the change; this statement
-// writes neither.
+// One statement, after the lock: the claim, the person who adds, the owner with their roles and the library entry are
+// all looked up inside the organisation, and only an undecided claim with fewer than the most conditions takes one,
+// from an entry that is active at that moment or none. The values come as sent, copied from the entry by the person;
+// the entry is never read again. The status, the version and the moment are the database's, and its triggers check
+// the claim again and record the change; this statement writes neither.
 const ADD = `
-  INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, owner_id, due_on, created_by)
-  SELECT claims.tenant_id, claims.id, $3::text, $4::text, $5::boolean, $6::int, $7::date, adders.id
+  INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, owner_id, due_on, created_by, template_id)
+  SELECT claims.tenant_id, claims.id, $3::text, $4::text, $5::boolean, $6::int, $7::date, adders.id, $11::int
   FROM claims
   JOIN people AS adders ON adders.tenant_id = claims.tenant_id AND adders.email = $8 AND adders.role = ANY($9::text[])
   WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')
     AND (SELECT count(*) FROM claim_conditions AS existing WHERE existing.tenant_id = $1 AND existing.claim_id = $2) < ${CONDITION_LIMIT}
     AND ($6::int IS NULL OR EXISTS (SELECT 1 FROM people AS owners WHERE owners.tenant_id = $1 AND owners.id = $6::int AND owners.role = ANY($10::text[])))
+    AND ($11::int IS NULL OR EXISTS (SELECT 1 FROM condition_templates AS templates WHERE templates.tenant_id = $1 AND templates.id = $11::int AND templates.active))
   RETURNING claim_conditions.id
 `;
 
@@ -161,6 +164,7 @@ const conditionRow = z.object({
   createdBy: z.string().nullable(),
   createdOn: z.string(),
   version: z.int().min(1),
+  templateId: z.int().nullable(),
 });
 
 const ownerRow = z.object({ id: z.int(), name: z.string(), role: z.enum(ROLES) });
@@ -201,8 +205,8 @@ export function createConditionStore(query: Query, transaction: Transaction, req
       const { rows } = await query(OWNERS, [organisationId, roles]);
       return rows.map((row) => ownerRow.parse(row));
     },
-    add(organisationId, claimId, { title, reason, blocking, ownerId, dueOn }, adderEmail, adderRoles, ownerRoles, actor) {
-      const values = [organisationId, claimId, title, reason, blocking, ownerId, dueOn, adderEmail.trim().toLowerCase(), adderRoles, ownerRoles];
+    add(organisationId, claimId, { title, reason, blocking, ownerId, dueOn, templateId }, adderEmail, adderRoles, ownerRoles, actor) {
+      const values = [organisationId, claimId, title, reason, blocking, ownerId, dueOn, adderEmail.trim().toLowerCase(), adderRoles, ownerRoles, templateId];
       return write(organisationId, claimId, actor, ADD, values, true);
     },
     change(organisationId, claimId, conditionId, change, version, changerEmail, roles, ownerRoles, actor) {

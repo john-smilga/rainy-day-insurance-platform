@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Claim, ClaimStore } from "./claims.js";
+import type { ConditionTemplate } from "./condition-library.js";
+import type { TemplateStore } from "./condition-library-store.js";
 import type { ConditionStore } from "./condition-store.js";
 import {
   answerConditionAdding,
@@ -77,6 +79,7 @@ const CONDITION: Condition = {
   createdBy: "Avery Example",
   createdOn: "2026-12-20",
   version: 1,
+  templateId: null,
 };
 
 const OWNERS = [
@@ -85,7 +88,9 @@ const OWNERS = [
   { id: 4, name: "Morgan Example", role: "adjuster" as const },
 ];
 
-type Setup = { written?: Condition; claim?: Claim | undefined; stored?: Condition | undefined; count?: number };
+type Setup = { written?: Condition; claim?: Claim | undefined; stored?: Condition | undefined; count?: number; template?: ConditionTemplate | undefined };
+
+const ENTRY: ConditionTemplate = { id: 3, title: "Police report", reason: "Needed for a theft.", blocking: true, dueInDays: 14, active: true, version: 1 };
 
 /** Stores whose write gives `written`, whose claim 4 is `claim` and whose condition 9 is `stored`, noting the order of calls. */
 function partsOf(setup: Setup = {}) {
@@ -93,6 +98,7 @@ function partsOf(setup: Setup = {}) {
   // Given as undefined, they stay undefined: no such claim, or no such condition.
   const claim = "claim" in setup ? setup.claim : CLAIM;
   const stored = "stored" in setup ? setup.stored : CONDITION;
+  const template = "template" in setup ? setup.template : ENTRY;
   const order: string[] = [];
   const noted =
     <T,>(name: string, value: T) =>
@@ -120,7 +126,15 @@ function partsOf(setup: Setup = {}) {
     change: vi.fn(noted("change", written)),
     move: vi.fn(noted("move", written)),
   };
-  return { parts: { find, claims, conditions }, claims, conditions, order };
+  const templates: TemplateStore = {
+    list: vi.fn(noted("templates.list", [])),
+    find: vi.fn(noted("templates.find", template)),
+    add: vi.fn(noted("templates.add", undefined)),
+    change: vi.fn(noted("templates.change", undefined)),
+    count: vi.fn(noted("templates.count", 0)),
+    titleTaken: vi.fn(noted("templates.titleTaken", false)),
+  };
+  return { parts: { find, claims, conditions, templates }, claims, conditions, templates, order };
 }
 
 const error = (status: number, code: string, field?: string) => ({ status, body: { error: expect.objectContaining(field === undefined ? { code } : { code, field }) } });
@@ -165,8 +179,9 @@ describe("readNewCondition", () => {
   const body = { title: "Police report", reason: "Needed for a theft.", blocking: true };
 
   it("takes a right body, trimmed, with no owner and no due date when they are missing", () => {
-    expect(readNewCondition({ ...body, title: "  Police report  " }, TODAY)).toEqual({ ok: true, condition: { ...body, ownerId: null, dueOn: null } });
-    expect(readNewCondition({ ...body, ownerId: 4, dueOn: TODAY }, TODAY)).toEqual({ ok: true, condition: { ...body, ownerId: 4, dueOn: TODAY } });
+    expect(readNewCondition({ ...body, title: "  Police report  " }, TODAY)).toEqual({ ok: true, condition: { ...body, ownerId: null, dueOn: null, templateId: null } });
+    expect(readNewCondition({ ...body, ownerId: 4, dueOn: TODAY }, TODAY)).toEqual({ ok: true, condition: { ...body, ownerId: 4, dueOn: TODAY, templateId: null } });
+    expect(readNewCondition({ ...body, templateId: 3 }, TODAY)).toMatchObject({ ok: true, condition: { templateId: 3 } });
     expect(readNewCondition({ ...body, blocking: false, ownerId: null, dueOn: null }, TODAY)).toMatchObject({ ok: true, condition: { blocking: false, ownerId: null, dueOn: null } });
   });
 
@@ -192,6 +207,11 @@ describe("readNewCondition", () => {
     ["dueOn", { ...body, dueOn: "2026-13-01" }],
     ["dueOn", { ...body, dueOn: "2026-12-20" }],
     ["dueOn", { ...body, dueOn: "2101-01-01" }],
+    ["templateId", { ...body, templateId: 0 }],
+    ["templateId", { ...body, templateId: 1.5 }],
+    ["templateId", { ...body, templateId: null }],
+    ["templateId", { ...body, templateId: "3" }],
+    ["templateId", { ...body, templateId: LARGEST_ID + 1 }],
   ])("refuses a wrong %s with its own message", (field, sent) => {
     const read = readNewCondition(sent, TODAY);
     expect(read).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request", field } } } });
@@ -317,12 +337,33 @@ describe("answerConditionAdding", () => {
     expect(parts.conditions.add).toHaveBeenCalledWith(
       1,
       4,
-      { title: "Police report", reason: "Needed for a theft.", blocking: true, ownerId: 4, dueOn: "2026-12-28" },
+      { title: "Police report", reason: "Needed for a theft.", blocking: true, ownerId: 4, dueOn: "2026-12-28", templateId: null },
       "avery@example.com",
       roles,
       roles,
       { kind: "person", personId: 3 },
     );
+  });
+
+  it("adds it from a library entry with the values as sent, and never looks the entry up when the add went through", async () => {
+    const { parts, templates } = partsOf({ written: { ...CONDITION, templateId: 3 } });
+    const answer = await answerConditionAdding("avery@example.com", "1", "4", { ...body, title: "Police report, the made-up one", templateId: 3 }, parts, now);
+    expect(answer).toEqual({ status: 201, body: { ...CONDITION, templateId: 3 } });
+    expect(parts.conditions.add).toHaveBeenCalledWith(1, 4, expect.objectContaining({ title: "Police report, the made-up one", templateId: 3 }), expect.anything(), expect.anything(), expect.anything(), expect.anything());
+    expect(templates.find).not.toHaveBeenCalled();
+  });
+
+  it("answers an entry turned off, of another organisation or missing with unknown_template, after the owner", async () => {
+    for (const template of [{ ...ENTRY, active: false }, undefined]) {
+      const { parts, templates } = partsOf({ count: 1, template });
+      expect(await answerConditionAdding("avery@example.com", "1", "4", { ...body, templateId: 3 }, parts, now)).toMatchObject(error(422, "unknown_template"));
+      expect(templates.find).toHaveBeenCalledWith(1, 3);
+    }
+    const { parts } = partsOf({ count: 1, template: undefined });
+    expect(await answerConditionAdding("avery@example.com", "1", "4", { ...body, ownerId: 99, templateId: 3 }, parts, now)).toMatchObject(error(422, "unknown_condition_owner"));
+    // An active entry of the organisation leaves the membership read again to say why.
+    const active = partsOf({ count: 1 });
+    expect(await answerConditionAdding("avery@example.com", "1", "4", { ...body, templateId: 3 }, active.parts, now)).toMatchObject(error(403, "no_organisation"));
   });
 
   it.each([

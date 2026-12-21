@@ -11,9 +11,11 @@ import {
   makeConditions,
   makePeople,
   makePolicies,
+  makeTemplates,
   makeTenants,
   ownersOf,
   type Person,
+  STARTER_TEMPLATES,
   stageFor,
 } from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
@@ -346,12 +348,14 @@ describe("the conditions of the seed", () => {
   const big = { tenants: 3, policiesPerTenant: 100 };
   const tenants = makeTenants(big);
   const people = makePeople(tenants);
+  const library = makeTemplates(tenants, people);
   const seeded = (index: number) => {
     const tenant = tenants[index];
     if (tenant === undefined) throw new Error("no such tenant");
     const own = people.filter((person) => person.tenantId === tenant.id);
     const made = makePolicies(tenant, big, filersOf(own), ownersOf(own), assignersOf(own)[0]);
-    return { own, ...made, conditions: makeConditions(made.claims, own) };
+    const templates = library.filter((template) => template.tenantId === tenant.id);
+    return { own, ...made, templates, conditions: makeConditions(made.claims, own, templates) };
   };
   const first = seeded(0);
   const blockers = first.conditions.filter((condition) => condition.blocking);
@@ -437,7 +441,7 @@ describe("the conditions of the seed", () => {
   it("write the history of a claim with two conditions in the order it happened, same moments by condition", () => {
     const claim = first.claims[0];
     if (claim === undefined) throw new Error("no claim");
-    const base = { tenantId: claim.tenantId, claimId: claim.id, reason: "Made-up reason", blocking: true, ownerId: null, dueOn: "2026-12-31", createdBy: 1, version: 2 } as const;
+    const base = { tenantId: claim.tenantId, claimId: claim.id, reason: "Made-up reason", blocking: true, ownerId: null, dueOn: "2026-12-31", createdBy: 1, version: 2, templateId: 1 } as const;
     const police = { ...base, id: 21, title: "Police report", status: "cleared" as const, statusNote: null, createdAt: "2026-03-01T13:00:00.000Z", movedBy: 2, movedAt: "2026-03-03T13:00:00.000Z" };
     const estimate = { ...base, id: 20, title: "Repair estimate", status: "received" as const, statusNote: null, createdAt: "2026-03-02T13:00:00.000Z", movedBy: 2, movedAt: "2026-03-03T13:00:00.000Z" };
     const steps = (conditions: (typeof police | typeof estimate)[]) =>
@@ -454,5 +458,71 @@ describe("the conditions of the seed", () => {
 
   it("give the same conditions twice", () => {
     expect(seeded(0).conditions).toEqual(first.conditions);
+  });
+
+  it("copy the title, reason and kind of their organisation's library entry of the same title, due its days after the report", () => {
+    for (const index of [0, 1]) {
+      const made = seeded(index);
+      for (const condition of made.conditions) {
+        const entry = made.templates.find((template) => template.id === condition.templateId);
+        const claim = made.claims.find((item) => item.id === condition.claimId);
+        expect(entry?.tenantId).toBe(condition.tenantId);
+        expect([condition.title, condition.reason, condition.blocking]).toEqual([entry?.title, entry?.reason, entry?.blocking]);
+        const due = new Date(Date.parse(`${claim?.reportedOn}T00:00:00.000Z`) + (entry?.dueInDays ?? 0) * 86_400_000).toISOString().slice(0, 10);
+        expect(condition.dueOn).toBe(due);
+      }
+    }
+  });
+
+  it("write the library entry each condition started from into its adding", () => {
+    const entries = makeAuditEntries(first.claims, first.assignments, first.conditions, first.templates);
+    for (const condition of first.conditions) {
+      const added = entries.find((entry) => entry.action === "condition.added" && entry.entityId === String(condition.id));
+      expect(added?.newValues.templateId).toBe(condition.templateId);
+    }
+  });
+
+  it("refuse a title the organisation's library lacks", () => {
+    expect(() => makeConditions(first.claims, first.own, [])).toThrow("has no entry");
+  });
+});
+
+describe("the library of the seed", () => {
+  const big = { tenants: 5, policiesPerTenant: 10 };
+  const tenants = makeTenants(big);
+  const people = makePeople(tenants);
+  const templates = makeTemplates(tenants, people);
+
+  it("gives the ten starter entries to each organisation with people, none elsewhere, with ids 1 to 20", () => {
+    expect(templates.map((template) => template.id)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+    expect(templates.filter((template) => template.tenantId === 1).map((template) => template.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(templates.filter((template) => template.tenantId === 2).map((template) => template.id)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+    expect(templates.filter((template) => template.tenantId > 2)).toEqual([]);
+    for (const tenantId of [1, 2]) {
+      const own = templates.filter((template) => template.tenantId === tenantId);
+      expect(own.map(({ title, reason, blocking, dueInDays, active }) => ({ title, reason, blocking, dueInDays, active }))).toEqual(STARTER_TEMPLATES);
+      expect(own.filter((template) => !template.active).map((template) => template.title)).toEqual(["Proof of ownership"]);
+      expect(new Set(own.map((template) => template.createdAt))).toEqual(new Set(["2025-01-01T08:00:00.000Z"]));
+    }
+  });
+
+  it("keeps the limits of the database, and one title per organisation in any letter case", () => {
+    for (const template of STARTER_TEMPLATES) {
+      expect([...template.title].length).toBeLessThanOrEqual(120);
+      expect([...template.reason].length).toBeLessThanOrEqual(1_000);
+      expect(template.dueInDays === null || (template.dueInDays >= 1 && template.dueInDays <= 365)).toBe(true);
+    }
+    expect(new Set(STARTER_TEMPLATES.map((template) => template.title.toLowerCase())).size).toBe(STARTER_TEMPLATES.length);
+  });
+
+  it("writes one adding of each entry by the system, for no claim, with exactly its keys, after the states", () => {
+    const own = templates.filter((template) => template.tenantId === 1);
+    const entries = makeAuditEntries([], [], [], own);
+    expect(entries.map((entry) => entry.entityId)).toEqual(own.map((template) => String(template.id)));
+    for (const entry of entries) {
+      expect(entry).toMatchObject({ tenantId: 1, actorType: "system", actorId: null, action: "template.added", entityType: "template", claimId: null, oldValues: null, occurredAt: null });
+      expect(Object.keys(entry.newValues)).toEqual([...AUDIT_FIELDS["template.added"]]);
+    }
+    expect(entries.at(-1)?.newValues).toEqual({ title: "Proof of ownership", reason: STARTER_TEMPLATES.at(-1)?.reason, blocking: true, dueInDays: 14, active: false });
   });
 });

@@ -357,6 +357,7 @@ describe("organisations", () => {
         "conditions.manage",
         "conditions.clear",
         "conditions.waive",
+        "library.manage",
       ],
       personId: 1,
     });
@@ -366,7 +367,7 @@ describe("organisations", () => {
     const { app } = appWith({ findOrganisation: async () => ({ id: 1, name: "Umbrella & Sons", role: "admin", personId: 5 }) });
     const { cookies } = await signIn(app);
     const me = await request(app).get("/api/v1/auth/me").set("Cookie", cookies.header());
-    expect(me.body).toMatchObject({ organisation: { id: 1, name: "Umbrella & Sons" }, role: "admin", permissions: ["claims.view"], personId: 5 });
+    expect(me.body).toMatchObject({ organisation: { id: 1, name: "Umbrella & Sons" }, role: "admin", permissions: ["claims.view", "library.manage"], personId: 5 });
   });
 
   it("names null as the organisation of someone without one", async () => {

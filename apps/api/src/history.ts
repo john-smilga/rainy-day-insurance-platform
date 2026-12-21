@@ -79,6 +79,8 @@ const conditionStatus = z
   .max(40)
   .regex(/^[a-z]+(_[a-z]+)*$/);
 
+const template = { title, reason, blocking: z.boolean(), dueInDays: z.int().min(1).max(365).nullable(), active: z.boolean() };
+
 type Allowed = { [Action in AuditAction]: Partial<Record<(typeof AUDIT_FIELDS)[Action][number], z.ZodType>> };
 
 /**
@@ -96,9 +98,13 @@ export const HISTORY_FIELDS: Allowed = {
   "document.recorded": { fileName, contentType, sizeBytes },
   "claim.details_changed": incident,
   "claim.stage_changed": { stage },
-  "condition.added": { title, reason, blocking: z.boolean(), status: conditionStatus, ownerId, dueOn },
+  // The library entry it started from; a row from before the library holds none.
+  "condition.added": { title, reason, blocking: z.boolean(), status: conditionStatus, ownerId, dueOn, templateId: z.int().min(1).max(LARGEST_ID).nullable() },
   "condition.status_changed": { title, status: conditionStatus, statusNote },
   "condition.details_changed": { title, ownerId, dueOn },
+  // Rows of the library belong to no claim, so they never reach a claim's history.
+  "template.added": template,
+  "template.changed": template,
 };
 
 const isAuditAction = (action: string): action is AuditAction => AUDIT_ACTIONS.some((known) => known === action);

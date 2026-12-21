@@ -114,12 +114,16 @@ const conditionOwner = (owner: number | null | undefined, name: (id: number) => 
 /** A due day in words, "no due date" without one. */
 const dueWords = (values: Record<string, unknown> | null) => textOf(values, "dueOn") ?? "no due date";
 
-/** The detail of a new condition: whether it blocks, its owner, its due day and its reason, each only when known. */
+/**
+ * The detail of a new condition: whether it came from the library, whether it blocks, its owner, its due day and its
+ * reason, each only when known.
+ */
 function addedDetail(after: Record<string, unknown> | null, name: (id: number) => string): string {
   const blocking = valueOf(after, "blocking");
   const owner = conditionOwner(ownerOf(after), name);
   const reason = textOf(after, "reason");
   const parts = [
+    wholeOf(after, "templateId") === undefined ? undefined : "From the library.",
     blocking === true ? "Blocking." : blocking === false ? "Not blocking." : undefined,
     owner === undefined ? undefined : `Owner: ${owner}.`,
     `Due: ${dueWords(after)}.`,

@@ -59,11 +59,14 @@ test("takes everything away first, then grants reading, and writing only of the 
     'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause", "stage") ON "claims" TO "made_up"',
     'GRANT INSERT ("id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by") ON "documents" TO "made_up"',
     'GRANT INSERT ("tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by") ON "claim_assignments" TO "made_up"',
-    'GRANT INSERT ("tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by") ON "claim_conditions" TO "made_up"',
+    'GRANT INSERT ("tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by", "template_id") ON "claim_conditions" TO "made_up"',
     'GRANT UPDATE ("status", "status_note", "owner_id", "due_on") ON "claim_conditions" TO "made_up"',
+    'GRANT INSERT ("tenant_id", "title", "reason", "blocking", "due_in_days") ON "condition_templates" TO "made_up"',
+    'GRANT UPDATE ("title", "reason", "blocking", "due_in_days", "active") ON "condition_templates" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claims_id_seq" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claim_assignments_id_seq" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claim_conditions_id_seq" TO "made_up"',
+    'GRANT USAGE ON SEQUENCE "condition_templates_id_seq" TO "made_up"',
     "COMMIT",
   ]);
   // Never a write on the history, a delete, or a move of the numbers.
@@ -76,23 +79,44 @@ test("takes everything away first, then grants reading, and writing only of the 
 
 test("on an older database, grants only the columns and sequences that exist", async () => {
   const later = ["owner_id", "filed_by", "incident_on", "incident_place", "cause", "stage"];
-  const older = ALL_COLUMNS.filter(({ table, column }) => !["claim_assignments", "claim_conditions"].includes(table) && !(table === "claims" && later.includes(column)));
+  const older = ALL_COLUMNS.filter(
+    ({ table, column }) => !["claim_assignments", "claim_conditions", "condition_templates"].includes(table) && !(table === "claims" && later.includes(column)),
+  );
   const { done, query } = fakeDatabase(["made_up"], older, ["claims_id_seq"]);
   await prepareApiUser(query, "made_up", async () => "unused");
   const grants = done.filter((sql) => sql.startsWith("GRANT"));
   expect(grants).toContain('GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel") ON "claims" TO "made_up"');
   expect(grants).toContain('GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by") ON "claims" TO "made_up"');
-  expect(grants.join()).not.toMatch(/claim_assignments|claim_conditions|owner_id|filed_by|incident|cause|stage/);
+  expect(grants.join()).not.toMatch(/claim_assignments|claim_conditions|condition_templates|owner_id|filed_by|incident|cause|stage/);
+});
+
+test("on a database before the library, grants the conditions without the library entry they started from", async () => {
+  const older = ALL_COLUMNS.filter(({ table, column }) => table !== "condition_templates" && !(table === "claim_conditions" && column === "template_id"));
+  const { done, query } = fakeDatabase(["made_up"], older, API_SEQUENCES.filter((name) => name !== "condition_templates_id_seq"));
+  await prepareApiUser(query, "made_up", async () => "unused");
+  const grants = done.filter((sql) => sql.startsWith("GRANT"));
+  expect(grants).toContain('GRANT INSERT ("tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by") ON "claim_conditions" TO "made_up"');
+  expect(grants.join()).not.toMatch(/condition_templates|template_id/);
 });
 
 test("lets the API's user add a condition and change only its status, note, owner and due day, and number new ones", () => {
   const writes = (privilege: "INSERT" | "UPDATE") =>
     API_WRITES.filter((write) => write.table === "claim_conditions" && write.privilege === privilege).flatMap((write) => write.columns);
-  expect(writes("INSERT")).toEqual(["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by"]);
+  expect(writes("INSERT")).toEqual(["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by", "template_id"]);
   for (const column of ["status", "version", "created_at", "id", "status_note"]) expect(writes("INSERT")).not.toContain(column);
   expect(writes("UPDATE")).toEqual(["status", "status_note", "owner_id", "due_on"]);
-  for (const column of ["title", "reason", "blocking", "version", "created_by", "claim_id", "tenant_id"]) expect(writes("UPDATE")).not.toContain(column);
+  for (const column of ["title", "reason", "blocking", "version", "created_by", "claim_id", "tenant_id", "template_id"]) expect(writes("UPDATE")).not.toContain(column);
   expect(API_SEQUENCES).toContain("claim_conditions_id_seq");
+});
+
+test("lets the API's user add a library entry and change what it holds, never its version, moment or organisation", () => {
+  const writes = (privilege: "INSERT" | "UPDATE") =>
+    API_WRITES.filter((write) => write.table === "condition_templates" && write.privilege === privilege).flatMap((write) => write.columns);
+  expect(writes("INSERT")).toEqual(["tenant_id", "title", "reason", "blocking", "due_in_days"]);
+  for (const column of ["active", "version", "created_at", "id"]) expect(writes("INSERT")).not.toContain(column);
+  expect(writes("UPDATE")).toEqual(["title", "reason", "blocking", "due_in_days", "active"]);
+  for (const column of ["version", "created_at", "id", "tenant_id"]) expect(writes("UPDATE")).not.toContain(column);
+  expect(API_SEQUENCES).toContain("condition_templates_id_seq");
 });
 
 test("lets the API's user change the stage of a claim, never set it on a new one", () => {
@@ -136,7 +160,7 @@ const RIGHT = {
   usesLogSequence: false,
   deletes: false,
   tableGrants: [],
-  sequenceGrants: ["claims_id_seq USAGE", "claim_assignments_id_seq USAGE", "claim_conditions_id_seq USAGE"],
+  sequenceGrants: ["claims_id_seq USAGE", "claim_assignments_id_seq USAGE", "claim_conditions_id_seq USAGE", "condition_templates_id_seq USAGE"],
   columnGrants: API_WRITES.flatMap(({ privilege, table, columns }) => columns.map((column) => `${table}.${column} ${privilege}`)),
   callsFunction: false,
   functionsSafe: true,
@@ -150,18 +174,26 @@ const CONDITION_MOMENT = 1798382400000;
 /** The answers of a database whose conditions are set up as they should be. */
 const CONDITIONS_RIGHT = { callsFunction: false, functionsSafe: true, triggersOn: true, guardOn: true };
 const CONDITIONS_PRESENT = { conditionTable: true, functions: true, conditionsRan: true };
+const LIBRARY_PRESENT = { libraryTable: true, functions: true };
+
+/** The question about the library's setup, told apart from the one about the conditions by its trigger. */
+const isLibrarySetup = (sql: string) => sql.includes('AS "guardOn"') && sql.includes("condition_templates_version");
 
 function auditDatabase(
   answers: Record<string, unknown>,
   presence: Record<string, boolean> = PRESENT,
   conditions: Record<string, boolean> = CONDITIONS_RIGHT,
   conditionsPresent: Record<string, boolean> = CONDITIONS_PRESENT,
+  library: Record<string, boolean> = CONDITIONS_RIGHT,
+  libraryPresent: Record<string, boolean> = LIBRARY_PRESENT,
 ) {
   const asked: { sql: string; values: unknown[] | undefined }[] = [];
   const query = async (sql: string, values?: unknown[]) => {
     asked.push({ sql, values });
     if (sql.includes("AS ran")) return { rows: [{ ...PRESENT, ...presence }] };
     if (sql.includes('AS "conditionTable"')) return { rows: [{ ...CONDITIONS_PRESENT, ...conditionsPresent }] };
+    if (sql.includes('AS "libraryTable"')) return { rows: [{ ...LIBRARY_PRESENT, ...libraryPresent }] };
+    if (isLibrarySetup(sql)) return { rows: [{ ...CONDITIONS_RIGHT, ...library }] };
     if (sql.includes('AS "guardOn"')) return { rows: [{ ...CONDITIONS_RIGHT, ...conditions }] };
     if (sql.includes("information_schema.columns")) return { rows: ALL_COLUMNS };
     if (sql.includes("to_regclass('public.' || name)")) return { rows: API_SEQUENCES.map((name) => ({ name })) };
@@ -236,7 +268,7 @@ test("the setup of the conditions asks for their functions and triggers, the app
   const presence = asked.find((question) => question.sql.includes('AS "conditionTable"'))?.sql ?? "";
   expect(presence).toContain("to_regclass('public.claim_conditions')");
   for (const name of ["audit_condition_insert", "audit_condition_update", "claim_approval_guard"]) expect(presence).toContain(`to_regprocedure('public.${name}()')`);
-  const setup = asked.at(-1);
+  const setup = asked.find((question) => question.sql.includes('AS "guardOn"') && !isLibrarySetup(question.sql));
   expect(setup?.values).toEqual(["made_up"]);
   for (const name of ["audit_condition_insert", "audit_condition_update", "claim_approval_guard"]) {
     expect(setup?.sql).toContain(`has_function_privilege($1, 'public.${name}()', 'EXECUTE')`);
@@ -284,6 +316,43 @@ test.each([
   const failure = checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT);
   await expect(failure).rejects.toThrow(MigrationRefused);
   await expect(checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(message);
+});
+
+test("the setup of the library asks for its history's functions and triggers, and its version trigger to be on", async () => {
+  const { query, asked } = auditDatabase(RIGHT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT);
+  const presence = asked.find((question) => question.sql.includes('AS "libraryTable"'))?.sql ?? "";
+  expect(presence).toContain("to_regclass('public.condition_templates')");
+  for (const name of ["audit_condition_template_insert", "audit_condition_template_update"]) expect(presence).toContain(`to_regprocedure('public.${name}()')`);
+  const setup = asked.find((question) => isLibrarySetup(question.sql));
+  expect(setup?.values).toEqual(["made_up"]);
+  for (const name of ["audit_condition_template_insert", "audit_condition_template_update"]) {
+    expect(setup?.sql).toContain(`has_function_privilege($1, 'public.${name}()', 'EXECUTE')`);
+    expect(setup?.sql).toContain(`'public.${name}()'::regprocedure`);
+  }
+  for (const trigger of ["audit_condition_templates_insert", "audit_condition_templates_update", "condition_templates_version"]) {
+    expect(setup?.sql).toContain(`('condition_templates', '${trigger}')`);
+  }
+  // The version runs as the caller, so it is only asked to be on.
+  expect(setup?.sql).not.toContain("condition_template_version()");
+});
+
+test("a database without the library's table is not asked about it", async () => {
+  const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, { libraryTable: false, functions: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT)).resolves.toBeUndefined();
+  expect(asked.some((question) => isLibrarySetup(question.sql))).toBe(false);
+});
+
+test.each([
+  ["a missing function of the library", {}, { functions: false }, "a function of the library is missing"],
+  ["a call of a function of the library", { callsFunction: true }, {}, "call a function of the library"],
+  ["a function of the library that is not safe", { functionsSafe: false }, {}, "function of the library is not owned"],
+  ["a trigger of the library that is off", { triggersOn: false }, {}, "a trigger of the library is missing or off"],
+  ["the version of the library that is off", { guardOn: false }, {}, "the version of the library is missing or off"],
+])("the setup of the library fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
+  const database = () => auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, answers, present);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(message);
 });
 
 test("the moment of the history's migration comes from the journal", () => {

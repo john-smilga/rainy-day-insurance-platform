@@ -194,7 +194,7 @@ describe("pickFields", () => {
   });
 
   it("reads the keys of the three actions of conditions, and only those", () => {
-    expect(Object.keys(HISTORY_FIELDS["condition.added"])).toEqual(["title", "reason", "blocking", "status", "ownerId", "dueOn"]);
+    expect(Object.keys(HISTORY_FIELDS["condition.added"])).toEqual(["title", "reason", "blocking", "status", "ownerId", "dueOn", "templateId"]);
     expect(Object.keys(HISTORY_FIELDS["condition.status_changed"])).toEqual(["title", "status", "statusNote"]);
     expect(Object.keys(HISTORY_FIELDS["condition.details_changed"])).toEqual(["title", "ownerId", "dueOn"]);
     const added = { title: "Police report", reason: "Made up", blocking: true, status: "open", ownerId: null, dueOn: "2026-12-28" };
@@ -204,6 +204,21 @@ describe("pickFields", () => {
       status: "waived",
       statusNote: "Made up",
     });
+  });
+
+  it("reads the library entry of an added condition, and a row from before the library without it", () => {
+    const added = { title: "Police report", reason: "Made up", blocking: true, status: "open", ownerId: null, dueOn: null };
+    expect(pickFields("condition.added", { ...added, templateId: 3 })).toEqual({ ...added, templateId: 3 });
+    expect(pickFields("condition.added", { ...added, templateId: null })).toEqual({ ...added, templateId: null });
+    expect(pickFields("condition.added", added)).toEqual(added);
+    for (const templateId of [0, 1.5, "3", 2_147_483_648]) expect(pickFields("condition.added", { ...added, templateId })).toEqual(added);
+  });
+
+  it("reads the keys of the library's actions, which never reach a claim but are typed all the same", () => {
+    const entry = { title: "Police report", reason: "Made up", blocking: true, dueInDays: 14, active: false };
+    expect(pickFields("template.added", { ...entry, version: 1 })).toEqual(entry);
+    expect(pickFields("template.changed", { title: "Police report", dueInDays: null })).toEqual({ title: "Police report", dueInDays: null });
+    expect(pickFields("template.changed", { dueInDays: 366, active: "yes" })).toEqual({});
   });
 
   it("keeps a status of a condition of the right form even when it is not known yet, and drops any other, and a title past 120", () => {

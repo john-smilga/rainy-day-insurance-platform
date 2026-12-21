@@ -74,7 +74,7 @@ export function claimsGate(session: Session | "loading"): Gate {
   return { kind: "organisation", organisation };
 }
 
-function SignInLink({ what }: { what: string }) {
+export function SignInLink({ what }: { what: string }) {
   return (
     <Text className="mt-4">
       <TextLink href="/sign-in">Sign in</TextLink> to see {what}.

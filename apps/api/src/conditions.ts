@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 import { type Answer, type ClaimStore, NOTE_LIMIT, NULL_CHARACTER, UNDECIDED, withoutNull } from "./claims.js";
+import type { TemplateStore } from "./condition-library-store.js";
 import type { ConditionStore } from "./condition-store.js";
 import { apiError, type ErrorAnswer } from "./errors.js";
 import { checkOrganisation, type FindOrganisation, LARGEST_ID, readId } from "./organisations.js";
@@ -73,6 +74,8 @@ export type Condition = {
   createdOn: string;
   /** Counts its changes; a change names the one the person saw. */
   version: number;
+  /** The library entry it started from, whose values were copied, or nothing for one typed by hand. */
+  templateId: number | null;
 };
 
 /** A person who may own a condition. */
@@ -81,12 +84,13 @@ export type ConditionOwner = { id: number; name: string; role: Role };
 /** The conditions of a claim, and the people who may own one, for a person who may change them. */
 export type ConditionList = { data: Condition[]; owners: ConditionOwner[] };
 
-export type NewCondition = { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string | null };
+export type NewCondition = { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string | null; templateId: number | null };
 
 /** A change of the owner or the due day: only those that are sent, null for none. */
 export type ConditionChange = { ownerId?: number | null; dueOn?: string | null };
 
-export type ConditionParts = { find: FindOrganisation; claims: ClaimStore; conditions: ConditionStore };
+/** The library is needed only to say why an add from one of its entries was refused. */
+export type ConditionParts = { find: FindOrganisation; claims: ClaimStore; conditions: ConditionStore; templates?: TemplateStore | undefined };
 
 const STATUS_MESSAGE = "Choose one of: open, received, cleared, waived.";
 const RELOAD = "Reload the claim and try again.";
@@ -97,6 +101,7 @@ const MESSAGES = {
   blocking: "Say whether the condition holds up the approval.",
   ownerId: "Choose an owner from the list, or nobody.",
   dueOn: `Choose a due date from today to ${LATEST_DUE}, or none.`,
+  templateId: "Choose an entry of the library, or none.",
   version: RELOAD,
   status: STATUS_MESSAGE,
   currentStatus: STATUS_MESSAGE,
@@ -122,7 +127,7 @@ function refused(error: z.ZodError): ErrorAnswer {
 }
 
 /** Trimmed text of 1 to `most` code points, as PostgreSQL's char_length counts them, so an emoji is one. */
-const text = (most: number) =>
+export const text = (most: number) =>
   z
     .string()
     .trim()
@@ -150,6 +155,7 @@ const newConditionBody = z.strictObject({
   blocking: z.boolean(),
   ownerId: personId.optional(),
   dueOn: dueOn.optional(),
+  templateId: z.int().min(1).max(LARGEST_ID).optional(),
 });
 
 const changeBody = z.strictObject({ version, ownerId: personId.optional(), dueOn: dueOn.optional() });
@@ -163,9 +169,9 @@ const dueInRange = (day: string | null | undefined, today: string) => day === un
 export function readNewCondition(body: unknown, today: string): { ok: true; condition: NewCondition } | { ok: false; answer: ErrorAnswer } {
   const parsed = newConditionBody.safeParse(body);
   if (!parsed.success) return { ok: false, answer: refused(parsed.error) };
-  const { title, reason, blocking, ownerId = null, dueOn: due = null } = parsed.data;
+  const { title, reason, blocking, ownerId = null, dueOn: due = null, templateId = null } = parsed.data;
   if (!dueInRange(due, today)) return { ok: false, answer: badInput("dueOn") };
-  return { ok: true, condition: { title, reason, blocking, ownerId, dueOn: due } };
+  return { ok: true, condition: { title, reason, blocking, ownerId, dueOn: due, templateId } };
 }
 
 /** The body of a change of the owner or the due day, checked: at least one of them, with the version the person saw. */
@@ -221,16 +227,17 @@ const isOwner = async (conditions: ConditionStore, organisationId: number, owner
   (await conditions.owners(organisationId, rolesWith("conditions.manage"))).some((owner) => owner.id === ownerId);
 
 /**
- * Adds a condition, open, to an undecided claim of the organisation, by the signed-in person. It is added first; only
- * when nothing was added are the reasons looked up, in this order: no such claim, a decided claim, a claim with the most
- * conditions, an owner who may not own one, and a person removed or without the permission a moment ago.
+ * Adds a condition, open, to an undecided claim of the organisation, by the signed-in person, from an active entry of
+ * the organisation's library when one is named. It is added first; only when nothing was added are the reasons looked
+ * up, in this order: no such claim, a decided claim, a claim with the most conditions, an owner who may not own one, an
+ * entry that is not an active one of the organisation, and a person removed or without the permission a moment ago.
  */
 export async function answerConditionAdding(
   email: string,
   organisationId: unknown,
   claimId: unknown,
   body: unknown,
-  { find, claims, conditions }: ConditionParts,
+  { find, claims, conditions, templates }: ConditionParts,
   now: () => Date = () => new Date(),
 ): Promise<Answer<Condition>> {
   const checked = await checkOrganisation(email, organisationId, find, "conditions.manage");
@@ -248,6 +255,8 @@ export async function answerConditionAdding(
   if ((await conditions.list(checked.id, id)).length >= CONDITION_LIMIT) return apiError("too_many_conditions");
   const { ownerId } = read.condition;
   if (ownerId !== null && !(await isOwner(conditions, checked.id, ownerId))) return apiError("unknown_condition_owner", { field: "ownerId" });
+  const { templateId } = read.condition;
+  if (templateId !== null && (await templates?.find(checked.id, templateId))?.active !== true) return apiError("unknown_template");
   const again = await checkOrganisation(email, organisationId, find, "conditions.manage");
   return again.ok ? apiError("no_organisation") : again.answer;
 }

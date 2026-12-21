@@ -7,6 +7,8 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Claim, ClaimStore } from "./claims.js";
+import type { ConditionTemplate } from "./condition-library.js";
+import type { TemplateStore } from "./condition-library-store.js";
 import type { ConditionStore } from "./condition-store.js";
 import type { Condition } from "./conditions.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
@@ -86,7 +88,11 @@ const CONDITION: Condition = {
   createdBy: "Avery Example",
   createdOn: "2026-12-01",
   version: 1,
+  templateId: null,
 };
+
+/** Entry 7 of the library of organisation 1, at version 1. */
+const TEMPLATE: ConditionTemplate = { id: 7, title: "Made-up survey report", reason: "A made-up survey.", blocking: true, dueInDays: 10, active: true, version: 1 };
 
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
 
@@ -133,6 +139,14 @@ function fakes() {
     change: vi.fn(async () => ({ ...CONDITION, ownerId: 3, owner: "Avery Example", version: 2 })),
     move: vi.fn(async () => ({ ...CONDITION, status: "received", version: 2 })),
   };
+  const templates: TemplateStore = {
+    list: vi.fn(async () => [TEMPLATE]),
+    find: vi.fn(async () => TEMPLATE),
+    add: vi.fn(async () => TEMPLATE),
+    change: vi.fn(async () => ({ ...TEMPLATE, active: false, version: 2 })),
+    count: vi.fn(async () => 1),
+    titleTaken: vi.fn(async () => false),
+  };
   const files: FileStore = {
     put: vi.fn(async () => undefined),
     open: vi.fn(async () => Readable.from([PDF])),
@@ -155,8 +169,9 @@ function fakes() {
     documents: { store: documents, files, gate: createUploadGate() },
     history,
     conditions,
+    templates,
   });
-  return { app, loadOverview, claims, documents, files, history, conditions };
+  return { app, loadOverview, claims, documents, files, history, conditions, templates };
 }
 
 type App = ReturnType<typeof fakes>["app"];
@@ -172,6 +187,7 @@ async function signIn(app: App, email: string) {
 const BASE = "/api/v1/organisations/:organisationId";
 const DOCUMENTS = `${BASE}/claims/:claimId/documents`;
 const CONDITIONS = `${BASE}/claims/:claimId/conditions`;
+const TEMPLATES = `${BASE}/condition-templates`;
 
 /** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
 const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
@@ -270,6 +286,22 @@ const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App,
         .set("X-CSRF-Token", csrf)
         .send({ status: "received", currentStatus: "open", version: 1 }),
   },
+  { method: "get", path: TEMPLATES, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/condition-templates").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: TEMPLATES,
+    call: (app, { cookie, csrf }) =>
+      request(app)
+        .post("/api/v1/organisations/1/condition-templates")
+        .set("Cookie", cookie)
+        .set("X-CSRF-Token", csrf)
+        .send({ title: "Made-up survey report", reason: "A made-up survey.", blocking: true, dueInDays: 10 }),
+  },
+  {
+    method: "patch",
+    path: `${TEMPLATES}/:templateId`,
+    call: (app, { cookie, csrf }) => request(app).patch("/api/v1/organisations/1/condition-templates/7").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 1, active: false }),
+  },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -297,6 +329,9 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`POST ${CONDITIONS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`PATCH ${CONDITIONS}/:conditionId`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
   [`POST ${CONDITIONS}/:conditionId/status`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
+  [`GET ${TEMPLATES}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`POST ${TEMPLATES}`]: { handler: 403, adjuster: 403, manager: 201, admin: 201 },
+  [`PATCH ${TEMPLATES}/:templateId`]: { handler: 403, adjuster: 403, manager: 200, admin: 200 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -380,23 +415,43 @@ describe("the conditions", () => {
   });
 });
 
+describe("the library", () => {
+  it.each(["post", "patch"] as const)("changes nothing for a handler or an adjuster, by %s", async (method) => {
+    for (const role of ["handler", "adjuster"] as const) {
+      const { app, templates } = fakes();
+      const route = ROUTES.find((item) => item.method === method && item.path.startsWith(TEMPLATES));
+      const res = await route?.call(app, await signIn(app, PEOPLE[role].email));
+      expect(res?.status).toBe(403);
+      for (const call of [templates.add, templates.change, templates.find, templates.count, templates.titleTaken]) expect(call).not.toHaveBeenCalled();
+    }
+  });
+
+  it("is never read for another organisation", async () => {
+    const { app, templates } = fakes();
+    const { cookie } = await signIn(app, PEOPLE.manager.email);
+    const res = await request(app).get("/api/v1/organisations/2/condition-templates").set("Cookie", cookie);
+    expect(res.status).toBe(404);
+    expect(templates.list).not.toHaveBeenCalled();
+  });
+});
+
 describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the eight read routes", () => {
-    expect(READS).toHaveLength(8);
+  it("covers the nine read routes", () => {
+    expect(READS).toHaveLength(9);
   });
 
   for (const route of READS) {
     it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
-      const { app, loadOverview, claims, documents, files, history, conditions } = fakes();
+      const { app, loadOverview, claims, documents, files, history, conditions, templates } = fakes();
       const session = await signIn(app, PEOPLE.manager.email);
       refuseView.on = true;
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners, templates.list]) {
         expect(method).not.toHaveBeenCalled();
       }
     });
