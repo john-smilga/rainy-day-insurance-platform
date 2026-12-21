@@ -1,4 +1,4 @@
-import { ClipboardDocumentListIcon, CloudIcon, DocumentTextIcon, HomeIcon } from "@heroicons/react/20/solid";
+import { CheckCircleIcon, ClipboardDocumentListIcon, CloudIcon, DocumentTextIcon, HomeIcon } from "@heroicons/react/20/solid";
 import { useEffect, useState } from "react";
 import { Account } from "./account";
 import { type ApiStatus, checkApi } from "./api-status";
@@ -18,6 +18,7 @@ import type { Page } from "./pages";
 import { allows } from "./permissions";
 import type { Session } from "./session";
 import { signOut } from "./session";
+import { TasksPage } from "./tasks-page";
 import { useSession } from "./use-session";
 
 const badgeColor = { checking: "zinc", up: "lime", down: "red" } as const;
@@ -172,12 +173,13 @@ function PageContent({ page, session }: { page: Exclude<Page, { kind: "sign-in" 
   if (page.kind === "new-claim") return <NewClaimPage session={session} />;
   if (page.kind === "claim") return <ClaimDetailPage session={session} id={page.id} />;
   if (page.kind === "condition-library") return <ConditionLibraryPage session={session} />;
+  if (page.kind === "tasks") return <TasksPage session={session} />;
   return <Home session={session} />;
 }
 
 /**
- * The sidebar's links. Claims shows only to a person with an organisation, whose API also has claims; the condition
- * library only to one of them who may change it.
+ * The sidebar's links. My tasks and Claims show only to a person with an organisation, whose API also has claims; the
+ * condition library only to one of them who may change it.
  */
 export function Navigation({ page, session }: { page: Page; session: Session | "loading" }) {
   const onClaims = page.kind === "claims" || page.kind === "new-claim" || page.kind === "claim";
@@ -187,6 +189,12 @@ export function Navigation({ page, session }: { page: Page; session: Session | "
         <HomeIcon />
         <SidebarLabel>Home</SidebarLabel>
       </SidebarItem>
+      {organisationOf(session) !== null && (
+        <SidebarItem href="/tasks" current={page.kind === "tasks"}>
+          <CheckCircleIcon />
+          <SidebarLabel>My tasks</SidebarLabel>
+        </SidebarItem>
+      )}
       {organisationOf(session) !== null && (
         <SidebarItem href="/claims" current={onClaims}>
           <DocumentTextIcon />

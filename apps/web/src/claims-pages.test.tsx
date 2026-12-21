@@ -108,6 +108,9 @@ describe("the page picker", () => {
     ["/condition-library", { kind: "condition-library" }],
     ["/condition-library/", { kind: "condition-library" }],
     ["/condition-library/7", { kind: "home" }],
+    ["/tasks", { kind: "tasks" }],
+    ["/tasks/", { kind: "tasks" }],
+    ["/tasks/7", { kind: "home" }],
   ])("picks the page of %s", (path, page) => {
     expect(pageFor(path)).toEqual(page);
   });
@@ -135,6 +138,19 @@ describe("the sidebar", () => {
     for (const session of ["loading", { kind: "signed-out" }, { kind: "signed-in", name: "Riley Example" }, { kind: "signed-in", name: "Riley Example", organisation: null }] as const) {
       expect(draw(session)).not.toContain('href="/claims"');
     }
+  });
+
+  it("links to the tasks, before the claims, only for a person with an organisation", () => {
+    const member = { kind: "signed-in", name: "Riley Example", organisation: PUDDLE, permissions: ["claims.view"] } as const;
+    const html = draw(member);
+    expect(html).toContain("My tasks");
+    expect(html.indexOf('href="/tasks"')).toBeGreaterThan(-1);
+    expect(html.indexOf('href="/tasks"')).toBeLessThan(html.indexOf('href="/claims"'));
+    for (const session of ["loading", { kind: "signed-out" }, { kind: "signed-in", name: "Riley Example" }, { kind: "signed-in", name: "Riley Example", organisation: null }] as const) {
+      expect(draw(session)).not.toContain('href="/tasks"');
+    }
+    expect(renderToStaticMarkup(<Navigation page={{ kind: "tasks" }} session={member} />)).toMatch(/data-current="true"[^>]*href="\/tasks"|href="\/tasks"[^>]*data-current="true"/);
+    expect(draw(member)).not.toMatch(/data-current="true"[^>]*href="\/tasks"|href="\/tasks"[^>]*data-current="true"/);
   });
 
   it("links to the condition library only for a person with an organisation who may change it", () => {

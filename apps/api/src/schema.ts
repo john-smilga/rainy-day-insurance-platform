@@ -119,6 +119,10 @@ export const claims = pgTable(
     index("claims_tenant_id_owner_id_reported_on_id").on(table.tenantId, table.ownerId, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
     // The list of the claims of one stage, newest first.
     index("claims_tenant_id_stage_reported_on_id").on(table.tenantId, table.stage, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
+    // The undecided claims of one owner, or of nobody, by decide-by date, for the task list.
+    index("claims_undecided_tenant_id_owner_id_decide_by")
+      .on(table.tenantId, table.ownerId, table.decideBy, table.id)
+      .where(sql`${table.status} IN ('open', 'in review')`),
     check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
     check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
     check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),
@@ -250,6 +254,8 @@ export const claimConditions = pgTable(
     // The conditions of one claim, and the count of its open blocking ones. Unique, so a linked document can name its
     // condition together with the claim and the tenant, which the database then checks.
     unique("claim_conditions_tenant_id_claim_id_id_unique").on(table.tenantId, table.claimId, table.id),
+    // The open conditions of one owner, by due date, for the task list.
+    index("claim_conditions_open_tenant_id_owner_id_due_on").on(table.tenantId, table.ownerId, table.dueOn, table.id).where(sql`${table.status} = 'open'`),
     // Counted in code points, as the API counts them.
     check("claim_conditions_title", sql`char_length(${table.title}) BETWEEN 1 AND 120`),
     check("claim_conditions_reason", sql`char_length(${table.reason}) BETWEEN 1 AND 1000`),
