@@ -33,7 +33,10 @@ export type Claim = {
   owner: string | null;
   /** The id of the person who owns it now, or nothing while unassigned. */
   ownerId: number | null;
-  /** The name of the person who made the latest change of owner, or nothing when the owner never changed. */
+  /**
+   * The name of the person who made the latest change of owner, or nothing when the owner never changed or that change
+   * names nobody, as one written without saying who made it.
+   */
   assignedBy: string | null;
   /** The day of the latest change of owner in UTC, or nothing when the owner never changed. */
   assignedOn: string | null;
@@ -93,16 +96,18 @@ function firstField(error: z.ZodError): string | undefined {
   return typeof name === "string" ? name : undefined;
 }
 
+/** How many rows a page holds, from the query string: 1 to 50. */
+export const limitParam = z
+  .string()
+  .regex(/^[1-9]\d?$/)
+  .transform(Number)
+  .pipe(z.number().max(50));
+
 const listQuery = z.object({
   status: z.enum(CLAIM_STATUSES).optional(),
   owner: z.enum(OWNER_FILTERS).optional(),
   cursor: z.string().min(1).max(200).optional(),
-  limit: z
-    .string()
-    .regex(/^[1-9]\d?$/)
-    .transform(Number)
-    .pipe(z.number().max(50))
-    .optional(),
+  limit: limitParam.optional(),
 });
 
 const newClaim = z.object({
@@ -257,30 +262,34 @@ const withPeople = (claims: string) => `
   LEFT JOIN people AS owners ON owners.tenant_id = ${claims}.tenant_id AND owners.id = ${claims}.owner_id
 `;
 
-/** What `withPeople` joins, and the latest change of the claim's owner with who made it, as `latest`. */
+/**
+ * What `withPeople` joins, and the latest change of the claim's owner with who made it, as `latest`. The change comes
+ * from the audit log, which the database writes for every change; the highest id of a claim is its latest change. Who
+ * made it is nobody for a change that names no person. `claim_assignments` is still written, so an earlier API that
+ * reads it still finds every change.
+ */
 const withPolicy = (claims: string) => `
   ${withPeople(claims)}
   LEFT JOIN LATERAL (
-    SELECT assigners.name AS assigned_by_name, (claim_assignments.assigned_at AT TIME ZONE 'UTC')::date::text AS assigned_on
-    FROM claim_assignments
-    JOIN people AS assigners ON assigners.tenant_id = claim_assignments.tenant_id AND assigners.id = claim_assignments.assigned_by
-    WHERE claim_assignments.tenant_id = ${claims}.tenant_id AND claim_assignments.claim_id = ${claims}.id
-    ORDER BY claim_assignments.assigned_at DESC NULLS LAST, claim_assignments.id DESC NULLS LAST
+    SELECT assigners.name AS assigned_by_name, (audit_log.occurred_at AT TIME ZONE 'UTC')::date::text AS assigned_on
+    FROM audit_log
+    LEFT JOIN people AS assigners ON assigners.tenant_id = audit_log.tenant_id AND assigners.id = audit_log.actor_id
+    WHERE audit_log.tenant_id = ${claims}.tenant_id AND audit_log.claim_id = ${claims}.id AND audit_log.action = 'claim.owner_changed'
+    ORDER BY audit_log.id DESC
     LIMIT 1
   ) AS latest ON true
 `;
 
 /**
- * The change of owner a statement just wrote, from its `inserted` rows, with who made it, as `recorded`. A row inserted
- * in the same statement is not seen by the lateral join of `withPolicy`, so the answer of a change reads it here.
+ * The change of owner a statement just made, as `recorded`: the name of who made it, from the update itself, and the
+ * day of the transaction, which is the moment the trigger and `claim_assignments` keep. The row the trigger writes in
+ * the same statement is not seen by the lateral join of `withPolicy`, so the answer of a change takes it from here.
  */
 const withRecorded = (claims: string) => `
   ${withPeople(claims)}
-  JOIN (
-    SELECT inserted.claim_id, assigners.name AS assigned_by_name, (inserted.assigned_at AT TIME ZONE 'UTC')::date::text AS assigned_on
-    FROM inserted
-    JOIN people AS assigners ON assigners.tenant_id = inserted.tenant_id AND assigners.id = inserted.assigned_by
-  ) AS recorded ON recorded.claim_id = ${claims}.id
+  CROSS JOIN LATERAL (
+    SELECT ${claims}.changed_by_name AS assigned_by_name, (now() AT TIME ZONE 'UTC')::date::text AS assigned_on
+  ) AS recorded
 `;
 
 const LIST = `
@@ -359,12 +368,11 @@ const TAKE = `
     FROM people AS takers
     WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.owner_id IS NULL
       AND takers.tenant_id = $1 AND takers.email = $3 AND takers.role = ANY($4::text[])
-    RETURNING claims.*, takers.id AS changed_by
+    RETURNING claims.*, takers.id AS changed_by, takers.name AS changed_by_name
   ),
   inserted AS (
     INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)
     SELECT tenant_id, id, NULL, owner_id, changed_by FROM taken
-    RETURNING tenant_id, claim_id, assigned_by, assigned_at
   )
   SELECT ${columns("taken", "recorded")}
   FROM taken
@@ -384,12 +392,11 @@ const ASSIGN = `
       AND $3::int IS DISTINCT FROM $4::int
       AND assigners.tenant_id = $1 AND assigners.email = $5
       AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM people AS owners WHERE owners.tenant_id = $1 AND owners.id = $3::int AND owners.role = ANY($6::text[])))
-    RETURNING claims.*, assigners.id AS changed_by
+    RETURNING claims.*, assigners.id AS changed_by, assigners.name AS changed_by_name
   ),
   inserted AS (
     INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)
     SELECT tenant_id, id, $4::int, owner_id, changed_by FROM assigned
-    RETURNING tenant_id, claim_id, assigned_by, assigned_at
   )
   SELECT ${columns("assigned", "recorded")}
   FROM assigned

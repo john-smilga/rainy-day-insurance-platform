@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DocumentTable, DocumentsView, DOCUMENTS_NOT_AVAILABLE, FILES_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
+import { confirmsUpload, DocumentTable, DocumentsView, DOCUMENTS_NOT_AVAILABLE, FILES_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
 import { type ClaimDocument, type DocumentList, UPLOAD_FAILED } from "./documents";
 
 const QUOTE: ClaimDocument = {
@@ -42,6 +42,13 @@ describe("the documents of a claim", () => {
 });
 
 describe("the upload", () => {
+  it("tells the page only of an upload the API confirmed", () => {
+    expect(confirmsUpload({ kind: "uploaded", document: QUOTE })).toBe(true);
+    for (const result of [{ kind: "refused", message: "Too large." }, { kind: "unconfirmed" }, { kind: "signed-out" }, { kind: "not-available" }] as const) {
+      expect(confirmsUpload(result)).toBe(false);
+    }
+  });
+
   it("takes PDFs and images, and shows the API's message by the input", () => {
     const html = renderToStaticMarkup(<UploadForm sending={false} error="Choose a file of up to 10 MB." onSubmit={() => undefined} />);
     expect(html).toContain('type="file"');

@@ -18,6 +18,7 @@ import type { FileStore } from "./documents/file-store.js";
 import { readUpload } from "./documents/upload.js";
 import type { EnvironmentName } from "./environment-name.js";
 import { type ErrorAnswer, sendError } from "./errors.js";
+import { answerHistory, type HistoryStore } from "./history.js";
 import { answerOrganisationOverview, type FindOrganisation } from "./organisations.js";
 import type { LoadOrganisationOverview, LoadOverview } from "./overview.js";
 import { answerError, requestLog } from "./request-log.js";
@@ -34,6 +35,8 @@ interface AppParts {
   claims?: ClaimStore | undefined;
   /** The documents on the claims. Needed with `auth`, `organisations` and `claims`. Without `files`, nothing opens. */
   documents?: { store: DocumentStore; files: FileStore | undefined; gate: UploadGate } | undefined;
+  /** The history of each claim, as the audit log keeps it. Needed with `auth`, `organisations` and `claims`. */
+  history?: HistoryStore | undefined;
 }
 
 /**
@@ -72,7 +75,7 @@ async function sendDocument(res: Response, produce: () => Promise<OpenedDocument
   await streamFile(opened.body, res);
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -206,6 +209,15 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
           openDocument(user.email, req.params.organisationId, req.params.claimId, req.params.documentId, req.query.download === "1", parts),
         ),
       ),
+    );
+  }
+
+  // The history only reads: the triggers of the database write it.
+  if (auth && organisations && claims && history) {
+    const parts = { find: organisations.find, claims, history };
+    app.get(
+      "/api/v1/organisations/:organisationId/claims/:claimId/history",
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerHistory(user.email, req.params.organisationId, req.params.claimId, req.query, parts))),
     );
   }
 

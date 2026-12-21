@@ -6,6 +6,7 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Assignment, Claim, ClaimStore, Owner } from "./claims.js";
+import type { HistoryStore } from "./history.js";
 import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
@@ -99,7 +100,7 @@ function oneClaim(): ClaimStore {
   };
 }
 
-function appWith(claims: ClaimStore = oneClaim()) {
+function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore) {
   const local = createLocalCognito({});
   const auth = createAuthRoutes({
     provider: local.provider,
@@ -109,7 +110,7 @@ function appWith(claims: ClaimStore = oneClaim()) {
     findOrganisation,
   });
   const organisations = { find: findOrganisation, loadOverview: async () => ({ companies: [], latestClaims: [] }) };
-  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims });
+  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history });
 }
 
 /** Signs in, and gives the cookies to send and the CSRF token. */
@@ -540,6 +541,92 @@ describe("the owner routes", () => {
       expect(res.status).toBe(404);
       expectErrorShape(res.body, "not_found");
     }
+  });
+});
+
+describe("the history route", () => {
+  const HISTORY = `${LIST}/6/history`;
+  /** Claim 6's history: Jordan gave it to Morgan, after the system recorded it. */
+  function twoRows(): HistoryStore {
+    return {
+      list: vi.fn(async () => [
+        { id: "12", action: "claim.owner_changed", actorType: "person" as const, actorId: 1, oldValues: { ownerId: null }, newValues: { ownerId: 4 }, occurredAt: new Date("2026-07-21T09:00:00Z") },
+        { id: "11", action: "claim.recorded", actorType: "system" as const, actorId: null, oldValues: null, newValues: { status: "approved", ownerId: null, decidedById: 1 }, occurredAt: new Date("2026-07-20T09:00:00Z") },
+      ]),
+      names: vi.fn(async () => [
+        { id: 1, name: "Jordan Made-up" },
+        { id: 4, name: "Morgan Made-up" },
+      ]),
+    };
+  }
+
+  it("answers 401 without a sign-in, never kept, and reads nothing", async () => {
+    const history = twoRows();
+    const res = await request(appWith(oneClaim(), history)).get(HISTORY);
+    expect([res.status, res.headers["cache-control"]]).toEqual([401, "no-store"]);
+    expectErrorShape(res.body, "not_signed_in");
+    expect(history.list).not.toHaveBeenCalled();
+  });
+
+  it("gives a page of the claim's history, never kept", async () => {
+    const history = twoRows();
+    const app = appWith(oneClaim(), history);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(`${HISTORY}?limit=5`).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toEqual({
+      data: [
+        { id: "12", action: "claim.owner_changed", occurredAt: "2026-07-21T09:00:00.000Z", actor: { kind: "person", id: 1 }, before: { ownerId: null }, after: { ownerId: 4 } },
+        { id: "11", action: "claim.recorded", occurredAt: "2026-07-20T09:00:00.000Z", actor: { kind: "system" }, before: null, after: { status: "approved", ownerId: null } },
+      ],
+      people: [
+        { id: 1, name: "Jordan Made-up" },
+        { id: 4, name: "Morgan Made-up" },
+      ],
+      nextCursor: null,
+    });
+    expect(history.list).toHaveBeenCalledWith(1, 6, null, 6);
+  });
+
+  it("names the wrong input in exactly the error shape", async () => {
+    const app = appWith(oneClaim(), twoRows());
+    const { cookie } = await signIn(app);
+    for (const [query, field] of [
+      ["limit=0", "limit"],
+      ["cursor=made-up", "cursor"],
+    ] as const) {
+      const res = await request(app).get(`${HISTORY}?${query}`).set("Cookie", cookie);
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: { code: "bad_request", message: expect.any(String), field } });
+    }
+  });
+
+  it("answers 404 for a claim or an organisation that is not the person's", async () => {
+    const history = twoRows();
+    const app = appWith(oneClaim(), history);
+    const jordan = await signIn(app);
+    const riley = await signIn(app, "riley@example.com");
+    for (const [path, cookie] of [
+      [HISTORY, riley.cookie],
+      ["/api/v1/organisations/2/claims/6/history", jordan.cookie],
+      [`${LIST}/5/history`, jordan.cookie],
+    ] as const) {
+      const res = await request(app).get(path).set("Cookie", cookie);
+      expect(res.status).toBe(404);
+      expectErrorShape(res.body, "not_found");
+    }
+    expect(history.list).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 where the API has no history, and 503 when the database is out", async () => {
+    const without = appWith();
+    const res = await request(without).get(HISTORY).set("Cookie", (await signIn(without)).cookie);
+    expect(res.status).toBe(404);
+    expectErrorShape(res.body, "not_found");
+    const failing = appWith(oneClaim(), { list: async () => Promise.reject(new Error("made-up outage")), names: async () => [] });
+    const out = await request(failing).get(HISTORY).set("Cookie", (await signIn(failing)).cookie);
+    expect(out.status).toBe(503);
+    expectErrorShape(out.body, "unavailable");
   });
 });
 

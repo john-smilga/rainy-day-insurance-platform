@@ -39,6 +39,7 @@ import {
   UNCONFIRMED_MESSAGE,
 } from "./claims";
 import { DocumentsSection } from "./documents-section";
+import { HistorySection } from "./history-section";
 import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleAnswer } from "./owner-section";
 import { centsFromDollars, money } from "./money";
 import { allows, isOwnClaim } from "./permissions";
@@ -510,9 +511,10 @@ export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "
     ...(claim.filedBy === undefined ? [] : [["Filed by", claim.filedBy ?? NOT_RECORDED] satisfies [string, ReactNode]]),
     // An older API names no owner, so both rows are left out.
     ...(claim.ownerId === undefined ? [] : [["Owner", claim.owner ?? UNASSIGNED] satisfies [string, ReactNode]]),
-    ...(claim.ownerId === undefined || claim.assignedBy === undefined || claim.assignedBy === null
+    // A change that names nobody still has its day.
+    ...(claim.ownerId === undefined || claim.assignedOn === undefined || claim.assignedOn === null
       ? []
-      : [["Owner changed", `${claim.assignedBy} on ${claim.assignedOn ?? NOT_RECORDED}`] satisfies [string, ReactNode]]),
+      : [["Owner changed", `${claim.assignedBy ?? UNKNOWN_OWNER} on ${claim.assignedOn}`] satisfies [string, ReactNode]]),
     // The status says whether it was decided; an old decision may have no day.
     ["Decided", isUndecided(claim) ? "Not yet" : (claim.decidedOn ?? NOT_RECORDED)],
   ];
@@ -722,20 +724,24 @@ type StackProps = DecisionSectionProps & {
   reloading?: Reloading | undefined;
   pending: boolean;
   canUpload: boolean;
+  /** The uploads confirmed on the page, and how to count one more; the history loads again after each. */
+  uploads?: number | undefined;
+  onUploaded?: (() => void) | undefined;
   canOwn: boolean;
   canAssign: boolean;
   personId: number | null | undefined;
 };
 
-/** The owner, the decision and the documents of one claim, drawn with the page's sending state. Without state. */
-export function SectionStack({ pending, canUpload, canOwn, canAssign, personId, reloading, ...decision }: StackProps) {
+/** The owner, the decision, the documents and the history of one claim, drawn with the page's sending state. Without state. */
+export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, personId, reloading, ...decision }: StackProps) {
   const { organisationId, claim } = decision;
   const { canDecide: _canDecide, ownClaim: _ownClaim, ...changes } = decision;
   return (
     <>
       <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
       <DecisionSection {...decision} />
-      <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} />
+      <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
+      <HistorySection organisationId={organisationId} claimId={claim.id} loadedAt={decision.loadedAt} uploads={uploads} />
     </>
   );
 }
@@ -745,8 +751,9 @@ export function SectionStack({ pending, canUpload, canOwn, canAssign, personId, 
  * time: while a take, an assignment or a decision is on its way, none of the others can start. After someone changed
  * the owner or decided first, none can start until the claim loaded again arrives.
  */
-export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloading" | "onConflict">) {
+export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloading" | "onConflict" | "uploads" | "onUploaded">) {
   const [busy, setBusy] = useState(false);
+  const [uploads, setUploads] = useState(0);
   const [waitingFor, setWaitingFor] = useState<{ at: number; reloading: Reloading }>();
   const reloading = sectionsReloading(waitingFor?.at, props.loadedAt) ? waitingFor?.reloading : undefined;
   const onChanged = (claim: Claim, answered: Answered) => {
@@ -755,7 +762,18 @@ export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloa
     props.onChanged(claim, answered);
   };
   const onConflict = (at: number) => setWaitingFor({ at, reloading: "after-conflict" });
-  return <SectionStack {...props} busy={busy || reloading !== undefined} reloading={reloading} onBusy={setBusy} onConflict={onConflict} onChanged={onChanged} />;
+  return (
+    <SectionStack
+      {...props}
+      busy={busy || reloading !== undefined}
+      reloading={reloading}
+      onBusy={setBusy}
+      onConflict={onConflict}
+      onChanged={onChanged}
+      uploads={uploads}
+      onUploaded={() => setUploads((count) => count + 1)}
+    />
+  );
 }
 
 /**

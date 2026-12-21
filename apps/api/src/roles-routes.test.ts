@@ -9,6 +9,7 @@ import { createTokenChecks } from "./auth/token-checks.js";
 import type { Claim, ClaimStore } from "./claims.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
+import type { HistoryStore } from "./history.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 import type { Role } from "./roles.js";
 
@@ -78,6 +79,15 @@ function fakes() {
     find: vi.fn(async (_tenant: number, _claim: number, id: string) => (id === DOCUMENT_ID ? DOCUMENT : undefined)),
     add: vi.fn(async () => DOCUMENT),
   };
+  const history: HistoryStore = {
+    list: vi.fn(async () => [
+      { id: "7", action: "claim.owner_changed", actorType: "person" as const, actorId: 1, oldValues: { ownerId: null }, newValues: { ownerId: 3 }, occurredAt: new Date("2026-12-20T09:00:00Z") },
+    ]),
+    names: vi.fn(async () => [
+      { id: 1, name: "Jordan Example" },
+      { id: 3, name: "Avery Example" },
+    ]),
+  };
   const files: FileStore = {
     put: vi.fn(async () => undefined),
     open: vi.fn(async () => Readable.from([PDF])),
@@ -98,8 +108,9 @@ function fakes() {
     organisations: { find: findOrganisation, loadOverview },
     claims,
     documents: { store: documents, files, gate: createUploadGate() },
+    history,
   });
-  return { app, loadOverview, claims, documents, files };
+  return { app, loadOverview, claims, documents, files, history };
 }
 
 type App = ReturnType<typeof fakes>["app"];
@@ -159,6 +170,7 @@ const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: 
     path: `${DOCUMENTS}/:documentId/content`,
     call: (app, { cookie }) => request(app).get(`/api/v1/organisations/1/claims/4/documents/${DOCUMENT_ID}/content`).set("Cookie", cookie),
   },
+  { method: "get", path: `${BASE}/claims/:claimId/history`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/history").set("Cookie", cookie) },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -177,6 +189,7 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`GET ${DOCUMENTS}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${DOCUMENTS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${BASE}/claims/:claimId/history`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -220,19 +233,19 @@ describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the five read routes", () => {
-    expect(READS).toHaveLength(5);
+  it("covers the six read routes", () => {
+    expect(READS).toHaveLength(6);
   });
 
   for (const route of READS) {
     it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
-      const { app, loadOverview, claims, documents, files } = fakes();
+      const { app, loadOverview, claims, documents, files, history } = fakes();
       const session = await signIn(app, PEOPLE.manager.email);
       refuseView.on = true;
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.names]) {
         expect(method).not.toHaveBeenCalled();
       }
     });
