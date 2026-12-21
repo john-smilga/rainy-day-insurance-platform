@@ -4,7 +4,10 @@ import { api } from "./api";
  * Who is signed in, as the API says. "unavailable" when it cannot be known: the API has no sign-in, as an older API or a
  * preview, or Cognito is out. No sign-in is offered then.
  */
-export type Session = { kind: "signed-in"; name: string; organisation?: SessionOrganisation } | { kind: "signed-out" } | { kind: "unavailable" };
+export type Session =
+  | { kind: "signed-in"; name: string; email?: string; organisation?: SessionOrganisation }
+  | { kind: "signed-out" }
+  | { kind: "unavailable" };
 
 export type Organisation = { id: number; name: string };
 
@@ -21,6 +24,11 @@ const UNAVAILABLE: Session = { kind: "unavailable" };
 function nameOf(body: unknown): string | undefined {
   if (typeof body !== "object" || body === null || !("name" in body)) return undefined;
   return typeof body.name === "string" && body.name.trim() !== "" ? body.name : undefined;
+}
+
+function emailOf(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null || !("email" in body)) return undefined;
+  return typeof body.email === "string" && body.email !== "" ? body.email : undefined;
 }
 
 /** The organisation as the API names it. Anything of another shape counts as one that cannot be known now. */
@@ -43,7 +51,8 @@ export async function loadSession(signal: AbortSignal): Promise<Session> {
     const name = nameOf(body);
     if (name === undefined) return UNAVAILABLE;
     const organisation = organisationOf(body);
-    return organisation === undefined ? { kind: "signed-in", name } : { kind: "signed-in", name, organisation };
+    const email = emailOf(body);
+    return { kind: "signed-in", name, ...(email === undefined ? {} : { email }), ...(organisation === undefined ? {} : { organisation }) };
   } catch {
     return UNAVAILABLE;
   }

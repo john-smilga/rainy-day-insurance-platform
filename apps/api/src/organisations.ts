@@ -1,3 +1,4 @@
+import { apiError, type ErrorAnswer } from "./errors.js";
 import type { Query } from "./fill-database.js";
 import type { LoadOrganisationOverview, Overview } from "./overview.js";
 
@@ -29,36 +30,40 @@ export function createOrganisationLookup(query: Query): FindOrganisation {
 }
 
 /** The largest id an integer column holds. */
-const LARGEST_ID = 2_147_483_647;
+export const LARGEST_ID = 2_147_483_647;
 
-/** The id of an organisation in an address, when it is a positive whole number. */
-export function readOrganisationId(value: unknown): number | undefined {
+/** An id in an address, such as that of an organisation or a claim, when it is a positive whole number. */
+export function readId(value: unknown): number | undefined {
   if (typeof value !== "string" || !/^[1-9]\d{0,9}$/.test(value)) return undefined;
   const id = Number(value);
   return id <= LARGEST_ID ? id : undefined;
 }
 
-export type OrganisationAnswer =
-  | { status: 200; body: Overview }
-  | { status: 403; body: { status: "no_organisation" } }
-  | { status: 404; body: { status: "not found" } };
-
-const NOT_FOUND: OrganisationAnswer = { status: 404, body: { status: "not found" } };
+/** The id of the organisation in the address when it is the person's own, else the error to answer. */
+export type OrganisationCheck = { ok: true; id: number } | { ok: false; answer: ErrorAnswer };
 
 /**
- * The overview of the organisation named in the address, for the signed-in person with this email. The id of another
+ * Checks the organisation named in the address against the signed-in person with this email. The id of another
  * organisation gets the same 404 as one that does not exist, so nobody learns which ids are taken.
  */
+export async function checkOrganisation(email: string, idInAddress: unknown, find: FindOrganisation): Promise<OrganisationCheck> {
+  const id = readId(idInAddress);
+  if (id === undefined) return { ok: false, answer: apiError("not_found") };
+  const organisation = await find(email);
+  if (organisation === undefined) return { ok: false, answer: apiError("no_organisation") };
+  if (organisation.id !== id) return { ok: false, answer: apiError("not_found") };
+  return { ok: true, id };
+}
+
+export type OrganisationAnswer = { status: 200; body: Overview } | ErrorAnswer;
+
+/** The overview of the organisation named in the address, for the signed-in person with this email. */
 export async function answerOrganisationOverview(
   email: string,
   idInAddress: unknown,
   find: FindOrganisation,
   load: LoadOrganisationOverview,
 ): Promise<OrganisationAnswer> {
-  const id = readOrganisationId(idInAddress);
-  if (id === undefined) return NOT_FOUND;
-  const organisation = await find(email);
-  if (organisation === undefined) return { status: 403, body: { status: "no_organisation" } };
-  if (organisation.id !== id) return NOT_FOUND;
-  return { status: 200, body: await load(id) };
+  const checked = await checkOrganisation(email, idInAddress, find);
+  return checked.ok ? { status: 200, body: await load(checked.id) } : checked.answer;
 }

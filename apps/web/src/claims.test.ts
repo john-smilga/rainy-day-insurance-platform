@@ -1,0 +1,293 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  appendPage,
+  type ClaimPage,
+  createClaimPager,
+  type Filing,
+  createFilingSender,
+  type ListQuery,
+  type ListState,
+  type Outcome,
+  UNCONFIRMED_MESSAGE,
+  type Claim,
+  claimsAddress,
+  fileClaim,
+  finishMore,
+  firstPage,
+  formErrorsFrom,
+  type ListView,
+  loadClaim,
+  loadClaims,
+  readApiError,
+  statusFromSearch,
+} from "./claims";
+
+const claimOf = (id: number): Claim => ({
+  id,
+  policyNumber: `RD-${String(id).padStart(8, "0")}`,
+  product: "auto",
+  holderName: "Hugo Galebrook",
+  description: "Hail dented the bonnet",
+  status: "open",
+  amountCents: 45_000,
+  reportedOn: "2026-07-01",
+  channel: "web",
+  decidedOn: null,
+});
+
+const errorOf = (code: string, message: string, field?: string) => ({ error: { code, message, ...(field ? { field } : {}) } });
+
+describe("the status filter in the address", () => {
+  it.each([
+    ["", undefined],
+    ["?status=open", "open"],
+    ["?status=in+review", "in review"],
+    ["?status=in%20review", "in review"],
+    ["?status=closed", undefined],
+    ["?other=1&status=rejected", "rejected"],
+  ])("reads %j", (search, status) => {
+    expect(statusFromSearch(search)).toBe(status);
+  });
+
+  it("writes an address that reads back the same", () => {
+    expect(claimsAddress(undefined)).toBe("/claims");
+    for (const status of ["open", "in review", "approved", "rejected"] as const) {
+      const address = claimsAddress(status);
+      expect(statusFromSearch(address.slice(address.indexOf("?")))).toBe(status);
+    }
+  });
+});
+
+describe("the form's errors", () => {
+  it.each(["policyNumber", "description", "amountCents"])("puts the API's message next to %s", (field) => {
+    expect(formErrorsFrom({ code: "bad_request", message: "Made-up message.", field })).toEqual({ [field]: "Made-up message." });
+  });
+
+  it("puts a message about no input, or another one, on the whole form", () => {
+    expect(formErrorsFrom({ code: "bad_request", message: "Made-up message." })).toEqual({ form: "Made-up message." });
+    expect(formErrorsFrom({ code: "bad_request", message: "Made-up message.", field: "made-up" })).toEqual({ form: "Made-up message." });
+    expect(formErrorsFrom(undefined).form).toMatch(/could not be filed/);
+  });
+
+  it("reads only an error of the API's shape", () => {
+    expect(readApiError(errorOf("unknown_policy", "Made up.", "policyNumber"))).toEqual({ code: "unknown_policy", message: "Made up.", field: "policyNumber" });
+    for (const body of [undefined, null, { status: "error" }, { error: "made up" }, { error: { code: 1, message: "Made up." } }]) {
+      expect(readApiError(body)).toBeUndefined();
+    }
+  });
+});
+
+describe("load more", () => {
+  const shown: ListView = { kind: "shown", claims: [claimOf(3), claimOf(2)], nextCursor: "made-up-cursor", more: "loading" };
+
+  it("adds the next page below, and takes its cursor", () => {
+    expect(appendPage(shown, { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } })).toEqual({
+      kind: "shown",
+      claims: [claimOf(3), claimOf(2), claimOf(1)],
+      nextCursor: null,
+      more: "idle",
+    });
+  });
+
+  it("keeps what is shown when the next page fails, so it can be asked again", () => {
+    expect(appendPage(shown, { kind: "failed" })).toEqual({ ...shown, more: "failed" });
+  });
+
+  it("shows the sign-in when the session ended meanwhile", () => {
+    expect(appendPage(shown, { kind: "signed-out" })).toEqual({ kind: "signed-out" });
+  });
+
+  it("starts with the first page", () => {
+    expect(firstPage({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: "c" } })).toEqual({ kind: "shown", claims: [claimOf(1)], nextCursor: "c", more: "idle" });
+    expect(firstPage({ kind: "not-found" })).toEqual({ kind: "not-available" });
+  });
+});
+
+describe("asking the API", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answering = (response: Response) => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => response);
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  };
+
+  it("asks for a page with its filter and cursor", async () => {
+    const fetch = answering(Response.json({ data: [claimOf(1)], nextCursor: null }));
+    const outcome = await loadClaims(2, { status: "in review", cursor: "made-up" }, new AbortController().signal);
+    expect(outcome).toEqual({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } });
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims?status=in+review&cursor=made-up");
+  });
+
+  it.each([
+    ["an older API without claims", new Response("Not found", { status: 404 }), "not-available"],
+    ["a claim this API does not know", Response.json(errorOf("not_found", "Not found."), { status: 404 }), "not-found"],
+    ["a sign-in that ended", Response.json(errorOf("not_signed_in", "Sign in first."), { status: 401 }), "signed-out"],
+    ["a database that is out", Response.json(errorOf("unavailable", "Not now."), { status: 503 }), "failed"],
+    ["an answer of another shape", Response.json({ id: "made up" }), "failed"],
+  ])("tells %s", async (_name, response, kind) => {
+    answering(response);
+    expect((await loadClaim(2, 7, new AbortController().signal)).kind).toBe(kind);
+  });
+
+  it("files a claim and gives it back", async () => {
+    const fetch = answering(Response.json(claimOf(501), { status: 201 }));
+    const input = { policyNumber: "RD-00000001", description: "Made up", amountCents: 100 };
+    expect(await fileClaim(2, input)).toEqual({ kind: "filed", claim: claimOf(501) });
+    const init = fetch.mock.calls[0]?.[1];
+    expect([fetch.mock.calls[0]?.[0], init?.method, init?.body]).toEqual(["/api/v1/organisations/2/claims", "POST", JSON.stringify(input)]);
+  });
+
+  it.each([
+    ["the API names the input", Response.json(errorOf("bad_request", "Made-up message.", "description"), { status: 400 }), { kind: "invalid", errors: { description: "Made-up message." } }],
+    ["the policy is not the organisation's", Response.json(errorOf("unknown_policy", "Made-up message.", "policyNumber"), { status: 422 }), { kind: "invalid", errors: { policyNumber: "Made-up message." } }],
+    ["the API has no claims yet", new Response("Not found", { status: 404 }), { kind: "not-available" }],
+    ["the session ended", new Response(null, { status: 401 }), { kind: "signed-out" }],
+    ["the database is out", Response.json(errorOf("unavailable", "Not now."), { status: 503 }), { kind: "unconfirmed" }],
+  ])("tells when %s", async (_name, response, filing) => {
+    answering(response);
+    expect(await fileClaim(2, { policyNumber: "RD-00000001", description: "Made up", amountCents: 100 })).toEqual(filing);
+  });
+});
+
+describe("filing that cannot be confirmed", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const input = { policyNumber: "RD-00000001", description: "Made up", amountCents: 100 };
+
+  it.each([
+    ["the connection drops", () => Promise.reject(new TypeError("made-up failure"))],
+    ["the time runs out", () => Promise.reject(new DOMException("made up", "TimeoutError"))],
+    ["a gateway gives up waiting", async () => new Response("<html>made up</html>", { status: 504 })],
+    ["a gateway gets no answer", async () => new Response("<html>made up</html>", { status: 502 })],
+    ["the API stores it, but its answer cannot be read", async () => new Response("made up", { status: 201 })],
+  ])("is unconfirmed when %s", async (_name, answer) => {
+    vi.stubGlobal("fetch", vi.fn(answer));
+    expect(await fileClaim(2, input)).toEqual({ kind: "unconfirmed" });
+  });
+
+  it.each([500, 503])("is unconfirmed for a server error %i, even in the API's own shape", async (status) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { code: "unavailable", message: "Not now." } }, { status })));
+    expect(await fileClaim(2, input)).toEqual({ kind: "unconfirmed" });
+  });
+
+  it.each([
+    [400, "bad_request"],
+    [403, "csrf_failed"],
+    [404, "not_found"],
+    [422, "unknown_policy"],
+  ])("is a clear refusal for %i", async (status, code) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { code, message: "Made-up message." } }, { status })));
+    expect(await fileClaim(2, input)).toEqual({ kind: "invalid", errors: { form: "Made-up message." } });
+  });
+
+  it("says to check the claims before filing again", () => {
+    expect(UNCONFIRMED_MESSAGE).toBe("We could not confirm the claim was filed. Check your claims before filing again.");
+  });
+});
+
+describe("the pager of the list", () => {
+  /** A pager whose questions wait until the test answers them, by the filter and cursor they were asked with. */
+  function pager() {
+    const asked: { query: ListQuery; signal: AbortSignal; answer: (outcome: Outcome<ClaimPage>) => void }[] = [];
+    const states: ListState[] = [];
+    const load = (query: ListQuery, signal: AbortSignal) =>
+      new Promise<Outcome<ClaimPage>>((resolve) => {
+        asked.push({ query, signal, answer: resolve });
+      });
+    const paging = createClaimPager(load, (state) => states.push(state));
+    const last = () => states.at(-1);
+    return { paging, asked, last };
+  }
+  const page = (ids: number[], nextCursor: string | null): Outcome<ClaimPage> => ({ kind: "loaded", value: { data: ids.map(claimOf), nextCursor } });
+  const ids = (state: ListState | undefined) => (state?.view.kind === "shown" ? state.view.claims.map((claim) => claim.id) : []);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("adds the next page to the list that asked for it", async () => {
+    const { paging, asked, last } = pager();
+    paging.start("2 open", "open");
+    asked[0]?.answer(page([9, 8], "cursor-a"));
+    await settle();
+    paging.more();
+    expect(asked[1]?.query).toEqual({ status: "open", cursor: "cursor-a" });
+    asked[1]?.answer(page([7], null));
+    await settle();
+    expect(ids(last())).toEqual([9, 8, 7]);
+  });
+
+  it("cancels a next page when the filter changes, and never adds it to the new list", async () => {
+    const { paging, asked, last } = pager();
+    paging.start("2 open", "open");
+    asked[0]?.answer(page([9, 8], "cursor-a"));
+    await settle();
+    paging.more();
+    paging.start("2 approved", "approved");
+    expect(asked[1]?.signal.aborted).toBe(true);
+    asked[2]?.answer(page([5], "cursor-b"));
+    await settle();
+    asked[1]?.answer(page([7], null));
+    await settle();
+    expect(last()).toMatchObject({ key: "2 approved", view: { kind: "shown", nextCursor: "cursor-b" } });
+    expect(ids(last())).toEqual([5]);
+  });
+
+  it("ignores a late first page of the filter before", async () => {
+    const { paging, asked, last } = pager();
+    paging.start("2 open", "open");
+    paging.start("2 approved", "approved");
+    asked[1]?.answer(page([5], null));
+    asked[0]?.answer(page([9], null));
+    await settle();
+    expect(ids(last())).toEqual([5]);
+  });
+
+  it("asks for one next page at a time", async () => {
+    const { paging, asked } = pager();
+    paging.start("2 ", undefined);
+    asked[0]?.answer(page([9], "cursor-a"));
+    await settle();
+    paging.more();
+    paging.more();
+    expect(asked).toHaveLength(2);
+  });
+});
+
+describe("finishMore", () => {
+  const shownState = (generation: number, nextCursor: string | null): ListState => ({
+    key: "2 open",
+    generation,
+    view: { kind: "shown", claims: [claimOf(9)], nextCursor, more: "loading" },
+  });
+  const next: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(8)], nextCursor: null } };
+
+  it("adds a page only for the same list, question and cursor", () => {
+    const request = { key: "2 open", generation: 1, cursor: "cursor-a" };
+    expect(finishMore(shownState(1, "cursor-a"), request, next).view).toMatchObject({ claims: [claimOf(9), claimOf(8)] });
+    for (const state of [shownState(2, "cursor-a"), shownState(1, "cursor-b"), { ...shownState(1, "cursor-a"), key: "2 approved" }]) {
+      expect(finishMore(state, request, next)).toBe(state);
+    }
+  });
+});
+
+describe("the sender of a form's filings", () => {
+  const input = { policyNumber: "RD-00000001", description: "Made up", amountCents: 100 };
+
+  it("hands on a result while the form is there", async () => {
+    const handle = vi.fn();
+    const sender = createFilingSender(async () => ({ kind: "filed", claim: claimOf(501) }), handle);
+    sender.start();
+    sender.send(input);
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledWith({ kind: "filed", claim: claimOf(501) }));
+  });
+
+  it("drops a result, redirect included, that arrives after the form went away", async () => {
+    let answer: (filing: Filing) => void = () => undefined;
+    const handle = vi.fn();
+    const sender = createFilingSender(() => new Promise<Filing>((resolve) => (answer = resolve)), handle);
+    sender.start();
+    sender.send(input);
+    sender.stop();
+    answer({ kind: "filed", claim: claimOf(501) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(handle).not.toHaveBeenCalled();
+  });
+});

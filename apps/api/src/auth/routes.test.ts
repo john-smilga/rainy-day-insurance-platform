@@ -12,6 +12,8 @@ import { type AuthParts, authRoutesFor, createAuthRoutes } from "./routes.js";
 import { createTokenChecks, TokenCheckUnavailable, type TokenChecks } from "./token-checks.js";
 
 const JORDAN = { email: "jordan@example.com", password: LOCAL_PASSWORD };
+/** The body of an error of /api/v1, which always has a code and a message. */
+const failure = (code: string) => ({ error: { code, message: expect.any(String) } });
 const overview = async () => ({ companies: [], latestClaims: [] });
 
 /** Made-up organisations, each with one company and one claim of its own. */
@@ -25,7 +27,7 @@ const organisationOverview: LoadOrganisationOverview = async (id) => {
   const name = ORGANISATIONS.find((item) => item.id === id)?.name ?? "";
   return {
     companies: [{ name, policies: 1, claims: 1, claimedCents: 100 }],
-    latestClaims: [{ policyNumber: `RD-${id}`, company: name, description: "Made up", status: "open", amountCents: 100, reportedOn: "2026-07-01", channel: "web", decidedOn: null }],
+    latestClaims: [{ id, policyNumber: `RD-${id}`, company: name, description: "Made up", status: "open", amountCents: 100, reportedOn: "2026-07-01", channel: "web", decidedOn: null }],
   };
 };
 
@@ -107,7 +109,7 @@ describe("sign-in", () => {
     const { app } = appWith();
     const wrong = await signIn(app, { ...JORDAN, password: "made-up-wrong" });
     const unknown = await signIn(app, { email: "nobody@example.com", password: LOCAL_PASSWORD });
-    expect([wrong.res.status, wrong.res.body]).toEqual([401, { status: "wrong email or password" }]);
+    expect([wrong.res.status, wrong.res.body]).toEqual([401, failure("wrong_email_or_password")]);
     expect([unknown.res.status, unknown.res.body]).toEqual([wrong.res.status, wrong.res.body]);
     expect(setCookies(wrong.res)).toEqual({});
   });
@@ -126,7 +128,7 @@ describe("sign-in", () => {
       revoke: async () => undefined,
     };
     const { res } = await signIn(appWith({ provider }).app);
-    expect([res.status, res.body]).toEqual([503, { status: "unavailable" }]);
+    expect([res.status, res.body]).toEqual([503, failure("unavailable")]);
   });
 
   it.each([
@@ -157,7 +159,7 @@ describe("sign-in", () => {
 describe("me", () => {
   it("answers 401 without cookies", async () => {
     const res = await request(appWith().app).get("/api/v1/auth/me");
-    expect([res.status, res.body]).toEqual([401, { status: "signed out" }]);
+    expect([res.status, res.body]).toEqual([401, failure("not_signed_in")]);
   });
 
   it("answers 401 without setting cookies to a visitor who has none", async () => {
@@ -357,7 +359,7 @@ describe("organisations", () => {
 
   it("answers 401 to someone who is not signed in", async () => {
     const res = await request(appWith().app).get(path(1));
-    expect([res.status, res.body, res.headers["cache-control"]]).toEqual([401, { status: "signed out" }, "no-store"]);
+    expect([res.status, res.body, res.headers["cache-control"]]).toEqual([401, failure("not_signed_in"), "no-store"]);
   });
 
   it("gives the person's own organisation, with only its rows", async () => {
@@ -378,7 +380,7 @@ describe("organisations", () => {
     const { app } = appWith();
     const { cookies } = await signIn(app);
     const res = await request(app).get(path(id)).set("Cookie", cookies.header());
-    expect([res.status, res.body]).toEqual([404, { status: "not found" }]);
+    expect([res.status, res.body]).toEqual([404, failure("not_found")]);
   });
 
   it("never takes the organisation from the query string", async () => {
@@ -392,14 +394,14 @@ describe("organisations", () => {
     const { app } = appWith();
     const { cookies } = await signIn(app, { email: "riley@example.com", password: LOCAL_PASSWORD });
     const res = await request(app).get(path(2)).set("Cookie", cookies.header());
-    expect([res.status, res.body]).toEqual([403, { status: "no_organisation" }]);
+    expect([res.status, res.body]).toEqual([403, failure("no_organisation")]);
   });
 
   it("answers 503 when the database is out", async () => {
     const { app } = appWith({ findOrganisation: () => Promise.reject(new Error("made up")) });
     const { cookies } = await signIn(app);
     const res = await request(app).get(path(1)).set("Cookie", cookies.header());
-    expect([res.status, res.body]).toEqual([503, { status: "unavailable" }]);
+    expect([res.status, res.body]).toEqual([503, failure("unavailable")]);
   });
 
   it("answers 404 when the sign-in is off", async () => {

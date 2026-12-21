@@ -1,0 +1,44 @@
+import type { Response } from "express";
+
+/**
+ * Every code an error of /api/v1 can have, with its status and a message a person can read. The web app decides by the
+ * status; the code and the message are for people and for later clients.
+ */
+const ERRORS = {
+  bad_request: { status: 400, message: "The request is not valid." },
+  not_signed_in: { status: 401, message: "Sign in first." },
+  wrong_email_or_password: { status: 401, message: "The email or the password is not right." },
+  csrf_failed: { status: 403, message: "The request did not carry the token of this session." },
+  no_organisation: { status: 403, message: "Your account has no organisation." },
+  not_found: { status: 404, message: "Not found." },
+  unknown_policy: { status: 422, message: "Your organisation has no policy with this number." },
+  too_many_tries: { status: 429, message: "Too many tries. Wait a few minutes, then try again." },
+  failed: { status: 500, message: "Something went wrong." },
+  unavailable: { status: 503, message: "This is not available right now." },
+} as const;
+
+export type ErrorCode = keyof typeof ERRORS;
+
+export type ErrorBody = { error: { code: ErrorCode; message: string; field?: string } };
+
+/** An error as an answer: its status and its body. */
+export type ErrorAnswer = { status: number; body: ErrorBody };
+
+type Details = {
+  /** The first input that is not valid, for a `bad_request`. */
+  field?: string;
+  message?: string;
+  /** Only where the usual status of the code does not fit, such as 502 for a bad answer from Cognito. */
+  status?: number;
+};
+
+export function apiError(code: ErrorCode, { field, message, status }: Details = {}): ErrorAnswer {
+  const error: ErrorBody["error"] = { code, message: message ?? ERRORS[code].message };
+  if (field !== undefined) error.field = field;
+  return { status: status ?? ERRORS[code].status, body: { error } };
+}
+
+export function sendError(res: Response, code: ErrorCode, details?: Details): void {
+  const { status, body } = apiError(code, details);
+  res.status(status).json(body);
+}

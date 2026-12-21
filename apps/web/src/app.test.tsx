@@ -99,6 +99,22 @@ describe("the start page", () => {
     expect(page.html()).toContain(PUDDLE.name);
   });
 
+  it("shows everyone only the companies and their policies, and the organisation everything", async () => {
+    const page = startPage();
+    page.switchTo({ kind: "signed-out" });
+    page.answer("public", overviewOf(PUDDLE.name));
+    await settle();
+    const everyone = page.html();
+    expect(everyone).toContain(PUDDLE.name);
+    expect(everyone).toContain("Policies");
+    for (const text of ["Claims", "Claimed", "$123.00", "Latest claims", "Made up"]) expect(everyone).not.toContain(text);
+
+    page.switchTo({ kind: "signed-in", name: "Riley Example", organisation: PUDDLE });
+    page.answer(PUDDLE.id, overviewOf(PUDDLE.name));
+    await settle();
+    for (const text of ["Claims", "Claimed", "$123.00", "Latest claims", "Made up"]) expect(page.html()).toContain(text);
+  });
+
   it("says when the data cannot be loaded", async () => {
     const page = startPage();
     page.switchTo({ kind: "signed-out" });

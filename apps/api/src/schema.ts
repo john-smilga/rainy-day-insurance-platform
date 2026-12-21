@@ -31,7 +31,8 @@ export const policies = pgTable(
 export const claims = pgTable(
   "claims",
   {
-    id: integer().primaryKey(),
+    // By default, so the seed can still give its own ids. It then moves the sequence past them.
+    id: integer().primaryKey().generatedByDefaultAsIdentity({ name: "claims_id_seq" }),
     tenantId: integer("tenant_id").notNull(),
     policyId: integer("policy_id").notNull(),
     status: text().notNull(),
@@ -47,6 +48,8 @@ export const claims = pgTable(
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
     foreignKey({ name: "claims_policy", columns: [table.tenantId, table.policyId], foreignColumns: [policies.tenantId, policies.id] }),
     index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
+    // The list of an organisation's claims, newest first.
+    index("claims_tenant_id_reported_on_id").on(table.tenantId, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
     check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
     check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
     check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),

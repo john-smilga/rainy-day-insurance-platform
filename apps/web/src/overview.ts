@@ -9,6 +9,8 @@ export interface Company {
 }
 
 export interface Claim {
+  /** Missing while an older API still runs. */
+  id?: number;
   policyNumber: string;
   company: string;
   description: string;
@@ -55,6 +57,7 @@ const isText = (field: unknown) => typeof field === "string";
 
 const isClaim = (value: unknown): value is Claim =>
   hasFields(value, { policyNumber: "string", company: "string", description: "string", status: "string", amountCents: "number", reportedOn: "string" }) &&
+  mayHave(value, "id", (field) => Number.isInteger(field)) &&
   mayHave(value, "channel", isText) &&
   mayHave(value, "decidedOn", (field) => field === null || isText(field));
 
@@ -80,7 +83,8 @@ export function overviewSource(session: Session | "loading"): OverviewPlan | und
 /** What the start page shows below the system status. */
 export type OverviewView =
   | { kind: "loading" }
-  | { kind: "shown"; overview: Overview }
+  /** "public" is everyone's overview, which names the companies and their policies only. */
+  | { kind: "shown"; overview: Overview; scope: "public" | "organisation" }
   | { kind: "failed" }
   | { kind: "no-organisation" }
   | { kind: "organisation-unavailable" };
@@ -106,7 +110,8 @@ export function createOverviewView(
       show({ kind: "loading" });
       if (plan === undefined) return;
       void load(signal, plan).then((overview) => {
-        if (!signal.aborted) show(overview === undefined ? { kind: "failed" } : { kind: "shown", overview });
+        const scope = plan.kind === "organisation" ? "organisation" : "public";
+        if (!signal.aborted) show(overview === undefined ? { kind: "failed" } : { kind: "shown", overview, scope });
       });
     },
     stop(): void {

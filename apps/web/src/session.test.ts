@@ -14,24 +14,29 @@ afterEach(() => vi.unstubAllGlobals());
 describe("loadSession", () => {
   it("knows the person who is signed in", async () => {
     const fake = answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com" }));
-    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example" });
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", email: "jordan@example.com" });
     expect(fake.mock.calls[0]?.[0]).toBe("/api/v1/auth/me");
   });
 
   it("knows the organisation of the person", async () => {
     answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com", organisation: { id: 1, name: "Umbrella & Sons" } }));
-    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", organisation: { id: 1, name: "Umbrella & Sons" } });
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", email: "jordan@example.com", organisation: { id: 1, name: "Umbrella & Sons" } });
   });
 
   it.each([null, "unavailable"] as const)("knows the organisation %j", async (organisation) => {
     answerWith(async () => Response.json({ name: "Riley Example", email: "riley@example.com", organisation }));
-    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Riley Example", organisation });
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Riley Example", email: "riley@example.com", organisation });
+  });
+
+  it("knows a person without an email, which is not needed to sign in", async () => {
+    answerWith(async () => Response.json({ name: "Jordan Example" }));
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example" });
   });
 
   it("knows no organisation from an older API, which sends none", async () => {
     answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com" }));
     const session = await loadSession(open());
-    expect(session).toEqual({ kind: "signed-in", name: "Jordan Example" });
+    expect(session).toEqual({ kind: "signed-in", name: "Jordan Example", email: "jordan@example.com" });
     expect(session.kind === "signed-in" && "organisation" in session).toBe(false);
   });
 
@@ -43,7 +48,7 @@ describe("loadSession", () => {
     ["a number", 1],
   ])("counts an organisation with %s as unavailable", async (_name, organisation) => {
     answerWith(async () => Response.json({ name: "Jordan Example", email: "jordan@example.com", organisation }));
-    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", organisation: "unavailable" });
+    expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example", email: "jordan@example.com", organisation: "unavailable" });
   });
 
   it("is signed out on 401", async () => {

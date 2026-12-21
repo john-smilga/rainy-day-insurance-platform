@@ -27,6 +27,7 @@ function makeApp() {
     res.json({});
   });
   app.get("/broken", () => Promise.reject(Object.assign(new Error("made-up-reason at private.example.com"), { code: "28P01" })));
+  app.get("/api/v1/broken", () => Promise.reject(new Error("made-up-reason")));
   app.get("/half", (_req, res) => {
     res.write("half");
     throw new Error("made-up-reason");
@@ -97,4 +98,9 @@ test("a visitor who leaves early is logged once, as aborted", async () => {
   await vi.waitFor(() => expect(lines).toHaveLength(1));
   expect(lines[0]).toMatchObject({ route: "/slow", aborted: true });
   server.close();
+});
+
+test("answers an error of /api/v1 in the shape of its routes", async () => {
+  const res = await request(makeApp()).get("/api/v1/broken");
+  expect([res.status, res.headers["cache-control"], res.body]).toEqual([500, "no-store", { error: { code: "failed", message: expect.any(String) } }]);
 });
