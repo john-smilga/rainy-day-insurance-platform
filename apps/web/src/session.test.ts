@@ -59,6 +59,13 @@ describe("loadSession", () => {
     expect(await loadSession(open())).toMatchObject({ permissions: ["claims.view", "claims.decide"] });
   });
 
+  it("keeps the permissions to own and assign claims", async () => {
+    answerWith(async () => Response.json({ name: "Jordan Example", role: "manager", permissions: ["claims.view", "claims.assign"] }));
+    expect(await loadSession(open())).toMatchObject({ permissions: ["claims.view", "claims.assign"] });
+    answerWith(async () => Response.json({ name: "Avery Example", role: "handler", permissions: ["claims.view", "claims.own"] }));
+    expect(await loadSession(open())).toMatchObject({ permissions: ["claims.view", "claims.own"] });
+  });
+
   it.each([{ "claims.view": true }, "claims.view", null, 1])("counts permissions of %j as none", async (permissions) => {
     answerWith(async () => Response.json({ name: "Casey Example", role: "adjuster", permissions }));
     expect(await loadSession(open())).toMatchObject({ permissions: [] });

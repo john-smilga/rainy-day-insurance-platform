@@ -17,6 +17,8 @@ import {
   readListQuery,
   readNewClaim,
 } from "./claims.js";
+import type { Transaction } from "./database.js";
+import type { Query } from "./fill-database.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
 const PUDDLE = { id: 2, name: "Puddle Mutual" };
@@ -46,6 +48,10 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   decisionNote: null,
   filedBy: null,
   filedById: null,
+  owner: null,
+  ownerId: null,
+  assignedBy: null,
+  assignedOn: null,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -60,9 +66,10 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
     after === undefined || claim.reportedOn < after.reportedOn || (claim.reportedOn === after.reportedOn && claim.id < after.id);
   const stored: { tenant: number; claim: Claim }[] = claims.map((claim) => ({ tenant: tenantOf(claim), claim }));
   const store: ClaimStore = {
-    list: vi.fn(async (tenant: number, { status, after, limit }: ListRequest) =>
+    list: vi.fn(async (tenant: number, { status, owner, after, limit }: ListRequest, personId: number) =>
       stored
         .filter((row) => row.tenant === tenant && (status === null || row.claim.status === status) && isAfter(row.claim, after))
+        .filter((row) => owner === null || row.claim.ownerId === (owner === "mine" ? personId : null))
         .map((row) => row.claim)
         .sort(newestFirst)
         .slice(0, limit),
@@ -84,13 +91,21 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
       row.claim = { ...row.claim, status, decisionNote: note, decidedOn, decidedBy: "Riley Made-up" };
       return row.claim;
     }),
+    owners: vi.fn(async () => []),
+    findOwner: vi.fn(async () => undefined),
+    take: vi.fn(async () => undefined),
+    assign: vi.fn(async () => undefined),
   };
   return { store, stored };
 }
 
 describe("readListQuery", () => {
   it("gives every claim, 20 at a time, from the start", () => {
-    expect(readListQuery({})).toEqual({ ok: true, request: { status: null, after: undefined, limit: 20 } });
+    expect(readListQuery({})).toEqual({ ok: true, request: { status: null, owner: null, after: undefined, limit: 20 } });
+  });
+
+  it.each(["mine", "unassigned"])("filters by the owner %s", (owner) => {
+    expect(readListQuery({ owner })).toMatchObject({ ok: true, request: { owner } });
   });
 
   it.each(["open", "in review", "approved", "rejected"])("filters by %s", (status) => {
@@ -116,6 +131,8 @@ describe("readListQuery", () => {
     ["cursor", { cursor: "made-up" }],
     ["cursor", { cursor: "" }],
     ["cursor", { cursor: "a".repeat(201) }],
+    ["owner", { owner: "Mine" }],
+    ["owner", { owner: "someone" }],
   ])("refuses a wrong %s and names it", (field, query) => {
     const read = readListQuery(query);
     expect(read.ok).toBe(false);
@@ -123,18 +140,40 @@ describe("readListQuery", () => {
   });
 
   it("takes a cursor only with the filter it was made with", () => {
-    const cursor = encodeCursor({ reportedOn: "2026-07-12", id: 7, status: "open" });
+    const cursor = encodeCursor({ reportedOn: "2026-07-12", id: 7, status: "open", owner: null });
     expect(readListQuery({ status: "open", cursor })).toMatchObject({ ok: true, request: { after: { reportedOn: "2026-07-12", id: 7 } } });
-    for (const query of [{ cursor }, { status: "approved", cursor }]) {
+    for (const query of [{ cursor }, { status: "approved", cursor }, { status: "open", owner: "mine", cursor }]) {
       expect(readListQuery(query)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "cursor" } } } });
     }
+  });
+
+  it("takes a cursor only with the owner filter it was made with", () => {
+    const cursor = encodeCursor({ reportedOn: "2026-07-12", id: 7, status: null, owner: "mine" });
+    expect(readListQuery({ owner: "mine", cursor })).toMatchObject({ ok: true, request: { owner: "mine", after: { owner: "mine" } } });
+    for (const query of [{ cursor }, { owner: "unassigned", cursor }]) {
+      expect(readListQuery(query)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "cursor" } } } });
+    }
+  });
+
+  it("reads a cursor made before the owner filter as one without it", () => {
+    const older = Buffer.from(JSON.stringify({ r: "2026-07-12", i: 7, s: null })).toString("base64url");
+    expect(decodeCursor(older)).toEqual({ reportedOn: "2026-07-12", id: 7, status: null, owner: null });
+    expect(readListQuery({ cursor: older })).toMatchObject({ ok: true, request: { owner: null, after: { id: 7 } } });
+    expect(readListQuery({ owner: "unassigned", cursor: older })).toMatchObject({ ok: false, answer: { body: { error: { field: "cursor" } } } });
   });
 });
 
 describe("the cursor", () => {
   it("comes back as it was", () => {
-    const cursor = { reportedOn: "2026-07-12", id: 7, status: null };
-    expect(decodeCursor(encodeCursor(cursor))).toEqual(cursor);
+    for (const owner of [null, "mine", "unassigned"] as const) {
+      const cursor = { reportedOn: "2026-07-12", id: 7, status: null, owner };
+      expect(decodeCursor(encodeCursor(cursor))).toEqual(cursor);
+    }
+  });
+
+  it("carries the owner filter as o", () => {
+    const text = encodeCursor({ reportedOn: "2026-07-12", id: 7, status: "open", owner: "unassigned" });
+    expect(JSON.parse(Buffer.from(text, "base64url").toString("utf8"))).toEqual({ r: "2026-07-12", i: 7, s: "open", o: "unassigned" });
   });
 
   it.each([
@@ -143,6 +182,7 @@ describe("the cursor", () => {
     ["a day that is not one", Buffer.from('{"r":"2026-13-40","i":1,"s":null}').toString("base64url")],
     ["an id that is too big", Buffer.from('{"r":"2026-07-12","i":2147483648,"s":null}').toString("base64url")],
     ["no JSON", Buffer.from("made up").toString("base64url")],
+    ["an owner filter it does not know", Buffer.from('{"r":"2026-07-12","i":1,"s":null,"o":"someone"}').toString("base64url")],
   ])("refuses %s", (_name, text) => {
     expect(decodeCursor(text)).toBeUndefined();
   });
@@ -224,6 +264,31 @@ describe("answerClaimList", () => {
     expect((await answerClaimList("riley@example.com", "1", {}, { find, store })).status).toBe(404);
     expect((await answerClaimList("nobody@example.com", "2", {}, { find, store })).status).toBe(403);
     expect(store.list).not.toHaveBeenCalled();
+  });
+
+  it("asks for the signed-in person's claims under mine, pages through them and echoes the filter", async () => {
+    const owned = SEEDED.map((claim) => ({ ...claim, ownerId: claim.id % 3 === 0 ? 6 : claim.id % 3 === 1 ? null : 7 }));
+    const { store } = memoryStore(owned);
+    const seen: Claim[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const answer = pageOf(await answerClaimList("taylor@example.com", "2", { owner: "mine", limit: "3", ...(cursor ? { cursor } : {}) }, { find, store }));
+      expect(answer.owner).toBe("mine");
+      seen.push(...answer.data);
+      if (answer.nextCursor === null) break;
+      cursor = answer.nextCursor;
+    }
+    expect(seen.map((claim) => claim.id).toSorted((a, b) => a - b)).toEqual(owned.filter((claim) => claim.ownerId === 6).map((claim) => claim.id));
+    expect(store.list).toHaveBeenCalledWith(2, expect.objectContaining({ owner: "mine" }), 6);
+    const unassigned = pageOf(await answerClaimList("taylor@example.com", "2", { owner: "unassigned", limit: "50" }, { find, store }));
+    expect(unassigned.owner).toBe("unassigned");
+    expect(unassigned.data.every((claim) => claim.ownerId === null)).toBe(true);
+    expect(pageOf(await answerClaimList("taylor@example.com", "2", {}, { find, store })).owner).toBeNull();
+  });
+
+  it("gives an empty mine list, not an error, to a person who owns nothing", async () => {
+    const { store } = memoryStore();
+    expect(await answerClaimList("drew@example.com", "2", { owner: "mine" }, { find, store })).toEqual({ status: 200, body: { data: [], nextCursor: null, owner: "mine" } });
   });
 
   it("answers 400 to a wrong query, and reads no claims", async () => {
@@ -424,7 +489,16 @@ describe("answerDecision", () => {
 
   /** A store whose decision changed nothing, and whose claim 1 is this one. */
   const unchanged = (claim: Claim | undefined) => {
-    const store: ClaimStore = { list: vi.fn(), file: vi.fn(), decide: vi.fn(async () => undefined), find: vi.fn(async () => claim) };
+    const store: ClaimStore = {
+      list: vi.fn(),
+      file: vi.fn(),
+      decide: vi.fn(async () => undefined),
+      find: vi.fn(async () => claim),
+      owners: vi.fn(),
+      findOwner: vi.fn(),
+      take: vi.fn(),
+      assign: vi.fn(),
+    };
     return store;
   };
 
@@ -462,10 +536,28 @@ describe("answerDecision", () => {
 
 describe("createClaimStore", () => {
   const row = { ...claimOf(4, "2026-07-12"), status: "in review" };
+  /** A transaction that runs the work on the same questions, and notes whether it was kept or undone. */
+  const ends: string[] = [];
+  const transaction: Transaction = async (work) => {
+    try {
+      const result = await work(current);
+      ends.push("commit");
+      return result;
+    } catch (error) {
+      ends.push("rollback");
+      throw error;
+    }
+  };
+  let current: Query = async () => ({ rows: [] });
+  const storeOf = (query: Query) => {
+    current = query;
+    ends.length = 0;
+    return createClaimStore(query, transaction);
+  };
 
   function recording(rows: unknown[] = [row]) {
     const asked: { sql: string; values: unknown[] | undefined }[] = [];
-    const store = createClaimStore(async (sql, values) => {
+    const store = storeOf(async (sql, values) => {
       asked.push({ sql, values });
       return { rows };
     });
@@ -474,16 +566,16 @@ describe("createClaimStore", () => {
 
   it("asks for one organisation's claims, newest first, with every value as a parameter", async () => {
     const { store, asked } = recording();
-    expect(await store.list(2, { status: "in review", after: { reportedOn: "2026-07-20", id: 9, status: "in review" }, limit: 6 })).toEqual([row]);
-    expect(asked[0]?.values).toEqual([2, "in review", "2026-07-20", 9, 6]);
+    expect(await store.list(2, { status: "in review", owner: "mine", after: { reportedOn: "2026-07-20", id: 9, status: "in review", owner: "mine" }, limit: 6 }, 6)).toEqual([row]);
+    expect(asked[0]?.values).toEqual([2, "in review", "2026-07-20", 9, 6, "mine", 6]);
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1");
     expect(asked[0]?.sql).toContain("ORDER BY claims.reported_on DESC, claims.id DESC");
   });
 
   it("asks without a filter or a cursor with empty values", async () => {
     const { store, asked } = recording();
-    await store.list(2, { status: null, after: undefined, limit: 21 });
-    expect(asked[0]?.values).toEqual([2, null, null, null, 21]);
+    await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
+    expect(asked[0]?.values).toEqual([2, null, null, null, 21, null, 6]);
   });
 
   it("finds a claim only inside the organisation", async () => {
@@ -503,7 +595,7 @@ describe("createClaimStore", () => {
     expect(asked[0]?.sql).toContain("'web', people.id");
   });
 
-  it("decides one undecided claim of the organisation in one statement, by a person of the organisation", async () => {
+  it("decides one undecided claim of the organisation in one statement, by a person of the organisation, and reads nothing more when nothing changed", async () => {
     const { store, asked } = recording([]);
     expect(await store.decide(2, 4, { status: "approved", note: null }, " Riley@Example.com ", "2026-08-02")).toBeUndefined();
     expect(asked).toHaveLength(1);
@@ -511,6 +603,105 @@ describe("createClaimStore", () => {
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
     expect(asked[0]?.sql).toContain("AND people.tenant_id = $1 AND people.email = $6");
     expect(asked[0]?.sql).toContain("AND claims.filed_by IS DISTINCT FROM people.id");
+  });
+
+  it("answers a decision with the claim read again by a fresh statement", async () => {
+    const asked: string[] = [];
+    const fresh = { ...row, status: "approved", owner: "Morgan Example", ownerId: 4, assignedBy: "Jordan Example", assignedOn: "2026-08-02" };
+    const store = storeOf(async (sql) => {
+      asked.push(sql);
+      return { rows: [asked.length === 1 ? { ...row, status: "approved" } : fresh] };
+    });
+    expect(await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02")).toEqual(fresh);
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).toContain("WITH decided AS");
+    expect(asked[1]).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2");
+    expect(asked[1]).not.toContain("UPDATE");
+  });
+
+  it("decides and reads the answer in one transaction, so a failed read undoes the decision", async () => {
+    let calls = 0;
+    const store = storeOf(async (sql) => {
+      calls += 1;
+      if (calls === 2) throw new Error("the connection broke");
+      expect(sql).toContain("WITH decided AS");
+      return { rows: [{ ...row, status: "approved" }] };
+    });
+    await expect(store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02")).rejects.toThrow("the connection broke");
+    expect([calls, ends]).toEqual([2, ["rollback"]]);
+    const kept = storeOf(async () => ({ rows: [{ ...row, status: "approved" }] }));
+    await kept.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02");
+    expect(ends).toEqual(["commit"]);
+  });
+
+  it("answers the decision's own row when the fresh read finds nothing", async () => {
+    let calls = 0;
+    const store = storeOf(async () => {
+      calls += 1;
+      return { rows: calls === 1 ? [{ ...row, status: "approved" }] : [] };
+    });
+    expect(await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02")).toMatchObject({ id: 4, status: "approved" });
+  });
+
+  it("filters the list by the owner inside the organisation", async () => {
+    const { store, asked } = recording();
+    await store.list(2, { status: null, owner: "unassigned", after: undefined, limit: 21 }, 6);
+    expect(asked[0]?.sql).toContain("AND ($6::text IS NULL OR ($6::text = 'mine' AND claims.owner_id = $7::int) OR ($6::text = 'unassigned' AND claims.owner_id IS NULL))");
+  });
+
+  it("names the owner and the latest change of owner from the organisation's own people, in every read", async () => {
+    const { store, asked } = recording();
+    await store.find(2, 4);
+    await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
+    for (const { sql } of asked) {
+      expect(sql).toContain("LEFT JOIN people AS owners ON owners.tenant_id = claims.tenant_id AND owners.id = claims.owner_id");
+      expect(sql).toContain("WHERE claim_assignments.tenant_id = claims.tenant_id AND claim_assignments.claim_id = claims.id");
+      expect(sql).toContain("JOIN people AS assigners ON assigners.tenant_id = claim_assignments.tenant_id AND assigners.id = claim_assignments.assigned_by");
+      // Said as the index says it, so PostgreSQL reads the latest change from it.
+      expect(sql).toContain("ORDER BY claim_assignments.assigned_at DESC NULLS LAST, claim_assignments.id DESC NULLS LAST");
+      for (const name of ['"owner"', '"ownerId"', 'latest.assigned_by_name AS "assignedBy"', 'latest.assigned_on AS "assignedOn"']) expect(sql).toContain(name);
+    }
+  });
+
+  it("takes only a claim nobody owns, for a person of the organisation with a role that owns claims, and records it", async () => {
+    const { store, asked } = recording([]);
+    expect(await store.take(2, 4, " Taylor@Example.com ", ["handler", "adjuster"])).toBeUndefined();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.values).toEqual([2, 4, "taylor@example.com", ["handler", "adjuster"]]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.owner_id IS NULL");
+    expect(sql).toContain("AND takers.tenant_id = $1 AND takers.email = $3 AND takers.role = ANY($4::text[])");
+    expect(sql).toContain("INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)");
+    expect(sql).toContain('recorded.assigned_by_name AS "assignedBy"');
+    expect(sql).toContain("LEFT JOIN people AS owners ON owners.tenant_id = taken.tenant_id AND owners.id = taken.owner_id");
+  });
+
+  it("assigns only while the owner is the one seen, to a person of the organisation with a role that owns claims, and records it", async () => {
+    const { store, asked } = recording([]);
+    expect(await store.assign(2, 4, { ownerId: 7, currentOwnerId: null }, " Riley@Example.com ", ["handler", "adjuster"])).toBeUndefined();
+    expect(asked[0]?.values).toEqual([2, 4, 7, null, "riley@example.com", ["handler", "adjuster"]]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("AND claims.owner_id IS NOT DISTINCT FROM $4::int");
+    expect(sql).toContain("AND $3::int IS DISTINCT FROM $4::int");
+    expect(sql).toContain("AND assigners.tenant_id = $1 AND assigners.email = $5");
+    expect(sql).toContain("owners.tenant_id = $1 AND owners.id = $3::int AND owners.role = ANY($6::text[])");
+    expect(sql).toContain("INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)");
+    expect(sql).toContain("SELECT tenant_id, id, $4::int, owner_id, changed_by FROM assigned");
+  });
+
+  it("lists and finds possible owners only inside the organisation and with the roles asked for", async () => {
+    const { store, asked } = recording([{ id: 6, name: "Taylor Example", role: "handler" }]);
+    expect(await store.owners(2, ["handler", "adjuster"])).toEqual([{ id: 6, name: "Taylor Example", role: "handler" }]);
+    expect(await store.findOwner(2, 6, ["handler", "adjuster"])).toEqual({ id: 6, name: "Taylor Example", role: "handler" });
+    expect(asked.map(({ values }) => values)).toEqual([
+      [2, ["handler", "adjuster"]],
+      [2, 6, ["handler", "adjuster"]],
+    ]);
+    expect(asked[0]?.sql).toContain("WHERE tenant_id = $1 AND role = ANY($2::text[])");
+    expect(asked[0]?.sql).toContain("ORDER BY id");
+    expect(asked[1]?.sql).toContain("WHERE tenant_id = $1 AND id = $2 AND role = ANY($3::text[])");
+    expect(asked.every(({ sql }) => !sql.includes("email"))).toBe(true);
+    await expect(recording([{ id: 6, name: "Taylor Example", role: "owner" }]).store.owners(2, ["handler"])).rejects.toThrow();
   });
 
   it("names who decided, from the organisation's own people", async () => {
@@ -522,7 +713,7 @@ describe("createClaimStore", () => {
   it("names who filed, from the organisation's own people, in every answer", async () => {
     const { store, asked } = recording();
     await store.find(2, 4);
-    await store.list(2, { status: null, after: undefined, limit: 21 });
+    await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com");
     await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02");
     const [found, listed, filed, decided] = asked.map(({ sql }) => sql);

@@ -1,4 +1,4 @@
-import { filersOf, makePeople, makePolicies, makeTenants, type Size } from "./made-up-data.js";
+import { assignersOf, filersOf, makePeople, makePolicies, makeTenants, ownersOf, type Size } from "./made-up-data.js";
 
 export type Query = (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
 
@@ -22,16 +22,17 @@ export interface Counts {
   people: number;
   policies: number;
   claims: number;
+  assignments: number;
 }
 
 /** Empties the tables and fills them. All or nothing. */
 export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
-  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0 };
+  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0, assignments: 0 };
   await query("BEGIN");
   try {
-    // Not TRUNCATE, which the user of the API may not do. Documents first: they point at claims and people. Their files
-    // stay in the store, as made-up uploads nothing points at any more.
-    for (const table of ["documents", "claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
+    // Not TRUNCATE, which the user of the API may not do. Documents and changes of owner first: they point at claims and
+    // people. The files stay in the store, as made-up uploads nothing points at any more.
+    for (const table of ["documents", "claim_assignments", "claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
     await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
     const people = makePeople(tenants);
@@ -43,11 +44,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     );
     counts.people = people.length;
     for (const tenant of tenants) {
-      const { policies, claims } = makePolicies(
-        tenant,
-        size,
-        filersOf(people.filter((person) => person.tenantId === tenant.id)),
-      );
+      const own = people.filter((person) => person.tenantId === tenant.id);
+      const { policies, claims, assignments } = makePolicies(tenant, size, filersOf(own), ownersOf(own), assignersOf(own)[0]);
       await insert(
         query,
         "policies",
@@ -73,7 +71,19 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       await insert(
         query,
         "claims",
-        { id: "integer", tenant_id: "integer", policy_id: "integer", status: "text", description: "text", amount_cents: "integer", reported_on: "date", channel: "text", decided_on: "date", filed_by: "integer" },
+        {
+          id: "integer",
+          tenant_id: "integer",
+          policy_id: "integer",
+          status: "text",
+          description: "text",
+          amount_cents: "integer",
+          reported_on: "date",
+          channel: "text",
+          decided_on: "date",
+          filed_by: "integer",
+          owner_id: "integer",
+        },
         claims.map((claim) => ({
           id: claim.id,
           tenant_id: claim.tenantId,
@@ -85,13 +95,29 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           channel: claim.channel,
           decided_on: claim.decidedOn,
           filed_by: claim.filedBy,
+          owner_id: claim.ownerId,
+        })),
+      );
+      await insert(
+        query,
+        "claim_assignments",
+        { id: "integer", tenant_id: "integer", claim_id: "integer", owner_id: "integer", assigned_by: "integer", assigned_at: "timestamptz" },
+        assignments.map((assignment) => ({
+          id: assignment.id,
+          tenant_id: assignment.tenantId,
+          claim_id: assignment.claimId,
+          owner_id: assignment.ownerId,
+          assigned_by: assignment.assignedBy,
+          assigned_at: assignment.assignedAt,
         })),
       );
       counts.policies += policies.length;
       counts.claims += claims.length;
+      counts.assignments += assignments.length;
     }
     // The seed gives its own claim ids, so the next claim a person files gets the one after the highest.
     await query("SELECT setval('claims_id_seq', coalesce(max(id), 0) + 1, false) FROM claims");
+    await query("SELECT setval('claim_assignments_id_seq', coalesce(max(id), 0) + 1, false) FROM claim_assignments");
     await query("COMMIT");
   } catch (error) {
     await query("ROLLBACK");

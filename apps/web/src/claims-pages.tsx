@@ -32,10 +32,14 @@ import {
   loadClaims,
   NOTE_LIMIT,
   type Outcome,
+  OWNER_FILTERS,
+  type OwnerFilter,
+  ownerFromSearch,
   statusFromSearch,
   UNCONFIRMED_MESSAGE,
 } from "./claims";
 import { DocumentsSection } from "./documents-section";
+import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleAnswer } from "./owner-section";
 import { centsFromDollars, money } from "./money";
 import { allows, isOwnClaim } from "./permissions";
 import type { Organisation, Session } from "./session";
@@ -140,12 +144,26 @@ export function Description({ text }: { text: string }) {
 }
 
 /** The claims that are shown, with a way to the next page. Without state, so a test can draw it. */
-export function ClaimTable({ view, onLoadMore }: { view: ListView; onLoadMore: () => void }) {
+export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView; onLoadMore: () => void; onClearOwner?: () => void }) {
   if (view.kind === "loading") return <Text className="mt-4">Loading…</Text>;
   if (view.kind === "signed-out") return <SignInLink what="your claims" />;
   if (view.kind === "not-available") return <Text className="mt-4">{NOT_AVAILABLE}</Text>;
+  if (view.kind === "owner-filter-not-available") {
+    return (
+      <div className="mt-4 flex flex-col items-start gap-4">
+        <Text>{OWNER_FILTER_NOT_AVAILABLE}</Text>
+        {onClearOwner && (
+          <Button plain onClick={onClearOwner}>
+            {SHOW_EVERY_OWNER}
+          </Button>
+        )}
+      </div>
+    );
+  }
   if (view.kind === "failed") return <Text className="mt-4">The claims cannot be loaded right now.</Text>;
   if (view.claims.length === 0) return <Text className="mt-4">There are no claims here.</Text>;
+  // An older API names no owners, so the column is left out rather than shown empty.
+  const withOwner = view.claims.some((claim) => claim.ownerId !== undefined);
   return (
     <>
       <Table className="mt-4">
@@ -156,6 +174,7 @@ export function ClaimTable({ view, onLoadMore }: { view: ListView; onLoadMore: (
             <TableHeader>Holder</TableHeader>
             <TableHeader>What happened</TableHeader>
             <TableHeader>Status</TableHeader>
+            {withOwner && <TableHeader>Owner</TableHeader>}
             <TableHeader className="text-right">Amount</TableHeader>
             <TableHeader>Reported</TableHeader>
           </TableRow>
@@ -172,6 +191,7 @@ export function ClaimTable({ view, onLoadMore }: { view: ListView; onLoadMore: (
               <TableCell>
                 <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>
               </TableCell>
+              {withOwner && <TableCell>{ownerCell(claim)}</TableCell>}
               <TableCell className="text-right tabular-nums">{money(claim.amountCents)}</TableCell>
               <TableCell className="tabular-nums">{claim.reportedOn}</TableCell>
             </TableRow>
@@ -190,61 +210,111 @@ export function ClaimTable({ view, onLoadMore }: { view: ListView; onLoadMore: (
   );
 }
 
-/** The filter, and the way to file a claim once the list shows that this API has claims and the role may file. Without state. */
+export const UNASSIGNED = "Unassigned";
+export const UNKNOWN_OWNER = "Unknown";
+
+/** The owner in the list: a row from an older API, on a page mixed with newer rows, names no owner at all. */
+export const ownerCell = (claim: Pick<Claim, "owner" | "ownerId">) => (claim.ownerId === undefined ? UNKNOWN_OWNER : (claim.owner ?? UNASSIGNED));
+export const OWNER_FILTER_NOT_AVAILABLE = "Filtering by owner is not available yet.";
+export const SHOW_EVERY_OWNER = "Show claims of every owner";
+
+/** The query part of a list address, which both filters are read from. */
+export const searchOf = (address: string) => (address.includes("?") ? address.slice(address.indexOf("?")) : "");
+
+/**
+ * The filters, and the way to file a claim once the list shows that this API has claims and the role may file. "Mine"
+ * is offered only to a role that can own claims. Without state.
+ */
 export function ClaimListTools({
   status,
+  owner,
   view,
   canFile,
+  canOwn,
   onStatus,
+  onOwner,
 }: {
   status: ClaimStatus | undefined;
+  owner: OwnerFilter | undefined;
   view: ListView;
   canFile: boolean;
+  canOwn: boolean;
   onStatus: (value: string) => void;
+  onOwner: (value: string) => void;
 }) {
   return (
-    <div className="mt-6 flex items-end justify-between gap-4">
-      <Field className="w-48">
-        <Label>Status</Label>
-        <Select name="status" value={status ?? ""} onChange={(event) => onStatus(event.target.value)}>
-          <option value="">Every status</option>
-          {CLAIM_STATUSES.map((item) => (
-            <option key={item} value={item}>
-              {item}
-            </option>
-          ))}
-        </Select>
-      </Field>
+    <div className="mt-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-4 sm:flex-row">
+        <Field className="w-full sm:w-48">
+          <Label>Status</Label>
+          <Select name="status" value={status ?? ""} onChange={(event) => onStatus(event.target.value)}>
+            <option value="">Every status</option>
+            {CLAIM_STATUSES.map((item) => (
+              <option key={item} value={item}>
+                {item}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field className="w-full sm:w-48">
+          <Label>Owner</Label>
+          <Select name="owner" value={owner ?? ""} onChange={(event) => onOwner(event.target.value)}>
+            <option value="">Anyone</option>
+            {canOwn && <option value="mine">Mine</option>}
+            <option value="unassigned">{UNASSIGNED}</option>
+          </Select>
+        </Field>
+      </div>
       {view.kind === "shown" && canFile && <Button href="/claims/new">File a claim</Button>}
     </div>
   );
 }
 
-/** The list of the organisation's claims. The status filter is kept in the address. */
+/**
+ * The owner filter that is sent: "mine" only for a role that can own claims, else none. The filter asked for still
+ * goes to the pager, so an API that does not know owners at all is told apart from a role that may not own.
+ */
+export const ownerFilterFor = (owner: OwnerFilter | undefined, canOwn: boolean): OwnerFilter | undefined => (owner === "mine" && !canOwn ? undefined : owner);
+
+/** The list of the organisation's claims. Both filters are kept in the address. */
 /** `confirmedBy` changes each time the session confirms the same person again, as after coming back to the page. */
 function ClaimList({ organisation, confirmedBy }: { organisation: Organisation; confirmedBy: Session }) {
-  const [status, setStatus] = useState<ClaimStatus | undefined>(() => statusFromSearch(window.location.search));
-  const key = `${organisation.id} ${status ?? ""}`;
+  // Both filters are read from the address, so what it says and what is shown never part.
+  const [search, setSearch] = useState(() => window.location.search);
+  const status = statusFromSearch(search);
+  const ownerChoice = ownerFromSearch(search);
+  const canOwn = allows(confirmedBy, "claims.own");
+  const owner = ownerFilterFor(ownerChoice, canOwn);
+  const key = `${organisation.id} ${status ?? ""} ${ownerChoice ?? ""}`;
   const [state, setState] = useState<ListState>();
   const [pager] = useState(() => createClaimPager((query, signal) => loadClaims(organisation.id, query, signal), setState));
   // Only what belongs to this organisation and filter counts, so a late answer for another never shows.
   const view: ListView = state?.key === key ? state.view : { kind: "loading" };
 
   useEffect(() => {
-    pager.start(key, status);
-  }, [pager, key, status, confirmedBy]);
+    pager.start(key, { status, owner, asked: ownerChoice });
+  }, [pager, key, status, owner, ownerChoice, confirmedBy]);
   useEffect(() => () => pager.stop(), [pager]);
 
-  const changeStatus = (value: string) => {
-    const next = CLAIM_STATUSES.find((item) => item === value);
-    window.history.replaceState(null, "", claimsAddress(next));
-    setStatus(next);
+  const go = (address: string) => {
+    window.history.replaceState(null, "", address);
+    setSearch(searchOf(address));
   };
+  const changeStatus = (value: string) => go(claimsAddress(CLAIM_STATUSES.find((item) => item === value), ownerChoice));
+  const changeOwner = (value: string) => go(claimsAddress(status, OWNER_FILTERS.find((item) => item === value)));
 
   return (
     <>
-      <ClaimListTools status={status} view={view} canFile={allows(confirmedBy, "claims.file")} onStatus={changeStatus} />
-      <ClaimTable view={view} onLoadMore={() => pager.more()} />
+      <ClaimListTools
+        status={status}
+        owner={owner}
+        view={view}
+        canFile={allows(confirmedBy, "claims.file")}
+        canOwn={canOwn}
+        onStatus={changeStatus}
+        onOwner={changeOwner}
+      />
+      <ClaimTable view={view} onLoadMore={() => pager.more()} onClearOwner={() => go(claimsAddress(status))} />
     </>
   );
 }
@@ -438,6 +508,11 @@ export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "
     ["Reported through", claim.channel],
     // An older API names no filer, so the row is left out rather than guessed.
     ...(claim.filedBy === undefined ? [] : [["Filed by", claim.filedBy ?? NOT_RECORDED] satisfies [string, ReactNode]]),
+    // An older API names no owner, so both rows are left out.
+    ...(claim.ownerId === undefined ? [] : [["Owner", claim.owner ?? UNASSIGNED] satisfies [string, ReactNode]]),
+    ...(claim.ownerId === undefined || claim.assignedBy === undefined || claim.assignedBy === null
+      ? []
+      : [["Owner changed", `${claim.assignedBy} on ${claim.assignedOn ?? NOT_RECORDED}`] satisfies [string, ReactNode]]),
     // The status says whether it was decided; an old decision may have no day.
     ["Decided", isUndecided(claim) ? "Not yet" : (claim.decidedOn ?? NOT_RECORDED)],
   ];
@@ -462,13 +537,16 @@ export const NOT_RECORDED = "Not recorded";
 type DecisionFormProps = {
   note: string;
   sending: DecisionAction | undefined;
+  /** Another change of the claim is on its way, so no decision may start. */
+  busy?: boolean;
   error: string | undefined;
   onNote: (note: string) => void;
   onDecide: (action: DecisionAction) => void;
 };
 
 /** The note and the two buttons, without state, so a test can draw it. */
-export function DecisionForm({ note, sending, error, onNote, onDecide }: DecisionFormProps) {
+export function DecisionForm({ note, sending, busy = false, error, onNote, onDecide }: DecisionFormProps) {
+  const locked = sending !== undefined || busy;
   return (
     <div className="mt-6 max-w-xl">
       <Field disabled={sending !== undefined}>
@@ -479,10 +557,10 @@ export function DecisionForm({ note, sending, error, onNote, onDecide }: Decisio
         {error && <ErrorMessage>{error}</ErrorMessage>}
       </Field>
       <div className="mt-6 flex gap-4">
-        <Button color="green" disabled={sending !== undefined} onClick={() => onDecide("approve")}>
+        <Button color="green" disabled={locked} onClick={() => onDecide("approve")}>
           {sending === "approve" ? "Approving…" : "Approve"}
         </Button>
-        <Button color="red" disabled={sending !== undefined} onClick={() => onDecide("reject")}>
+        <Button color="red" disabled={locked} onClick={() => onDecide("reject")}>
           {sending === "reject" ? "Rejecting…" : "Reject"}
         </Button>
       </div>
@@ -543,7 +621,7 @@ export function DecisionArea({ claim, result, canDecide, ownClaim, ...form }: { 
 /**
  * What is left of a decision's result once the claim was loaded again. On a claim that is still undecided, a passing
  * failure, such as a session that ended or an answer that never came, no longer holds, so the buttons come back; the
- * draft note is kept by the section. On a decided claim the result stays, such as the notice that someone came first.
+ * draft note is kept by the page. On a decided claim the result stays, such as the notice that someone came first.
  */
 export function resultAfterLoad(
   result: DecisionResult | undefined,
@@ -576,17 +654,30 @@ type DecisionSectionProps = {
   claim: Claim;
   /** The load generation at which the claim shown started loading. */
   loadedAt: number;
-  /**
-   * Called when an attempt starts and again when its answer comes. Each call makes every load on its way stale and
-   * gives the new generation, so only a load started after the answer can clear what the answer said.
-   */
+  /** Called when an attempt starts: makes every load on its way stale and gives the attempt's generation. */
   onAttempt: () => number;
-  onDecided: (claim: Claim) => void;
+  /**
+   * Called for every answer, whatever it is: makes every load on its way stale, says whether nothing changed the
+   * screen since the attempt, and gives the new generation, so only a load started after the answer can clear it.
+   */
+  onAnswered: (attemptAt: number) => Answered;
+  /** The API confirmed a change and gave back the claim. */
+  onChanged: (claim: Claim, answered: Answered) => void;
   onReload: () => void;
+  /** Someone changed the claim first, answered at this generation: hold every change until a later load arrives. */
+  onConflict?: ((answeredAt: number) => void) | undefined;
+  /**
+   * The draft note, kept by the page above the sections, so it stays when they are gone for a while, as when the claim
+   * loaded again after a conflict failed, and comes back with them.
+   */
+  note: string;
+  onNote: (note: string) => void;
+  /** Something on the page is sending, so no other change may start. */
+  busy: boolean;
+  onBusy: (busy: boolean) => void;
 } & DecisionAccess;
 
-function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided, onReload, canDecide, ownClaim }: DecisionSectionProps) {
-  const [note, setNote] = useState("");
+function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onAnswered, onChanged, onReload, onConflict, note, onNote, busy, onBusy, canDecide, ownClaim }: DecisionSectionProps) {
   const [sending, setSending] = useState<DecisionAction>();
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<DecisionResult>();
@@ -599,41 +690,79 @@ function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided
   }
 
   const onDecide = (action: DecisionAction) => {
+    if (busy) return;
     const problem = checkNote(note);
     setError(problem);
     if (problem !== undefined) return;
     setSending(action);
     setResult(undefined);
-    setAttemptAt(onAttempt());
+    const at = onAttempt();
+    setAttemptAt(at);
+    onBusy(true);
     void decideClaim(organisationId, claim.id, action, note).then((answer) => {
-      setAttemptAt(onAttempt());
+      const answered = onAnswered(at);
+      setAttemptAt(answered.at);
       setSending(undefined);
       setResult(answer);
-      if (answer.kind === "decided") onDecided(answer.claim);
-      if (answer.kind === "already-decided") onReload();
+      settleAnswer(answer.kind === "already-decided", answered, { onBusy, onConflict, onReload });
+      if (answer.kind === "decided") onChanged(answer.claim, answered);
     });
   };
 
-  return <DecisionArea claim={claim} result={result} canDecide={canDecide} ownClaim={ownClaim} note={note} sending={sending} error={error} onNote={(next) => {
-        setNote(next);
+  return <DecisionArea claim={claim} result={result} canDecide={canDecide} ownClaim={ownClaim} note={note} sending={sending} busy={busy} error={error} onNote={(next) => {
+        onNote(next);
         setError((shown) => noteErrorAfterEdit(shown, next));
       }}
       onDecide={onDecide}
     />;
 }
 
-type SectionsProps = DecisionSectionProps & { pending: boolean; canUpload: boolean };
+type StackProps = DecisionSectionProps & {
+  /** Loaded again, and not arrived yet, with why. */
+  reloading?: Reloading | undefined;
+  pending: boolean;
+  canUpload: boolean;
+  canOwn: boolean;
+  canAssign: boolean;
+  personId: number | null | undefined;
+};
 
-/** The decision and the documents of one claim. The page keys this once per claim, so neither section has a key of its own. */
-export function ClaimSections({ pending, canUpload, ...decision }: SectionsProps) {
+/** The owner, the decision and the documents of one claim, drawn with the page's sending state. Without state. */
+export function SectionStack({ pending, canUpload, canOwn, canAssign, personId, reloading, ...decision }: StackProps) {
   const { organisationId, claim } = decision;
+  const { canDecide: _canDecide, ownClaim: _ownClaim, ...changes } = decision;
   return (
     <>
+      <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} />
     </>
   );
 }
+
+/**
+ * The sections of one claim. The page keys this once per claim, so no section has a key of its own. One change at a
+ * time: while a take, an assignment or a decision is on its way, none of the others can start. After someone changed
+ * the owner or decided first, none can start until the claim loaded again arrives.
+ */
+export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloading" | "onConflict">) {
+  const [busy, setBusy] = useState(false);
+  const [waitingFor, setWaitingFor] = useState<{ at: number; reloading: Reloading }>();
+  const reloading = sectionsReloading(waitingFor?.at, props.loadedAt) ? waitingFor?.reloading : undefined;
+  const onChanged = (claim: Claim, answered: Answered) => {
+    const held = heldAfterChange(answered);
+    if (held !== undefined) setWaitingFor({ at: held, reloading: "after-change" });
+    props.onChanged(claim, answered);
+  };
+  const onConflict = (at: number) => setWaitingFor({ at, reloading: "after-conflict" });
+  return <SectionStack {...props} busy={busy || reloading !== undefined} reloading={reloading} onBusy={setBusy} onConflict={onConflict} onChanged={onChanged} />;
+}
+
+/**
+ * A change the API confirmed while something newer changed the screen, as a session check that loaded the claim again:
+ * the page loads the claim once more, and every change waits for that, from the answer's generation, as after a 409.
+ */
+export const heldAfterChange = ({ at, current }: Answered): number | undefined => (current ? undefined : at);
 
 /** The claim shown, with the organisation and claim it belongs to. */
 export type ShownClaim = { key: string; outcome: Outcome<Claim>; /** The load generation it started at. */ startedAt?: number };
@@ -649,15 +778,17 @@ export function afterLoad(shown: ShownClaim | undefined, key: string, loaded: Ou
 }
 
 /**
- * The loads of one claim page. A decision attempt, and a decision the API confirmed, make every load still on its way
- * stale, since it may have been read before the decision. A load asked for after someone decided first must not keep
- * the old claim.
+ * The loads of one claim page. The generation counts the newest thing that can change the screen: every load, every
+ * attempt to change the claim and every answer to one. So a load still on its way when an attempt starts or an answer
+ * comes is stale, and an answer is shown only when nothing else happened since its attempt. A load asked for after
+ * someone changed the claim first must not keep the old claim.
  */
 export function createClaimLoads() {
   let generation = 0;
   let afterConflict = false;
   return {
     begin() {
+      generation += 1;
       const started = generation;
       return { started, isCurrent: () => started === generation, keepOnFailure: !afterConflict };
     },
@@ -665,15 +796,19 @@ export function createClaimLoads() {
     settled(): void {
       afterConflict = false;
     },
-    /** An attempt to decide starts, or its answer came: the new generation. */
+    /** An attempt to change the claim starts: the new generation. */
     attempt(): number {
       generation += 1;
       return generation;
     },
-    /** The API confirmed a decision: the generation of the claim it gave back. */
-    decided(): number {
+    /**
+     * The answer to an attempt came, whatever it is: whether nothing changed the screen since the attempt, and the new
+     * generation, at which a claim it gave back counts as loaded.
+     */
+    answered(attemptGeneration: number): Answered {
+      const current = generation === attemptGeneration;
       generation += 1;
-      return generation;
+      return { at: generation, current };
     },
     conflict(): void {
       afterConflict = true;
@@ -684,10 +819,17 @@ export function createClaimLoads() {
 /** The key of a claim's sections: the same for every load of one claim, so its draft note stays across them. */
 export const sectionsKey = (organisationId: number, claimId: number) => `${organisationId} ${claimId}`;
 
+/** A draft decision note, with the key of the claim it was written for. */
+export type DraftNote = { key: string; note: string };
+
+/** The draft note of this claim: only one written for it, so a note never moves to another claim. */
+export const noteFor = (draft: DraftNote | undefined, key: string) => (draft?.key === key ? draft.note : "");
+
 /** `confirmedBy` changes each time the session confirms the same person again; the claim is then loaded again. */
 function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation: Organisation; id: number | undefined; pending: boolean; confirmedBy: Session }) {
   const key = `${organisation.id} ${id ?? ""}`;
   const [shown, setShown] = useState<ShownClaim>();
+  const [draft, setDraft] = useState<DraftNote>();
   // Counts the times the claim is asked for again, as after someone else decided it first, or a "Try again".
   const [reloads, setReloads] = useState(0);
   const [loads] = useState(createClaimLoads);
@@ -714,6 +856,8 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
         // One key for both sections, so another claim starts them afresh.
         <ClaimSections
           key={sectionsKey(organisation.id, outcome.value.id)}
+          note={noteFor(draft, sectionsKey(organisation.id, outcome.value.id))}
+          onNote={(note) => setDraft({ key: sectionsKey(organisation.id, outcome.value.id), note })}
           organisationId={organisation.id}
           claim={outcome.value}
           loadedAt={shown?.startedAt ?? 0}
@@ -721,10 +865,16 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           canDecide={allows(confirmedBy, "claims.decide")}
           ownClaim={isOwnClaim(confirmedBy, outcome.value)}
           canUpload={allows(confirmedBy, "documents.upload")}
+          canOwn={allows(confirmedBy, "claims.own")}
+          canAssign={allows(confirmedBy, "claims.assign")}
+          personId={confirmedBy.kind === "signed-in" ? confirmedBy.personId : undefined}
           onAttempt={() => loads.attempt()}
-          onDecided={(claim) => {
-            const generation = loads.decided();
-            setShown({ key, outcome: { kind: "loaded", value: claim }, startedAt: generation });
+          onAnswered={(attemptAt) => loads.answered(attemptAt)}
+          onChanged={(claim, { at, current }) => {
+            if (current) return setShown({ key, outcome: { kind: "loaded", value: claim }, startedAt: at });
+            // Something else changed the screen meanwhile, so this answer may be older than what is shown.
+            loads.conflict();
+            reload();
           }}
           onReload={() => {
             loads.conflict();

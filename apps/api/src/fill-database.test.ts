@@ -13,12 +13,20 @@ function fakeDatabase(failAt?: string) {
 
 test("fills the tables in one go and counts the rows", async () => {
   const { done, query } = fakeDatabase();
-  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 8, policies: 60, claims: 20 });
+  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 8, policies: 60, claims: 20, assignments: 18 });
   expect(done[0]).toBe("BEGIN");
-  expect(done.slice(1, 6)).toEqual(["DELETE FROM documents", "DELETE FROM claims", "DELETE FROM policies", "DELETE FROM people", "DELETE FROM tenants"]);
-  expect(done.slice(-2)).toEqual(["SELECT setval('claims_id_seq', coalesce(max(id),", "COMMIT"]);
+  expect(done.slice(1, 7)).toEqual([
+    "DELETE FROM documents",
+    "DELETE FROM claim_assignments",
+    "DELETE FROM claims",
+    "DELETE FROM policies",
+    "DELETE FROM people",
+    "DELETE FROM tenants",
+  ]);
+  expect(done.slice(-3)).toEqual(["SELECT setval('claims_id_seq', coalesce(max(id),", "SELECT setval('claim_assignments_id_seq', coalesce(max(id),", "COMMIT"]);
   const inserts = done.filter((sql) => sql.startsWith("INSERT"));
-  expect(new Set(inserts)).toEqual(new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims"]));
+  expect(new Set(inserts)).toEqual(new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims", "INSERT INTO claim_assignments"]));
+  expect(inserts.lastIndexOf("INSERT INTO claim_assignments")).toBeGreaterThan(inserts.indexOf("INSERT INTO claims"));
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
 });
 
@@ -78,4 +86,27 @@ test("seeded people carry their roles", async () => {
   expect(peopleInserts[0]?.sql).toMatch(/INSERT INTO people \([^)]*role[^)]*\)/);
   expect(peopleInserts[0]?.sql).toContain("role text");
   expect((peopleInserts[0]?.rows as { role: unknown }[]).map(({ role }) => role)).toEqual(["manager", "manager", "handler", "adjuster", "admin", "handler", "adjuster", "admin"]);
+});
+
+test("seeded claims name their owner, and each owned claim has its change of owner", async () => {
+  const claims: { owner_id: unknown; id: unknown }[] = [];
+  const changes: { sql: string; rows: { claim_id: unknown; owner_id: unknown; assigned_by: unknown; assigned_at: unknown }[] }[] = [];
+  const query: Query = async (sql, values) => {
+    if (sql.startsWith("INSERT INTO claims")) {
+      expect(sql).toMatch(/INSERT INTO claims \([^)]*owner_id[^)]*\)/);
+      claims.push(...JSON.parse(String(values?.[0])));
+    }
+    if (sql.startsWith("INSERT INTO claim_assignments")) changes.push({ sql, rows: JSON.parse(String(values?.[0])) });
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 });
+  expect(changes).toHaveLength(2);
+  expect(changes[0]?.sql).toContain("assigned_at timestamptz");
+  expect(changes[0]?.sql).not.toContain("previous_owner_id");
+  const rows = changes.flatMap(({ rows }) => rows);
+  const ownedClaims = claims.filter(({ owner_id }) => owner_id !== null);
+  expect(rows.map(({ claim_id, owner_id }) => [claim_id, owner_id])).toEqual(ownedClaims.map(({ id, owner_id }) => [id, owner_id]));
+  // Avery (3) and Morgan (4) own claims in the first company, Taylor (6) and Casey (7) in the second; their managers assign.
+  expect(new Set(ownedClaims.map(({ owner_id }) => owner_id))).toEqual(new Set([3, 4, 6, 7]));
+  expect(new Set(rows.map(({ assigned_by }) => assigned_by))).toEqual(new Set([1, 2]));
 });

@@ -7,6 +7,16 @@ import {
   noteErrorAfterEdit,
   createClaimLoads,
   ClaimSections,
+  SectionStack,
+  ownerFilterFor,
+  OWNER_FILTER_NOT_AVAILABLE,
+  UNASSIGNED,
+  UNKNOWN_OWNER,
+  type DraftNote,
+  noteFor,
+  heldAfterChange,
+  searchOf,
+  SHOW_EVERY_OWNER,
   ClaimDetails,
   ClaimForm,
   ClaimListTools,
@@ -29,8 +39,10 @@ import {
   OWN_CLAIM,
   readForm,
 } from "./claims-pages";
+import { OwnerArea, RELOADING_CLAIM, sectionsReloading, settleAnswer } from "./owner-section";
 import {
   ALREADY_DECIDED,
+  claimsAddress,
   type Claim,
   DECISION_UNCONFIRMED,
   type DecisionResult,
@@ -38,6 +50,8 @@ import {
   firstPage,
   type ListView,
   loadClaims,
+  ownerFromSearch,
+  statusFromSearch,
   type Outcome,
   UNCONFIRMED_MESSAGE,
 } from "./claims";
@@ -281,7 +295,7 @@ describe("an API that names the organisation but has no claims yet", () => {
   it("offers no filing on the list, and no form at /claims/new", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("Cannot GET", { status: 404 })));
     const outcome = await loadClaims(PUDDLE.id, { limit: 1 }, new AbortController().signal);
-    const tools = renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} canFile onStatus={() => undefined} />);
+    const tools = renderToStaticMarkup(<ClaimListTools status={undefined} owner={undefined} view={firstPage(outcome)} canFile canOwn onStatus={() => undefined} onOwner={() => undefined} />);
     expect(tools).not.toContain("File a claim");
     expect(filingAccess(outcome)).toEqual({ kind: "message", text: "Claims are not available yet." });
   });
@@ -289,7 +303,7 @@ describe("an API that names the organisation but has no claims yet", () => {
   it("offers both once the list has answered", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [], nextCursor: null })));
     const outcome = await loadClaims(PUDDLE.id, { limit: 1 }, new AbortController().signal);
-    expect(renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} canFile onStatus={() => undefined} />)).toContain("File a claim");
+    expect(renderToStaticMarkup(<ClaimListTools status={undefined} owner={undefined} view={firstPage(outcome)} canFile canOwn onStatus={() => undefined} onOwner={() => undefined} />)).toContain("File a claim");
     expect(filingAccess(outcome)).toEqual({ kind: "form" });
   });
 
@@ -486,24 +500,39 @@ describe("the decision on a claim", () => {
     expect(decisionMessage(undefined)).toBeUndefined();
   });
 
-  it("draws the decision and the documents as two sections without keys of their own, so they never share one", () => {
+  it("draws the owner, the decision and the documents as three sections without keys of their own, so they never share one", () => {
     const props = {
       organisationId: 2,
-      claim: OPEN,
+      claim: { ...OPEN, ownerId: null, owner: null },
       loadedAt: 0,
       pending: false,
       canDecide: true,
       ownClaim: false,
       canUpload: true,
+      canOwn: true,
+      canAssign: false,
+      personId: 6,
       onAttempt: () => 1,
-      onDecided: () => undefined,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
       onReload: () => undefined,
+      note: "",
+      onNote: () => undefined,
     };
-    const sections = ClaimSections(props);
+    const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
-    for (const text of ["Decision", "Approve", "Documents"]) expect(html).toContain(text);
+    for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents"]) expect(html).toContain(text);
+    expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
+  });
+
+  it("disables the decision while another change of the claim is on its way", () => {
+    const html = renderToStaticMarkup(
+      <DecisionArea canDecide ownClaim={false} claim={OPEN} result={undefined} note="" sending={undefined} busy error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+    );
+    expect(html.match(/<button[^>]*disabled=""/g)).toHaveLength(2);
+    expect(html).not.toContain("Approving…");
   });
 
   it("names a note that is too long instead of cutting it, counted without the spaces around it as the API does", () => {
@@ -571,8 +600,9 @@ describe("the decision on a claim", () => {
             if (load.isCurrent()) shown = afterLoad(shown, key, outcome, load.keepOnFailure);
           },
           decide: (claim: Claim) => {
-            loads.decided();
-            shown = { key, outcome: { kind: "loaded", value: claim } };
+            const attemptAt = loads.attempt();
+            const answered = loads.answered(attemptAt);
+            if (answered.current) shown = { key, outcome: { kind: "loaded", value: claim } };
           },
           shown: () => shown,
         };
@@ -650,7 +680,15 @@ describe("what the role allows on the claim pages", () => {
   const admin: Session = { ...base, name: "Drew Example", email: "drew@example.com", role: "admin", permissions: ["claims.view"], personId: 8 };
   const shown = firstPage({ kind: "loaded", value: { data: [], nextCursor: null } });
   const tools = (session: Session) =>
-    renderToStaticMarkup(<ClaimListTools status={undefined} view={shown} canFile={allows(session, "claims.file")} onStatus={() => undefined} />);
+    renderToStaticMarkup(<ClaimListTools
+        status={undefined}
+        owner={undefined}
+        view={shown}
+        canFile={allows(session, "claims.file")}
+        canOwn={allows(session, "claims.own")}
+        onStatus={() => undefined}
+        onOwner={() => undefined}
+      />);
   const decision = (session: Session, claim: Claim = OPEN, result?: DecisionResult) =>
     renderToStaticMarkup(
       <DecisionArea
@@ -733,5 +771,198 @@ describe("what the role allows on the claim pages", () => {
     const held = holdThroughRecheck(undefined, manager);
     expect(holdThroughRecheck(held, adjuster)?.owner).not.toBe(held?.owner);
     expect(holdThroughRecheck(held, { ...manager, organisation: { id: 1, name: "Umbrella & Sons" } })?.owner).not.toBe(held?.owner);
+  });
+});
+
+describe("the owner of a claim on the pages", () => {
+  const OWNED: Claim = { ...CLAIM, status: "open", decidedOn: null, owner: "Avery Made-up", ownerId: 3, assignedBy: "Jordan Made-up", assignedOn: "2026-12-20" };
+  const table = (claims: Claim[]) => renderToStaticMarkup(<ClaimTable view={{ kind: "shown", claims, nextCursor: null, more: "idle" }} onLoadMore={() => undefined} />);
+
+  it("shows the owner column with the name or unassigned, and leaves it out for an older API", () => {
+    const html = table([OWNED, { ...OWNED, id: 8, owner: null, ownerId: null }]);
+    for (const text of ["<th", "Owner", "Avery Made-up", UNASSIGNED]) expect(html).toContain(text);
+    expect(html.indexOf("Status")).toBeLessThan(html.indexOf(">Owner<"));
+    expect(table([CLAIM])).not.toContain(">Owner<");
+  });
+
+  it("shows unknown, not unassigned, for a row of an older API on a page mixed with newer rows", () => {
+    const html = table([OWNED, { ...OWNED, id: 8, owner: null, ownerId: null }, CLAIM]);
+    const cells = [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].slice(1).map((row) => [UNKNOWN_OWNER, UNASSIGNED, "Avery Made-up"].find((text) => row[1]?.includes(`>${text}<`)));
+    expect(cells).toEqual(["Avery Made-up", UNASSIGNED, UNKNOWN_OWNER]);
+  });
+
+  it("stacks the filters and the filing button on a narrow screen and puts them in a row from the sm breakpoint", () => {
+    const html = renderToStaticMarkup(
+      <ClaimListTools status={undefined} owner={undefined} view={{ kind: "loading" }} canFile canOwn onStatus={() => undefined} onOwner={() => undefined} />,
+    );
+    expect(html).toMatch(/^<div class="[^"]*\bflex-col\b[^"]*\bsm:flex-row\b[^"]*"><div class="[^"]*\bflex-col\b[^"]*\bsm:flex-row\b/);
+    expect(html.match(/w-full sm:w-48/g)).toHaveLength(2);
+    expect(html).not.toMatch(/class="w-48/);
+  });
+
+  it("locks every change of the claim and says the claim is loading while it is loaded again after someone changed the owner", () => {
+    const base = {
+      organisationId: 2,
+      claim: { ...OWNED, ownerId: null, owner: null, decidedBy: null, decisionNote: null },
+      loadedAt: 4,
+      pending: false,
+      canDecide: true,
+      ownClaim: false,
+      canUpload: true,
+      canOwn: true,
+      canAssign: false,
+      personId: 6,
+      onAttempt: () => 1,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
+      onReload: () => undefined,
+      onBusy: () => undefined,
+      note: "Made-up draft note",
+      onNote: () => undefined,
+    };
+    const waiting = renderToStaticMarkup(<SectionStack {...base} busy reloading="after-conflict" />);
+    expect(waiting).toContain(RELOADING_CLAIM);
+    expect(waiting.match(/<button[^>]*disabled=""/g)).toHaveLength(3);
+    // The draft note comes from the page, so it is there again whenever the sections are.
+    expect(waiting).toContain("Made-up draft note</textarea>");
+    const free = renderToStaticMarkup(<SectionStack {...base} busy={false} reloading={undefined} />);
+    expect([free.includes(RELOADING_CLAIM), /<button[^>]*disabled=""/.test(free)]).toEqual([false, false]);
+  });
+
+  it("after someone decided first, keeps the owner actions locked until the claim loaded again arrives", () => {
+    const loads = createClaimLoads();
+    const shownAt = loads.begin().started;
+    const attempt = loads.attempt();
+    let waitingFor: number | undefined;
+    let reloadAt = shownAt;
+    settleAnswer(true, loads.answered(attempt), {
+      onBusy: () => undefined,
+      onConflict: (at) => {
+        waitingFor = at;
+      },
+      onReload: () => {
+        loads.conflict();
+        reloadAt = loads.begin().started;
+      },
+    });
+    const draw = (loadedAt: number) => {
+      const reloading = sectionsReloading(waitingFor, loadedAt);
+      return renderToStaticMarkup(
+        <OwnerArea claim={{ ...OWNED, ownerId: null, owner: null }} canOwn canAssign={false} owners={undefined} draft={{ seenOwnerId: null, chosen: null }} sending={false} busy={reloading} reloading={reloading ? "after-conflict" : undefined} result={undefined} onTake={() => undefined} onChoose={() => undefined} onSave={() => undefined} />,
+      );
+    };
+    expect(draw(shownAt)).toMatch(/<button[^>]*disabled=""[^>]*>.*Take this claim/);
+    expect(draw(shownAt)).toContain(RELOADING_CLAIM);
+    expect(draw(reloadAt)).not.toMatch(/disabled=""/);
+    expect(draw(reloadAt)).not.toContain(RELOADING_CLAIM);
+  });
+
+  it("after a confirmed change that a newer load overtook, keeps every change locked until a claim loaded after the answer arrives", () => {
+    const loads = createClaimLoads();
+    loads.begin();
+    const attempt = loads.attempt();
+    // A session check loads the claim again while the change is on its way.
+    const recheckAt = loads.begin().started;
+    const answered = loads.answered(attempt);
+    expect(answered.current).toBe(false);
+    const held = heldAfterChange(answered);
+    expect(sectionsReloading(held, recheckAt)).toBe(true);
+    loads.conflict();
+    expect(sectionsReloading(held, loads.begin().started)).toBe(false);
+    expect(heldAfterChange({ at: 9, current: true })).toBeUndefined();
+  });
+
+  it("keeps a draft note for its claim alone, above the sections, so a failed reload and a retry do not lose it", () => {
+    const draft: DraftNote = { key: sectionsKey(2, 7), note: "Made-up draft" };
+    expect(noteFor(draft, sectionsKey(2, 7))).toBe("Made-up draft");
+    expect([noteFor(draft, sectionsKey(2, 8)), noteFor(draft, sectionsKey(3, 7)), noteFor(undefined, sectionsKey(2, 7))]).toEqual(["", "", ""]);
+  });
+
+  it("offers to clear the owner filter when it is not available", () => {
+    const view: ListView = { kind: "owner-filter-not-available" };
+    expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} onClearOwner={() => undefined} />)).toMatch(new RegExp(`<button[^>]*>.*${SHOW_EVERY_OWNER}</button>`));
+    expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} />)).not.toContain(SHOW_EVERY_OWNER);
+  });
+
+  it("reads both filters back from the address it writes, so dropping one drops it everywhere", () => {
+    const read = (address: string) => [statusFromSearch(searchOf(address)), ownerFromSearch(searchOf(address))];
+    expect(read(claimsAddress("open", "mine"))).toEqual(["open", "mine"]);
+    expect(read(claimsAddress("open"))).toEqual(["open", undefined]);
+    expect(read(claimsAddress(undefined))).toEqual([undefined, undefined]);
+    expect(searchOf("/claims")).toBe("");
+  });
+
+  it("says filtering by owner is not available when the API did not apply it", () => {
+    expect(renderToStaticMarkup(<ClaimTable view={{ kind: "owner-filter-not-available" }} onLoadMore={() => undefined} />)).toContain(OWNER_FILTER_NOT_AVAILABLE);
+  });
+
+  it("offers Mine only to a role that can own claims, and reads it as no filter for anyone else", () => {
+    const tools = (canOwn: boolean) =>
+      renderToStaticMarkup(
+        <ClaimListTools status={undefined} owner={undefined} view={{ kind: "loading" }} canFile={false} canOwn={canOwn} onStatus={() => undefined} onOwner={() => undefined} />,
+      );
+    expect(tools(true)).toContain('value="mine"');
+    expect(tools(false)).not.toContain('value="mine"');
+    for (const html of [tools(true), tools(false)]) for (const text of ["Anyone", 'value="unassigned"']) expect(html).toContain(text);
+    expect(ownerFilterFor("mine", false)).toBeUndefined();
+    expect(ownerFilterFor("mine", true)).toBe("mine");
+    expect(ownerFilterFor("unassigned", false)).toBe("unassigned");
+  });
+
+  it("shows the owner after who filed it, and who changed it on which day only when someone did", () => {
+    const html = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...OWNED, filedBy: "Taylor Made-up" } }} />);
+    expect(html.indexOf("Filed by")).toBeLessThan(html.indexOf(">Owner<"));
+    for (const text of ["Avery Made-up", "Owner changed", "Jordan Made-up on 2026-12-20"]) expect(html).toContain(text);
+    const never = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...OWNED, owner: null, ownerId: null, assignedBy: null, assignedOn: null } }} />);
+    expect([never.includes(UNASSIGNED), never.includes("Owner changed")]).toEqual([true, false]);
+    const older = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: CLAIM }} />);
+    expect([older.includes(">Owner<"), older.includes("Owner changed")]).toEqual([false, false]);
+  });
+});
+
+describe("the loads of a claim page with changes of owner", () => {
+  it("moves the generation on with every load", () => {
+    const loads = createClaimLoads();
+    const first = loads.begin();
+    const second = loads.begin();
+    expect(second.started).toBeGreaterThan(first.started);
+    expect([first.isCurrent(), second.isCurrent()]).toEqual([false, true]);
+  });
+
+  it("drops an assignment's answer when a load started while it ran, so the page loads the claim again", () => {
+    const loads = createClaimLoads();
+    const attemptAt = loads.attempt();
+    const during = loads.begin();
+    const answered = loads.answered(attemptAt);
+    expect(answered.current).toBe(false);
+    expect(during.isCurrent()).toBe(false);
+  });
+
+  it("keeps an assignment's answer when nothing happened meanwhile, and the load from before it is stale", () => {
+    const loads = createClaimLoads();
+    const before = loads.begin();
+    const attemptAt = loads.attempt();
+    const answered = loads.answered(attemptAt);
+    expect(answered).toEqual({ at: attemptAt + 1, current: true });
+    expect(before.isCurrent()).toBe(false);
+  });
+
+  it("drops an assignment's answer that arrives after a later decision's answer", () => {
+    const loads = createClaimLoads();
+    const assignAt = loads.attempt();
+    const decideAt = loads.attempt();
+    expect(loads.answered(decideAt).current).toBe(true);
+    expect(loads.answered(assignAt).current).toBe(false);
+  });
+
+  it.each(["decision", "assignment"])("keeps the warning of an unconfirmed %s for a load that started while it ran", () => {
+    const loads = createClaimLoads();
+    const attemptAt = loads.attempt();
+    const during = loads.begin();
+    const { at } = loads.answered(attemptAt);
+    expect(during.isCurrent()).toBe(false);
+    expect(resultAfterLoad({ kind: "unconfirmed" }, { status: "open" }, during.started, at)).toEqual({ kind: "unconfirmed" });
+    const after = loads.begin();
+    expect(resultAfterLoad({ kind: "unconfirmed" }, { status: "open" }, after.started, at)).toBeUndefined();
   });
 });

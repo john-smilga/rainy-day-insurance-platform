@@ -28,6 +28,10 @@ const claims: ClaimStore = {
   find: async (tenant, id) => (tenant === 1 && id === 4 ? ({ id: 4 } as Claim) : undefined),
   file: async () => undefined,
   decide: async () => undefined,
+  owners: async () => [],
+  findOwner: async () => undefined,
+  take: async () => undefined,
+  assign: async () => undefined,
 };
 
 const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");

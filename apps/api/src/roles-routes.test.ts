@@ -52,6 +52,10 @@ const CLAIM: Claim = {
   decisionNote: null,
   filedBy: null,
   filedById: null,
+  owner: null,
+  ownerId: null,
+  assignedBy: null,
+  assignedOn: null,
 };
 
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
@@ -64,6 +68,10 @@ function fakes() {
     find: vi.fn(async (tenant: number, id: number) => (tenant === 1 && id === 4 ? CLAIM : undefined)),
     file: vi.fn(async () => ({ ...CLAIM, id: 501, channel: "web" })),
     decide: vi.fn(async (_tenant: number, _id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }) => ({ ...CLAIM, status, decisionNote: note })),
+    owners: vi.fn(async () => [{ id: 3, name: "Avery Example", role: "handler" as const }]),
+    findOwner: vi.fn(async () => undefined),
+    take: vi.fn(async () => ({ ...CLAIM, owner: "Avery Example", ownerId: 3, assignedBy: "Avery Example", assignedOn: "2026-12-20" })),
+    assign: vi.fn(async () => ({ ...CLAIM, owner: "Morgan Example", ownerId: 4, assignedBy: "Jordan Example", assignedOn: "2026-12-20" })),
   };
   const documents: DocumentStore = {
     list: vi.fn(async () => [DOCUMENT]),
@@ -128,6 +136,18 @@ const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: 
     path: `${BASE}/claims/:claimId/reject`,
     call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/reject").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
   },
+  { method: "get", path: `${BASE}/claim-owners`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claim-owners").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: `${BASE}/claims/:claimId/take`,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/take").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
+  },
+  {
+    method: "post",
+    path: `${BASE}/claims/:claimId/assign`,
+    call: (app, { cookie, csrf }) =>
+      request(app).post("/api/v1/organisations/1/claims/4/assign").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 4, currentOwnerId: null }),
+  },
   { method: "get", path: DOCUMENTS, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/documents").set("Cookie", cookie) },
   {
     method: "post",
@@ -151,6 +171,9 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`POST ${BASE}/claims`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`POST ${BASE}/claims/:claimId/approve`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
   [`POST ${BASE}/claims/:claimId/reject`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
+  [`GET ${BASE}/claim-owners`]: { handler: 403, adjuster: 403, manager: 200, admin: 403 },
+  [`POST ${BASE}/claims/:claimId/take`]: { handler: 200, adjuster: 200, manager: 403, admin: 403 },
+  [`POST ${BASE}/claims/:claimId/assign`]: { handler: 403, adjuster: 403, manager: 200, admin: 403 },
   [`GET ${DOCUMENTS}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${DOCUMENTS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
@@ -194,7 +217,8 @@ describe("every role on every organisation route", () => {
 });
 
 describe("the read routes ask for claims.view", () => {
-  const READS = ROUTES.filter((route) => route.method === "get");
+  // The list of possible owners asks for claims.assign instead, which the table above checks.
+  const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
   it("covers the five read routes", () => {
     expect(READS).toHaveLength(5);
@@ -208,7 +232,7 @@ describe("the read routes ask for claims.view", () => {
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, documents.list, documents.find, documents.add, files.put, files.open, files.remove]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove]) {
         expect(method).not.toHaveBeenCalled();
       }
     });

@@ -3,7 +3,11 @@
 export const ROLES = ["handler", "adjuster", "manager", "admin"] as const;
 export type Role = (typeof ROLES)[number];
 
-export const PERMISSIONS = ["claims.view", "claims.file", "documents.upload", "claims.decide"] as const;
+/**
+ * `claims.own`: may be a claim's owner, and may take a claim nobody owns. `claims.assign`: may give any claim of the
+ * organisation to anyone who may own claims, take it away again, and list those people.
+ */
+export const PERMISSIONS = ["claims.view", "claims.file", "documents.upload", "claims.decide", "claims.own", "claims.assign"] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 /**
@@ -11,9 +15,9 @@ export type Permission = (typeof PERMISSIONS)[number];
  * apart from the people who decide claims.
  */
 const GRANTS: Record<Role, readonly Permission[]> = {
-  handler: ["claims.view", "claims.file", "documents.upload"],
-  adjuster: ["claims.view", "claims.file", "documents.upload", "claims.decide"],
-  manager: ["claims.view", "claims.file", "documents.upload", "claims.decide"],
+  handler: ["claims.view", "claims.file", "documents.upload", "claims.own"],
+  adjuster: ["claims.view", "claims.file", "documents.upload", "claims.decide", "claims.own"],
+  manager: ["claims.view", "claims.file", "documents.upload", "claims.decide", "claims.assign"],
   admin: ["claims.view"],
 };
 
@@ -28,4 +32,9 @@ export function can(role: Role, permission: Permission): boolean {
 /** The permissions of the role, in the order of `PERMISSIONS`. */
 export function permissionsOf(role: Role): Permission[] {
   return PERMISSIONS.filter((permission) => can(role, permission));
+}
+
+/** The roles that have the permission, in the order of `ROLES`. */
+export function rolesWith(permission: Permission): Role[] {
+  return ROLES.filter((role) => can(role, permission));
 }

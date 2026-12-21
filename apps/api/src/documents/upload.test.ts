@@ -20,7 +20,16 @@ function partialRequest(): { req: Request; res: Response } {
 
 const parts = (gate = createUploadGate()): DocumentParts => ({
   find: async () => ({ id: 1, name: "Umbrella & Sons", role: "handler", personId: 3 }),
-  claims: { list: async () => [], find: async () => ({ id: 4 }) as Claim, file: async () => undefined, decide: async () => undefined },
+  claims: {
+    list: async () => [],
+    find: async () => ({ id: 4 }) as Claim,
+    file: async () => undefined,
+    decide: async () => undefined,
+    owners: async () => [],
+    findOwner: async () => undefined,
+    take: async () => undefined,
+    assign: async () => undefined,
+  },
   documents: { list: async () => [], find: async () => undefined, add: async () => undefined },
   files: { put: async () => undefined, open: async () => undefined, remove: async () => undefined },
   gate,

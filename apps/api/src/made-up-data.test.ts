@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { filersOf, makePeople, makePolicies, makeTenants, type Person } from "./made-up-data.js";
+import { assignersOf, filersOf, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
 
 const size = { tenants: 7, policiesPerTenant: 20 };
@@ -142,4 +142,62 @@ test("every claim is filed by one of the tenant's people who may file, and each 
 
 test("claims of a tenant without people have no filer", () => {
   for (const { claims } of everything()) for (const claim of claims) expect(claim.filedBy).toBeNull();
+});
+
+test("ownersOf keeps only people who may own claims, and assignersOf only those who may assign them, in id order", () => {
+  const people = makePeople(makeTenants(size)).toReversed();
+  expect(ownersOf(people).map(({ id }) => id)).toEqual([3, 4, 6, 7]);
+  expect(assignersOf(people).map(({ id }) => id)).toEqual([1, 2]);
+  for (const person of ownersOf(people)) expect(can(person.role, "claims.own")).toBe(true);
+  for (const person of assignersOf(people)) expect(can(person.role, "claims.assign")).toBe(true);
+});
+
+/** The claims and changes of owner of the first tenant with 100 policies, owned and assigned by its own people. */
+function owned() {
+  const big = { tenants: 1, policiesPerTenant: 100 };
+  const [tenant] = makeTenants(big);
+  if (tenant === undefined) throw new Error("no tenant");
+  const people = makePeople([tenant]);
+  const owners = ownersOf(people);
+  const [manager] = assignersOf(people);
+  return { tenant, big, people, owners, manager, ...makePolicies(tenant, big, filersOf(people), owners, manager) };
+}
+
+test("every owner owns claims of all four statuses, some open claims are unassigned and no decided claim is", () => {
+  const { owners, claims } = owned();
+  expect(owners.map(({ name }) => name)).toEqual(["Avery Example", "Morgan Example"]);
+  for (const owner of owners) {
+    expect(new Set(claims.filter(({ ownerId }) => ownerId === owner.id).map(({ status }) => status))).toEqual(new Set(["open", "in review", "approved", "rejected"]));
+  }
+  const unassigned = claims.filter(({ ownerId }) => ownerId === null);
+  expect(unassigned.length).toBeGreaterThan(0);
+  for (const claim of unassigned) expect(claim.status).toBe("open");
+  for (const claim of claims) if (claim.ownerId !== null) expect(owners.map(({ id }) => id)).toContain(claim.ownerId);
+});
+
+test("each owned claim has one change of owner, from nobody, by the tenant's first manager at noon on the day it was reported", () => {
+  const { tenant, claims, assignments, manager } = owned();
+  const ownedClaims = claims.filter(({ ownerId }) => ownerId !== null);
+  expect(assignments).toHaveLength(ownedClaims.length);
+  for (const claim of ownedClaims) {
+    expect(assignments.filter(({ claimId }) => claimId === claim.id)).toEqual([
+      { id: claim.id, tenantId: tenant.id, claimId: claim.id, ownerId: claim.ownerId, assignedBy: manager?.id, assignedAt: `${claim.reportedOn}T12:00:00.000Z` },
+    ]);
+  }
+});
+
+test("two runs give the same owners and changes", () => {
+  expect(owned()).toEqual(owned());
+});
+
+test("nothing is owned without people who may own claims, or without a manager", () => {
+  const { tenant, big, people, owners } = owned();
+  for (const made of [makePolicies(tenant, big, filersOf(people), [], assignersOf(people)[0]), makePolicies(tenant, big, filersOf(people), owners, undefined)]) {
+    expect(made.claims.every(({ ownerId }) => ownerId === null)).toBe(true);
+    expect(made.assignments).toEqual([]);
+  }
+  for (const { claims, assignments } of everything()) {
+    expect(claims.every(({ ownerId }) => ownerId === null)).toBe(true);
+    expect(assignments).toEqual([]);
+  }
 });

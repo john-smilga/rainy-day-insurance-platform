@@ -30,6 +30,18 @@ export interface Claim {
   decidedOn: string | null;
   /** The id of the person who filed it, or nothing in an organisation without people. */
   filedBy: number | null;
+  /** The id of the person who owns it, or nothing while unassigned. */
+  ownerId: number | null;
+}
+
+/** A change of a claim's owner. The seed gives each owned claim one, from nobody to its owner. */
+export interface Assignment {
+  id: number;
+  tenantId: number;
+  claimId: number;
+  ownerId: number;
+  assignedBy: number;
+  assignedAt: string;
 }
 
 /** Someone who signs in, in one organisation. */
@@ -87,10 +99,33 @@ function filerAt<T>(filers: readonly T[], position: number): T | undefined {
   return filers[(position + Math.floor(position / filers.length)) % filers.length];
 }
 
-/** The policies of one tenant, with a claim for every third of them, each filed by one of the tenant's people. */
-export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size, filers: readonly Person[] = []): { policies: Policy[]; claims: Claim[] } {
+/**
+ * The owner of the claim at this position among a tenant's claims. The statuses repeat every four claims, so each block
+ * of four goes to one owner, and every owner has claims of every status. Every third block leaves its open claim
+ * unassigned, so the queue of claims nobody owns is never empty. Without owners, or without a manager to assign them,
+ * nothing is owned.
+ */
+function ownerAt(owners: readonly Person[], assigner: Person | undefined, position: number, status: Claim["status"]): Person | undefined {
+  if (owners.length === 0 || assigner === undefined) return undefined;
+  const block = Math.floor(position / STATUSES.length);
+  if (status === "open" && block % 3 === 2) return undefined;
+  return owners[block % owners.length];
+}
+
+/**
+ * The policies of one tenant, with a claim for every third of them, each filed by one of the tenant's people, and owned
+ * by one of its people who may own claims, as assigned by the manager on the day it was reported.
+ */
+export function makePolicies(
+  tenant: Tenant,
+  { policiesPerTenant }: Size,
+  filers: readonly Person[] = [],
+  owners: readonly Person[] = [],
+  assigner?: Person,
+): { policies: Policy[]; claims: Claim[]; assignments: Assignment[] } {
   const policies: Policy[] = [];
   const claims: Claim[] = [];
+  const assignments: Assignment[] = [];
   for (let index = 0; index < policiesPerTenant; index += 1) {
     const id = (tenant.id - 1) * policiesPerTenant + index + 1;
     const product = pick(PRODUCTS, id);
@@ -106,6 +141,11 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size, filers
     if (index % 3 !== 0) continue;
     const status = pick(STATUSES, Math.floor(index / 3));
     const reported = 180 + (id % 150);
+    const owner = ownerAt(owners, assigner, claims.length, status);
+    if (owner !== undefined && assigner !== undefined) {
+      // The claim's own id, so filling twice gives the same rows.
+      assignments.push({ id, tenantId: tenant.id, claimId: id, ownerId: owner.id, assignedBy: assigner.id, assignedAt: `${day(reported)}T12:00:00.000Z` });
+    }
     claims.push({
       // Every policy has room for one claim, so the numbers never meet.
       id,
@@ -118,9 +158,10 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size, filers
       channel: pick(CHANNELS, Math.floor(index / 3)),
       decidedOn: status === "approved" || status === "rejected" ? day(reported + 3 + (id % 20)) : null,
       filedBy: filerAt(filers, claims.length)?.id ?? null,
+      ownerId: owner?.id ?? null,
     });
   }
-  return { policies, claims };
+  return { policies, claims, assignments };
 }
 
 /**
@@ -139,4 +180,14 @@ export function makePeople(tenants: readonly Tenant[]): Person[] {
 /** The people who may file claims, in id order. */
 export function filersOf(people: readonly Person[]): Person[] {
   return people.filter((person) => can(person.role, "claims.file")).toSorted((first, second) => first.id - second.id);
+}
+
+/** The people who may own claims, in id order. */
+export function ownersOf(people: readonly Person[]): Person[] {
+  return people.filter((person) => can(person.role, "claims.own")).toSorted((first, second) => first.id - second.id);
+}
+
+/** The people who may assign claims, in id order. */
+export function assignersOf(people: readonly Person[]): Person[] {
+  return people.filter((person) => can(person.role, "claims.assign")).toSorted((first, second) => first.id - second.id);
 }
