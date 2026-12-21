@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { DatabaseError } from "pg";
 import { z } from "zod";
 import type { Answer, ClaimStore } from "../claims.js";
@@ -191,14 +192,44 @@ export function logDocumentFailure(error: unknown): void {
   else logError(error);
 }
 
-/** Codes of a download the client ended itself, such as a closed tab. */
-const CLIENT_GONE = new Set(["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "EPIPE", "ERR_STREAM_DESTROYED"]);
+/** Which side ended a download first: the client, such as a closed tab, or the store's stream. */
+export type FirstFailure = "client" | "store";
 
-/** Logs a download that stopped after its first bytes: a cancel by the client is no error, anything else is the store's. */
-export function logDownloadFailure(error: unknown): void {
+/**
+ * Logs a download that stopped after its first bytes. The code alone cannot tell the sides apart, since a reset of the
+ * store's connection and a client that went away can both end in ECONNRESET, so the side that failed first decides.
+ */
+export function logDownloadFailure(error: unknown, first: FirstFailure): void {
   const code = errorCode(error);
-  if (CLIENT_GONE.has(code)) log.info({ event: "document_download_aborted", code }, "download ended by the client");
+  if (first === "client") log.info({ event: "document_download_aborted", code }, "download ended by the client");
   else log.error({ event: "document_storage_error", code }, "document store error");
+}
+
+/** Sends the file to the answer, and logs by which side failed first when it stops early. */
+export async function streamFile(body: Readable, answer: Writable): Promise<void> {
+  let first: FirstFailure | undefined;
+  const storeFailed = () => {
+    first ??= "store";
+  };
+  const answerClosed = () => {
+    if (!answer.writableFinished) first ??= "client";
+  };
+  // The visitor may have left while the file was being opened: then nothing is sent and the store is not blamed.
+  if (answer.destroyed || answer.writableEnded) {
+    body.destroy();
+    logDownloadFailure(new Error("The visitor left before the file was sent."), "client");
+    return;
+  }
+  body.once("error", storeFailed);
+  answer.once("close", answerClosed);
+  try {
+    await pipeline(body, answer);
+  } catch (error) {
+    logDownloadFailure(error, first ?? "store");
+  } finally {
+    body.off("error", storeFailed);
+    answer.off("close", answerClosed);
+  }
 }
 
 /** True only when PostgreSQL itself refused the statement, so the row was surely not written. */

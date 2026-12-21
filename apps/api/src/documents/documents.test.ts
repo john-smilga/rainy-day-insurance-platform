@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { DatabaseError } from "pg";
 import sharp from "sharp";
@@ -20,6 +20,7 @@ import {
   logDownloadFailure,
   nameForType,
   openDocument,
+  streamFile,
   type Upload,
 } from "./documents.js";
 import { type FileStore, StorageFailed } from "./file-store.js";
@@ -332,10 +333,66 @@ describe("the logs of a failure", () => {
     ]);
   });
 
-  it("counts a download the client ended as no error, and a broken file as the store's", () => {
-    const aborted = logged(() => logDownloadFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" })));
-    expect(aborted).toEqual([expect.objectContaining({ level: "info", event: "document_download_aborted" })]);
-    const broken = logged(() => logDownloadFailure(Object.assign(new Error("made up"), { code: "EIO" })));
-    expect(broken).toEqual([expect.objectContaining({ level: "error", event: "document_storage_error", code: "EIO" })]);
+  it("counts a download by the side that failed first, whatever the code", () => {
+    const reset = () => Object.assign(new Error("made up"), { code: "ECONNRESET" });
+    expect(logged(() => logDownloadFailure(reset(), "client"))).toEqual([expect.objectContaining({ level: "info", event: "document_download_aborted" })]);
+    expect(logged(() => logDownloadFailure(reset(), "store"))).toEqual([
+      expect.objectContaining({ level: "error", event: "document_storage_error", code: "ECONNRESET" }),
+    ]);
+  });
+
+  it("blames the store when its stream breaks first, also with a code a client could cause", async () => {
+    const sent: Buffer[] = [];
+    const answer = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        sent.push(chunk);
+        done();
+      },
+    });
+    let pushed = false;
+    const body = new Readable({
+      read() {
+        if (pushed) return void this.destroy(Object.assign(new Error("made up"), { code: "ECONNRESET" }));
+        pushed = true;
+        this.push(Buffer.from("%PDF-1.7 made up"));
+      },
+    });
+    const lines: string[] = [];
+    vi.spyOn(process.stdout, "write").mockImplementation((line) => {
+      lines.push(String(line));
+      return true;
+    });
+    await streamFile(body, answer);
+    expect(sent.length).toBe(1);
+    expect(lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+      expect.objectContaining({ event: "document_storage_error", code: "ECONNRESET" }),
+    ]);
+  });
+
+  it("blames the client when the answer closes first", async () => {
+    const answer = new Writable({ write: (_chunk, _encoding, done) => done() });
+    const body = new Readable({ read() {} });
+    const lines: string[] = [];
+    vi.spyOn(process.stdout, "write").mockImplementation((line) => {
+      lines.push(String(line));
+      return true;
+    });
+    const streaming = streamFile(body, answer);
+    answer.destroy();
+    await streaming;
+    expect(lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([expect.objectContaining({ event: "document_download_aborted" })]);
+  });
+  it("blames the client and sends nothing when it left while the file was being opened", async () => {
+    const answer = new Writable({ write: (_chunk, _encoding, done) => done() });
+    answer.destroy();
+    const body = new Readable({ read() {} });
+    const lines: string[] = [];
+    vi.spyOn(process.stdout, "write").mockImplementation((line) => {
+      lines.push(String(line));
+      return true;
+    });
+    await streamFile(body, answer);
+    expect(body.destroyed).toBe(true);
+    expect(lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([expect.objectContaining({ event: "document_download_aborted" })]);
   });
 });

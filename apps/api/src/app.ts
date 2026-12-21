@@ -1,4 +1,3 @@
-import { pipeline } from "node:stream/promises";
 import cookieParser from "cookie-parser";
 import express, { type Express, type Response } from "express";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
@@ -9,9 +8,9 @@ import {
   answerUpload,
   type DocumentStore,
   logDocumentFailure,
-  logDownloadFailure,
   type OpenedDocument,
   openDocument,
+  streamFile,
   type UploadGate,
 } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
@@ -58,11 +57,7 @@ async function sendDocument(res: Response, produce: () => Promise<OpenedDocument
   }
   if (!("headers" in opened)) return void res.status(opened.status).json(opened.body);
   res.status(opened.status).set(opened.headers);
-  try {
-    await pipeline(opened.body, res);
-  } catch (error) {
-    logDownloadFailure(error);
-  }
+  await streamFile(opened.body, res);
 }
 
 export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents }: AppParts): Express {

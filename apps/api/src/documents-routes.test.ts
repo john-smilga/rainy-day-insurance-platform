@@ -214,6 +214,27 @@ describe("the document routes", () => {
     expect(events()).not.toContain("database_error");
   });
 
+  it("log a store stream that resets mid-download as the store's error while the client stays connected", async () => {
+    const files = memoryFiles();
+    const app = appWith({ files });
+    const { cookie, csrf } = await signIn(app);
+    const uploaded = await request(app).post(PATH).set("Cookie", cookie).set("X-CSRF-Token", csrf).attach("file", PDF, "made-up.pdf");
+    files.open = async () => {
+      let sent = false;
+      return new Readable({
+        read() {
+          if (sent) return void this.destroy(Object.assign(new Error("made up"), { code: "ECONNRESET" }));
+          sent = true;
+          this.push(Buffer.from("%PDF-1.7 made up"));
+        },
+      });
+    };
+    await request(app).get(`${PATH}/${uploaded.body.id}/content`).set("Cookie", cookie).catch(() => undefined);
+    await vi.waitFor(() => expect(events()).toContain("document_storage_error"));
+    expect(events()).not.toContain("document_download_aborted");
+    expect(events()).not.toContain("database_error");
+  });
+
   it("log a download the client cancels as aborted, never as an error", async () => {
     const files = memoryFiles();
     const app = appWith({ files });

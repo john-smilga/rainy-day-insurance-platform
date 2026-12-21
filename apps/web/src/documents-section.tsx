@@ -24,6 +24,8 @@ import {
 } from "./documents";
 
 export const DOCUMENTS_NOT_AVAILABLE = "Documents are not available yet.";
+/** Where the API has no store, as on AWS without a bucket, the files cannot be fetched either. */
+export const FILES_NOT_AVAILABLE = "Files are not available right now.";
 
 /** The documents of a claim, or what stands in their place. Without state, so a test can draw it. */
 export function DocumentTable({ list, onOpen }: { list: DocumentList | "loading"; onOpen: (document: ClaimDocument) => void }) {
@@ -32,39 +34,43 @@ export function DocumentTable({ list, onOpen }: { list: DocumentList | "loading"
   if (list.kind === "not-available") return <Text className="mt-4">{DOCUMENTS_NOT_AVAILABLE}</Text>;
   if (list.kind === "failed") return <Text className="mt-4">The documents cannot be loaded right now.</Text>;
   if (list.documents.length === 0) return <Text className="mt-4">No documents yet.</Text>;
+  const { uploads: filesAvailable } = list;
   return (
-    <Table className="mt-4">
-      <TableHead>
-        <TableRow>
-          <TableHeader>Name</TableHeader>
-          <TableHeader>Type</TableHeader>
-          <TableHeader className="text-right">Size</TableHeader>
-          <TableHeader>Uploaded</TableHeader>
-          <TableHeader>
-            <span className="sr-only">Open</span>
-          </TableHeader>
-        </TableRow>
-      </TableHead>
-      <TableBody>
-        {list.documents.map((document) => (
-          <TableRow key={document.id}>
-            <TableCell>
-              <div className="max-w-xs truncate" title={document.fileName}>
-                {document.fileName}
-              </div>
-            </TableCell>
-            <TableCell>{kindOf(document.contentType)}</TableCell>
-            <TableCell className="text-right tabular-nums">{fileSize(document.sizeBytes)}</TableCell>
-            <TableCell className="tabular-nums">{uploadedOn(document.createdAt)}</TableCell>
-            <TableCell className="text-right">
-              <Button plain onClick={() => onOpen(document)}>
-                {opensInBrowser(document) ? "Open" : "Download"}
-              </Button>
-            </TableCell>
+    <>
+      {!filesAvailable && <Text className="mt-4">{FILES_NOT_AVAILABLE}</Text>}
+      <Table className="mt-4">
+        <TableHead>
+          <TableRow>
+            <TableHeader>Name</TableHeader>
+            <TableHeader>Type</TableHeader>
+            <TableHeader className="text-right">Size</TableHeader>
+            <TableHeader>Uploaded</TableHeader>
+            <TableHeader>
+              <span className="sr-only">Open</span>
+            </TableHeader>
           </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+        </TableHead>
+        <TableBody>
+          {list.documents.map((document) => (
+            <TableRow key={document.id}>
+              <TableCell>
+                <div className="max-w-xs truncate" title={document.fileName}>
+                  {document.fileName}
+                </div>
+              </TableCell>
+              <TableCell>{kindOf(document.contentType)}</TableCell>
+              <TableCell className="text-right tabular-nums">{fileSize(document.sizeBytes)}</TableCell>
+              <TableCell className="tabular-nums">{uploadedOn(document.createdAt)}</TableCell>
+              <TableCell className="text-right">
+                <Button plain disabled={!filesAvailable} onClick={() => onOpen(document)}>
+                  {opensInBrowser(document) ? "Open" : "Download"}
+                </Button>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </>
   );
 }
 

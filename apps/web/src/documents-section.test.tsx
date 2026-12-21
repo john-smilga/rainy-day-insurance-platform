@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DocumentTable, DOCUMENTS_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
+import { DocumentTable, DOCUMENTS_NOT_AVAILABLE, FILES_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
 import { type ClaimDocument, type DocumentList, UPLOAD_FAILED } from "./documents";
 
 const QUOTE: ClaimDocument = {
@@ -19,6 +19,15 @@ describe("the documents of a claim", () => {
   it("shows each with its name, type, size and day, and a way to open or save it", () => {
     const html = draw({ kind: "loaded", documents: [ROOF, QUOTE], uploads: true });
     for (const text of ["made-up-roof.jpg", "Made-up quote.pdf", "Image", "PDF", "82 KB", "2026-12-01", "Open", "Download"]) expect(html).toContain(text);
+  });
+
+  it("disables opening and saving, and says why, where the API has no store", () => {
+    const without = draw({ kind: "loaded", documents: [ROOF, QUOTE], uploads: false });
+    expect(without).toContain(FILES_NOT_AVAILABLE);
+    expect(without.match(/<button[^>]*disabled=""/g)).toHaveLength(2);
+    const withStore = draw({ kind: "loaded", documents: [ROOF, QUOTE], uploads: true });
+    expect(withStore).not.toContain(FILES_NOT_AVAILABLE);
+    expect(withStore).not.toMatch(/<button[^>]*disabled=""/);
   });
 
   it.each([
