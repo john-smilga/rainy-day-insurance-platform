@@ -24,7 +24,17 @@ export type Session =
 export const ROLES = ["handler", "adjuster", "manager", "admin"] as const;
 export type Role = (typeof ROLES)[number];
 
-export const PERMISSIONS = ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.assign"] as const;
+export const PERMISSIONS = [
+  "claims.view",
+  "claims.file",
+  "claims.edit",
+  "documents.upload",
+  "claims.decide",
+  "claims.own",
+  "claims.assign",
+  "claims.stage",
+  "claims.close",
+] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 export type Organisation = { id: number; name: string };

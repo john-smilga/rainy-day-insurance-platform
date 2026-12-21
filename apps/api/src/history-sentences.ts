@@ -3,6 +3,7 @@
 
 import type { Cause } from "./claims.js";
 import type { HistoryEntry } from "./history.js";
+import { type Stage, STAGE_LABELS } from "./stages.js";
 
 export const UNKNOWN = "Unknown";
 
@@ -40,6 +41,15 @@ const isCause = (value: string): value is Cause => Object.hasOwn(CAUSE_LABELS, v
 
 /** A cause in words. One this code does not know, as one added later, shows as its value with spaces. */
 export const causeLabel = (value: string) => (isCause(value) ? CAUSE_LABELS[value] : value.replaceAll("_", " "));
+
+const isStage = (value: string): value is Stage => Object.hasOwn(STAGE_LABELS, value);
+
+/** A stage in words. One this code does not know, as one added later, shows as its value with spaces, first letter capital. */
+export function stageLabel(value: string): string {
+  if (isStage(value)) return STAGE_LABELS[value];
+  const words = value.replaceAll("_", " ");
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
 
 /** Who made the change: a person's name, "System", or "Unknown". */
 export function actorName({ actor }: Pick<HistoryEntry, "actor">, name: (id: number) => string): string {
@@ -138,8 +148,17 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
     case "claim.recorded": {
       const status = textOf(after, "status");
       const owner = ownerOf(after);
+      const stage = textOf(after, "stage");
       const text = `${actor} recorded the claim when its history began.`;
-      return status !== undefined && owner !== undefined ? { text, detail: `Status ${status}, owner ${owner === null ? "Unassigned" : name(owner)}.` } : { text };
+      if (status === undefined || owner === undefined) return { text };
+      const ownerName = owner === null ? "Unassigned" : name(owner);
+      return { text, detail: stage === undefined ? `Status ${status}, owner ${ownerName}.` : `Status ${status}, stage ${stageLabel(stage)}, owner ${ownerName}.` };
+    }
+    case "claim.stage_changed": {
+      const from = textOf(before, "stage");
+      const to = textOf(after, "stage");
+      if (from === undefined || to === undefined) return { text: `${actor} changed the stage.` };
+      return { text: `${actor} moved the claim to ${stageLabel(to)}.`, detail: `From ${stageLabel(from)}.` };
     }
     case "document.recorded":
       return { text: `${actor} recorded ${textOf(after, "fileName") ?? "a document"} when the history began.` };

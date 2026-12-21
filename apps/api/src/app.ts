@@ -25,6 +25,7 @@ import { log } from "./log.js";
 import { answerOrganisationOverview, type FindOrganisation } from "./organisations.js";
 import type { LoadOrganisationOverview, LoadOverview } from "./overview.js";
 import { answerError, requestLog } from "./request-log.js";
+import { answerStageMove } from "./stages.js";
 
 interface AppParts {
   checkDatabase: CheckDatabase;
@@ -329,6 +330,14 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       jsonOrNoBody,
       express.json({ limit: "2kb" }),
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerAssignment(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
+    );
+    // A move of stage is an action of its own, never an edit of the claim. A decision moves the claim to decided itself.
+    app.post(
+      "/api/v1/organisations/:organisationId/claims/:claimId/stage",
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "2kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerStageMove(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
     );
   }
 

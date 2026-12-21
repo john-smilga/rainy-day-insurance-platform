@@ -71,6 +71,15 @@ describe("ClaimFacts", () => {
     ]);
   });
 
+  it("draws the stage after the status in words, and leaves it out for an older API", () => {
+    const rows = rowsOf(renderToStaticMarkup(<ClaimFacts claim={{ ...CLAIM, stage: "gathering_evidence" }} today={TODAY} />));
+    const terms = rows.map(([term]) => term);
+    expect(terms.indexOf("Stage")).toBe(terms.indexOf("Status") + 1);
+    expect(rows).toContainEqual(["Stage", "Gathering evidence"]);
+    expect(rowsOf(renderToStaticMarkup(<ClaimFacts claim={{ ...CLAIM, stage: "on_hold" }} today={TODAY} />))).toContainEqual(["Stage", "On hold"]);
+    expect(rowsOf(renderToStaticMarkup(<ClaimFacts claim={CLAIM} today={TODAY} />)).map(([term]) => term)).not.toContain("Stage");
+  });
+
   it("draws none of the new rows for a claim of an older API", () => {
     const terms = rowsOf(renderToStaticMarkup(<ClaimFacts claim={OLDER} today={TODAY} />)).map(([term]) => term);
     for (const term of ["Date of the incident", "Where", "Cause", "Cover limit", "Deductible", "Assign by", "Decide by"]) expect(terms).not.toContain(term);

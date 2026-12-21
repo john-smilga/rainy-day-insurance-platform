@@ -1,5 +1,5 @@
 // The history of changes. Triggers of the database write it, in the same transaction as each change; see the
-// migrations 0010_audit_log.sql and 0011_claim_file.sql. The API only says who makes the change and in which request.
+// migrations 0010_audit_log.sql, 0011_claim_file.sql and 0012_claim_stages.sql. The API only says who makes the change and in which request.
 
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
@@ -12,6 +12,7 @@ export const AUDIT_ACTIONS = [
   "claim.recorded",
   "document.recorded",
   "claim.details_changed",
+  "claim.stage_changed",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -32,9 +33,10 @@ export const AUDIT_FIELDS = {
   "claim.decided": ["status", "decisionNote", "decidedOn", "decidedById"],
   "claim.owner_changed": ["ownerId"],
   "document.uploaded": DOCUMENT_FIELDS,
-  "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"],
+  "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId", "stage"],
   "document.recorded": DOCUMENT_FIELDS,
   "claim.details_changed": INCIDENT_FIELDS,
+  "claim.stage_changed": ["stage"],
 } as const satisfies Record<AuditAction, readonly string[]>;
 
 /** Who makes a change: a person of the organisation, or the system itself. */

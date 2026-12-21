@@ -63,6 +63,11 @@ const cause = z
   .regex(/^[a-z]+(_[a-z]+)*$/)
   .nullable();
 const incident = { incidentOn, incidentPlace, cause };
+// A format, not the list, so a stage added later still shows.
+const stage = z
+  .string()
+  .max(40)
+  .regex(/^[a-z]+(_[a-z]+)*$/);
 
 type Allowed = { [Action in AuditAction]: Partial<Record<(typeof AUDIT_FIELDS)[Action][number], z.ZodType>> };
 
@@ -76,9 +81,11 @@ export const HISTORY_FIELDS: Allowed = {
   "claim.decided": { status, decisionNote: codePoints(1, NOTE_LIMIT).nullable(), decidedOn: z.iso.date().nullable() },
   "claim.owner_changed": { ownerId },
   "document.uploaded": { fileName, contentType, sizeBytes },
-  "claim.recorded": { status, ownerId },
+  // The stage only in the rows of the seed; those the migration of the history wrote hold none.
+  "claim.recorded": { status, ownerId, stage },
   "document.recorded": { fileName, contentType, sizeBytes },
   "claim.details_changed": incident,
+  "claim.stage_changed": { stage },
 };
 
 const isAuditAction = (action: string): action is AuditAction => AUDIT_ACTIONS.some((known) => known === action);

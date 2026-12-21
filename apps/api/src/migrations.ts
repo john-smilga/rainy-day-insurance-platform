@@ -21,7 +21,8 @@ type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly 
  * What the API's user may write, column by column: exactly what the statements of the API name, and what the triggers
  * of the history record. Ids come from their identity columns, and times from their defaults. The version of the
  * incident facts and the deadlines are set by triggers, and the policies and organisations by the seed and the
- * migrations, so none of them is here.
+ * migrations, so none of them is here. A claim starts at the stage of the column's default; a trigger allows only the
+ * listed moves of the stage.
  */
 export const API_WRITES: readonly Write[] = [
   {
@@ -29,7 +30,11 @@ export const API_WRITES: readonly Write[] = [
     table: "claims",
     columns: ["tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel", "filed_by", "incident_on", "incident_place", "cause"],
   },
-  { privilege: "UPDATE", table: "claims", columns: ["status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause"] },
+  {
+    privilege: "UPDATE",
+    table: "claims",
+    columns: ["status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause", "stage"],
+  },
   { privilege: "INSERT", table: "documents", columns: ["id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by"] },
   { privilege: "INSERT", table: "claim_assignments", columns: ["tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by"] },
 ];

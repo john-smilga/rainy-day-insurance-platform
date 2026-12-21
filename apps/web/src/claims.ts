@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { isStage, type Stage } from "./stages";
 
 export const CLAIM_STATUSES = ["open", "in review", "approved", "rejected"] as const;
 export type ClaimStatus = (typeof CLAIM_STATUSES)[number];
@@ -39,6 +40,8 @@ export interface Claim {
   /** The days by which the claim should have an owner and a decision: null when none was set. */
   assignBy?: string | null;
   decideBy?: string | null;
+  /** Where the claim is in its handling, apart from its status. Missing from an older API. */
+  stage?: string;
 }
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
@@ -50,6 +53,8 @@ export interface ClaimPage {
   nextCursor: string | null;
   /** The owner filter the API applied. Missing from an older API, which knows none and lists every claim. */
   owner?: OwnerFilter | null;
+  /** The stage filter the API applied. Missing from an older API, which knows none and lists every claim. */
+  stage?: Stage | null;
   /** True from an API that files claims with their incident details at their own address. Missing from an older API. */
   incidentDetails?: boolean;
 }
@@ -78,11 +83,18 @@ export function ownerFromSearch(search: string): OwnerFilter | undefined {
   return isOwnerFilter(owner) ? owner : undefined;
 }
 
+/** The stage filter in the address, such as `?stage=in_review`. Anything else means no filter. */
+export function stageFromSearch(search: string): Stage | undefined {
+  const stage = new URLSearchParams(search).get("stage");
+  return isStage(stage) ? stage : undefined;
+}
+
 /** The address of the list with these filters. */
-export function claimsAddress(status: ClaimStatus | undefined, owner?: OwnerFilter): string {
+export function claimsAddress(status: ClaimStatus | undefined, owner?: OwnerFilter, stage?: Stage): string {
   const query = new URLSearchParams();
   if (status !== undefined) query.set("status", status);
   if (owner !== undefined) query.set("owner", owner);
+  if (stage !== undefined) query.set("stage", stage);
   return query.size === 0 ? "/claims" : `/claims?${query.toString()}`;
 }
 
@@ -104,6 +116,8 @@ export function isClaim(value: unknown): value is Claim {
     isOptionalText(fields.get(name)),
   );
   const ids = ["filedById", "ownerId", "coverLimitCents", "deductibleCents"].every((name) => isOptionalId(fields.get(name)));
+  // Missing from an older API; any text from a newer one, which may know more stages.
+  const stage = fields.get("stage");
   return (
     Number.isInteger(fields.get("id")) &&
     Number.isInteger(fields.get("amountCents")) &&
@@ -111,7 +125,8 @@ export function isClaim(value: unknown): value is Claim {
     (decidedOn === null || typeof decidedOn === "string") &&
     optional &&
     ids &&
-    isOptionalVersion(fields.get("detailsVersion"))
+    isOptionalVersion(fields.get("detailsVersion")) &&
+    (stage === undefined || typeof stage === "string")
   );
 }
 
@@ -121,11 +136,13 @@ export function isClaimPage(value: unknown): value is ClaimPage {
   const nextCursor = fields?.get("nextCursor");
   const owner = fields?.get("owner");
   const incidentDetails = fields?.get("incidentDetails");
+  const stage = fields?.get("stage");
   return (
     Array.isArray(data) &&
     data.every(isClaim) &&
     (nextCursor === null || typeof nextCursor === "string") &&
     (owner === undefined || owner === null || isOwnerFilter(owner)) &&
+    (stage === undefined || stage === null || isStage(stage)) &&
     (incidentDetails === undefined || typeof incidentDetails === "boolean")
   );
 }
@@ -163,17 +180,24 @@ async function outcomeOf<T>(response: Response, isRight: (body: unknown) => body
 const timed = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]);
 const listAddress = (organisationId: number) => `/api/v1/organisations/${organisationId}/claims`;
 
-export type ListQuery = { status?: ClaimStatus | undefined; owner?: OwnerFilter | undefined; cursor?: string | undefined; limit?: number | undefined };
+export type ListQuery = {
+  status?: ClaimStatus | undefined;
+  owner?: OwnerFilter | undefined;
+  stage?: Stage | undefined;
+  cursor?: string | undefined;
+  limit?: number | undefined;
+};
 
 /** One page of the organisation's claims, under the filters, after a cursor. */
 export async function loadClaims(
   organisationId: number,
-  { status, owner, cursor, limit }: ListQuery,
+  { status, owner, stage, cursor, limit }: ListQuery,
   signal: AbortSignal,
 ): Promise<Outcome<ClaimPage>> {
   const query = new URLSearchParams();
   if (status !== undefined) query.set("status", status);
   if (owner !== undefined) query.set("owner", owner);
+  if (stage !== undefined) query.set("stage", stage);
   if (cursor !== undefined) query.set("cursor", cursor);
   if (limit !== undefined) query.set("limit", String(limit));
   const search = query.size > 0 ? `?${query.toString()}` : "";
@@ -262,8 +286,9 @@ export async function fileClaim(organisationId: number, claim: NewClaim): Promis
 const REFUSALS = new Set([400, 403, 404, 422]);
 
 /**
- * What the list shows. "more" is the state of the next page that was asked for. "owner-filter-not-available" is an
- * API that did not apply the owner filter asked for, such as an older one, which would list every claim instead.
+ * What the list shows. "more" is the state of the next page that was asked for. "owner-filter-not-available" and
+ * "stage-filter-not-available" are an API that did not apply the filter asked for, such as an older one, which would
+ * list every claim instead.
  */
 export type ListView =
   | { kind: "loading" }
@@ -271,30 +296,42 @@ export type ListView =
   | { kind: "signed-out" }
   | { kind: "not-available" }
   | { kind: "owner-filter-not-available" }
+  | { kind: "stage-filter-not-available" }
   | { kind: "failed" };
 
+/** The filters of a list: the status, the owner filter sent and the one the address asked for, when it differs, and the stage. */
+export type ListFilter = { status: ClaimStatus | undefined; owner: OwnerFilter | undefined; asked?: OwnerFilter | undefined; stage?: Stage | undefined };
+
+const NO_FILTER: ListFilter = { status: undefined, owner: undefined };
+
 /**
- * Whether the page is under the owner filter sent: an API applies one only when it says so. When the address asked for
- * one, even one not sent because the role may not own claims, the API must also show it knows owners at all, with an
- * owner field in its answer, null included: an older API without one would show every claim.
+ * The filter the page is not under, if any: an API applies one only when it says so. When the address asked for an
+ * owner filter, even one not sent because the role may not own claims, the API must also show it knows owners at all,
+ * with an owner field in its answer, null included: an older API without one would show every claim. A stage filter
+ * sent must come back as the stage of the page.
  */
-const appliedOwner = (page: ClaimPage, owner: OwnerFilter | undefined, asked: OwnerFilter | undefined) =>
-  (owner === undefined || page.owner === owner) && (asked === undefined || page.owner !== undefined);
+export function unappliedFilter(page: ClaimPage, { owner, asked = owner, stage }: ListFilter): "owner-filter-not-available" | "stage-filter-not-available" | undefined {
+  if ((owner !== undefined && page.owner !== owner) || (asked !== undefined && page.owner === undefined)) return "owner-filter-not-available";
+  if (stage !== undefined && page.stage !== stage) return "stage-filter-not-available";
+  return undefined;
+}
 
 /** The view of the first page. */
-export function firstPage(outcome: Outcome<ClaimPage>, owner?: OwnerFilter, asked: OwnerFilter | undefined = owner): ListView {
-  if (outcome.kind === "loaded" && !appliedOwner(outcome.value, owner, asked)) return { kind: "owner-filter-not-available" };
+export function firstPage(outcome: Outcome<ClaimPage>, filter: ListFilter = NO_FILTER): ListView {
+  const unapplied = outcome.kind === "loaded" ? unappliedFilter(outcome.value, filter) : undefined;
+  if (unapplied !== undefined) return { kind: unapplied };
   if (outcome.kind === "loaded") return { kind: "shown", claims: outcome.value.data, nextCursor: outcome.value.nextCursor, more: "idle" };
   if (outcome.kind === "signed-out") return { kind: "signed-out" };
   return outcome.kind === "failed" ? { kind: "failed" } : { kind: "not-available" };
 }
 
 /** Adds the next page below the claims that are shown. A failure keeps them, and lets the person try again. */
-export function appendPage(view: ListView, outcome: Outcome<ClaimPage>, owner?: OwnerFilter, asked: OwnerFilter | undefined = owner): ListView {
+export function appendPage(view: ListView, outcome: Outcome<ClaimPage>, filter: ListFilter = NO_FILTER): ListView {
   if (view.kind !== "shown") return view;
   if (outcome.kind === "signed-out") return { kind: "signed-out" };
   if (outcome.kind !== "loaded") return { ...view, more: "failed" };
-  if (!appliedOwner(outcome.value, owner, asked)) return { kind: "owner-filter-not-available" };
+  const unapplied = unappliedFilter(outcome.value, filter);
+  if (unapplied !== undefined) return { kind: unapplied };
   return { kind: "shown", claims: [...view.claims, ...outcome.value.data], nextCursor: outcome.value.nextCursor, more: "idle" };
 }
 
@@ -305,14 +342,14 @@ export type ListState = { key: string; generation: number; view: ListView };
 export type MoreRequest = { key: string; generation: number; cursor: string };
 
 /** Adds a next page only to the list that asked for it, while that list still ends at the same cursor. */
-export function finishMore(state: ListState, request: MoreRequest, outcome: Outcome<ClaimPage>, owner?: OwnerFilter, asked: OwnerFilter | undefined = owner): ListState {
+export function finishMore(state: ListState, request: MoreRequest, outcome: Outcome<ClaimPage>, filter: ListFilter = NO_FILTER): ListState {
   const { view } = state;
   const current = state.key === request.key && state.generation === request.generation && view.kind === "shown" && view.nextCursor === request.cursor;
-  return current ? { ...state, view: appendPage(view, outcome, owner, asked) } : state;
+  return current ? { ...state, view: appendPage(view, outcome, filter) } : state;
 }
 
-/** The filters of a list: the owner filter sent, and the one the address asked for, when it differs. */
-export type ListFilter = { status: ClaimStatus | undefined; owner: OwnerFilter | undefined; asked?: OwnerFilter | undefined };
+/** What a list asks the API for: the filters sent, never the owner filter only the address asked for. */
+const queryOf = ({ status, owner, stage }: ListFilter): ListQuery => (stage === undefined ? { status, owner } : { status, owner, stage });
 
 /**
  * Loads the first page of a list and then its next pages. A new list (another filter or organisation) cancels every
@@ -321,7 +358,7 @@ export type ListFilter = { status: ClaimStatus | undefined; owner: OwnerFilter |
 export function createClaimPager(load: (query: ListQuery, signal: AbortSignal) => Promise<Outcome<ClaimPage>>, show: (state: ListState) => void) {
   let controller = new AbortController();
   let generation = 0;
-  let filter: ListFilter = { status: undefined, owner: undefined };
+  let filter: ListFilter = NO_FILTER;
   let state: ListState | undefined;
   const set = (next: ListState) => {
     state = next;
@@ -335,11 +372,10 @@ export function createClaimPager(load: (query: ListQuery, signal: AbortSignal) =
       generation += 1;
       const started = generation;
       filter = nextFilter;
-      const { asked = filter.owner, ...query } = filter;
-      const { owner } = query;
+      const shown = filter;
       set({ key, generation: started, view: { kind: "loading" } });
-      void load(query, signal).then((outcome) => {
-        if (!signal.aborted) set({ key, generation: started, view: firstPage(outcome, owner, asked) });
+      void load(queryOf(shown), signal).then((outcome) => {
+        if (!signal.aborted) set({ key, generation: started, view: firstPage(outcome, shown) });
       });
     },
     more(): void {
@@ -347,10 +383,9 @@ export function createClaimPager(load: (query: ListQuery, signal: AbortSignal) =
       const request: MoreRequest = { key: state.key, generation: state.generation, cursor: state.view.nextCursor };
       set({ ...state, view: { ...state.view, more: "loading" } });
       const { signal } = controller;
-      const { asked = filter.owner, ...query } = filter;
-      const { owner } = query;
-      void load({ ...query, cursor: request.cursor }, signal).then((outcome) => {
-        if (!signal.aborted && state !== undefined) set(finishMore(state, request, outcome, owner, asked));
+      const shown = filter;
+      void load({ ...queryOf(shown), cursor: request.cursor }, signal).then((outcome) => {
+        if (!signal.aborted && state !== undefined) set(finishMore(state, request, outcome, shown));
       });
     },
     stop(): void {

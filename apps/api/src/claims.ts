@@ -6,6 +6,7 @@ import type { Query } from "./fill-database.js";
 import { currentRequestId } from "./log.js";
 import { checkOrganisation, type FindOrganisation, LARGEST_ID, readId } from "./organisations.js";
 import { ROLES, type Role } from "./roles.js";
+import { type Stage, type StageMove, STAGES } from "./stages.js";
 
 export const CLAIM_STATUSES = ["open", "in review", "approved", "rejected"] as const;
 export type ClaimStatus = (typeof CLAIM_STATUSES)[number];
@@ -78,6 +79,8 @@ export type Claim = {
   assignBy: string | null;
   /** The day by which the claim should be decided, set when it was filed. */
   decideBy: string | null;
+  /** Where the claim is in its handling, one of `STAGES` when this API wrote it, apart from its decision status. */
+  stage: string;
 };
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
@@ -85,13 +88,13 @@ export const OWNER_FILTERS = ["mine", "unassigned"] as const;
 export type OwnerFilter = (typeof OWNER_FILTERS)[number];
 
 /**
- * A page of claims, with the owner filter it applied, so a client can tell an API that knows none. `incidentDetails`
- * tells a client that this API files claims with their incident facts at its own address.
+ * A page of claims, with the owner and stage filters it applied, so a client can tell an API that knows none.
+ * `incidentDetails` tells a client that this API files claims with their incident facts at its own address.
  */
-export type ClaimPage = { data: Claim[]; nextCursor: string | null; owner: OwnerFilter | null; incidentDetails: true };
+export type ClaimPage = { data: Claim[]; nextCursor: string | null; owner: OwnerFilter | null; stage: Stage | null; incidentDetails: true };
 
-/** Where a page starts: after the claim with this day and id, under the same status and owner filters. */
-export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null; owner: OwnerFilter | null };
+/** Where a page starts: after the claim with this day and id, under the same status, owner and stage filters. */
+export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null; owner: OwnerFilter | null; stage: Stage | null };
 
 /** The incident facts of a filing. */
 export type Incident = { incidentOn: string; incidentPlace: string; cause: Cause };
@@ -122,6 +125,7 @@ const FIELD_MESSAGES: Record<string, string> = {
   amountCents: "Enter an amount from $0.01 to $1,000,000.",
   note: "Keep the note to 1,000 characters.",
   owner: "Choose mine or unassigned.",
+  stage: "Choose one of the stages.",
   incidentOn: "Enter the day it happened, not after today.",
   incidentPlace: "Say where it happened in 1 to 200 characters.",
   cause: "Choose a cause from the list.",
@@ -157,6 +161,7 @@ export const limitParam = z
 const listQuery = z.object({
   status: z.enum(CLAIM_STATUSES).optional(),
   owner: z.enum(OWNER_FILTERS).optional(),
+  stage: z.enum(STAGES).optional(),
   cursor: z.string().min(1).max(200).optional(),
   limit: limitParam.optional(),
 });
@@ -206,11 +211,13 @@ const cursorShape = z.object({
   s: z.enum(CLAIM_STATUSES).nullable(),
   // Missing in a cursor of an API that had no owner filter, which counts as none.
   o: z.enum(OWNER_FILTERS).nullable().optional(),
+  // Missing in a cursor of an API that had no stage filter, which counts as none.
+  g: z.enum(STAGES).nullable().optional(),
 });
 
 /** The cursor as opaque text for the address. */
-export function encodeCursor({ reportedOn, id, status, owner }: Cursor): string {
-  return Buffer.from(JSON.stringify({ r: reportedOn, i: id, s: status, o: owner })).toString("base64url");
+export function encodeCursor({ reportedOn, id, status, owner, stage }: Cursor): string {
+  return Buffer.from(JSON.stringify({ r: reportedOn, i: id, s: status, o: owner, g: stage })).toString("base64url");
 }
 
 /** The cursor in this text, or nothing when it is not one this API made. */
@@ -223,20 +230,24 @@ export function decodeCursor(text: string): Cursor | undefined {
     return undefined;
   }
   const parsed = cursorShape.safeParse(value);
-  return parsed.success ? { reportedOn: parsed.data.r, id: parsed.data.i, status: parsed.data.s, owner: parsed.data.o ?? null } : undefined;
+  if (!parsed.success) return undefined;
+  const { r, i, s, o, g } = parsed.data;
+  return { reportedOn: r, id: i, status: s, owner: o ?? null, stage: g ?? null };
 }
 
-export type ListRequest = { status: ClaimStatus | null; owner: OwnerFilter | null; after: Cursor | undefined; limit: number };
+export type ListRequest = { status: ClaimStatus | null; owner: OwnerFilter | null; stage: Stage | null; after: Cursor | undefined; limit: number };
 
-/** The query string of a list, checked. A cursor made under another status or owner filter is refused. */
+/** The query string of a list, checked. A cursor made under another status, owner or stage filter is refused. */
 export function readListQuery(query: unknown): { ok: true; request: ListRequest } | { ok: false; answer: ErrorAnswer } {
   const parsed = listQuery.safeParse(query);
   if (!parsed.success) return { ok: false, answer: badInput(firstField(parsed.error)) };
   const status = parsed.data.status ?? null;
   const owner = parsed.data.owner ?? null;
+  const stage = parsed.data.stage ?? null;
   const after = parsed.data.cursor === undefined ? undefined : decodeCursor(parsed.data.cursor);
-  if (parsed.data.cursor !== undefined && (after === undefined || after.status !== status || after.owner !== owner)) return { ok: false, answer: badInput("cursor") };
-  return { ok: true, request: { status, owner, after, limit: parsed.data.limit ?? DEFAULT_LIMIT } };
+  const otherFilters = after !== undefined && (after.status !== status || after.owner !== owner || after.stage !== stage);
+  if (parsed.data.cursor !== undefined && (after === undefined || otherFilters)) return { ok: false, answer: badInput("cursor") };
+  return { ok: true, request: { status, owner, stage, after, limit: parsed.data.limit ?? DEFAULT_LIMIT } };
 }
 
 /** The body of a new claim, checked. Text is trimmed. */
@@ -324,6 +335,12 @@ export type ClaimStore = {
     roles: readonly Role[],
     actor: AuditActor,
   ): Promise<Claim | undefined>;
+  /**
+   * Moves a claim of the organisation whose stage is still `move.from` to `move.to`, while its status is the one the move
+   * needs, if any, by the person of the organisation with this email when their role is one of these. Nothing when no
+   * claim changed.
+   */
+  moveStage(organisationId: number, claimId: number, move: StageMove, moverEmail: string, roles: readonly Role[], actor: AuditActor): Promise<Claim | undefined>;
 };
 
 /**
@@ -356,7 +373,8 @@ const columns = (claims: string, latest = "latest") => `
   policies.cover_limit_cents AS "coverLimitCents",
   policies.deductible_cents AS "deductibleCents",
   ${claims}.assign_by::text AS "assignBy",
-  ${claims}.decide_by::text AS "decideBy"
+  ${claims}.decide_by::text AS "decideBy",
+  ${claims}.stage
 `;
 
 /**
@@ -408,6 +426,7 @@ const LIST = `
     AND ($2::text IS NULL OR claims.status = $2::text)
     AND ($3::date IS NULL OR (claims.reported_on, claims.id) < ($3::date, $4::int))
     AND ($6::text IS NULL OR ($6::text = 'mine' AND claims.owner_id = $7::int) OR ($6::text = 'unassigned' AND claims.owner_id IS NULL))
+    AND ($8::text IS NULL OR claims.stage = $8::text)
   ORDER BY claims.reported_on DESC, claims.id DESC
   LIMIT $5
 `;
@@ -529,6 +548,20 @@ const ASSIGN = `
   ${withRecorded("assigned")}
 `;
 
+// One statement: the claim, the person who moves it and their role are all looked up inside the organisation. Only a
+// claim whose stage is still the one the person saw, and whose status is the one the move needs, changes, so of two
+// moves at once only the first does: the second waits for its lock, then finds another stage. The trigger of the
+// database allows only the listed moves, and the history records the change; this statement writes only the stage.
+const MOVE_STAGE = `
+  UPDATE claims
+  SET stage = $4::text
+  FROM people AS movers
+  WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.stage = $3::text
+    AND ($5::text IS NULL OR claims.status = $5::text)
+    AND movers.tenant_id = $1 AND movers.email = $6 AND movers.role = ANY($7::text[])
+  RETURNING claims.id
+`;
+
 const ownerRow = z.object({ id: z.int(), name: z.string(), role: z.enum(ROLES) });
 
 const claimRow = z.object({
@@ -559,6 +592,8 @@ const claimRow = z.object({
   deductibleCents: z.int().nullable(),
   assignBy: z.string().nullable(),
   decideBy: z.string().nullable(),
+  // Any text, so a stage written by a newer API never fails a read.
+  stage: z.string(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
@@ -570,8 +605,8 @@ const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(
  */
 export function createClaimStore(query: Query, transaction: Transaction, requestId: () => string | undefined = currentRequestId): ClaimStore {
   return {
-    async list(organisationId, { status, owner, after, limit }, personId) {
-      const { rows } = await query(LIST, [organisationId, status, after?.reportedOn ?? null, after?.id ?? null, limit, owner, personId]);
+    async list(organisationId, { status, owner, stage, after, limit }, personId) {
+      const { rows } = await query(LIST, [organisationId, status, after?.reportedOn ?? null, after?.id ?? null, limit, owner, personId, stage]);
       return readRows(rows);
     },
     async find(organisationId, claimId) {
@@ -624,6 +659,15 @@ export function createClaimStore(query: Query, transaction: Transaction, request
       const { rows } = await auditedWrite(transaction, actor, requestId(), ASSIGN, values);
       return readRows(rows)[0];
     },
+    async moveStage(organisationId, claimId, { from, to, status }, moverEmail, roles, actor) {
+      // As a decision: the read is a statement of its own in the same transaction.
+      return audited(transaction, actor, requestId(), async (inside) => {
+        const { rows } = await inside(MOVE_STAGE, [organisationId, claimId, from, to, status, moverEmail.trim().toLowerCase(), roles]);
+        if (rows.length === 0) return undefined;
+        const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
+        return readRows(fresh)[0];
+      });
+    },
   };
 }
 
@@ -645,8 +689,10 @@ export async function answerClaimList(email: string, organisationId: unknown, qu
   const data = rows.slice(0, request.limit);
   const last = data.at(-1);
   const nextCursor =
-    rows.length > request.limit && last ? encodeCursor({ reportedOn: last.reportedOn, id: last.id, status: request.status, owner: request.owner }) : null;
-  return { status: 200, body: { data, nextCursor, owner: request.owner, incidentDetails: true } };
+    rows.length > request.limit && last
+      ? encodeCursor({ reportedOn: last.reportedOn, id: last.id, status: request.status, owner: request.owner, stage: request.stage })
+      : null;
+  return { status: 200, body: { data, nextCursor, owner: request.owner, stage: request.stage, incidentDetails: true } };
 }
 
 /** One claim of the organisation. A claim of another organisation is as unknown as one that does not exist. */

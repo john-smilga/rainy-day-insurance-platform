@@ -85,6 +85,13 @@
       "when": 1797870745725,
       "tag": "0011_claim_file",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797871921701,
+      "tag": "0012_claim_stages",
+      "breakpoints": true
     }
   ]
 }

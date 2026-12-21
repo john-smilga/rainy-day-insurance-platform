@@ -345,7 +345,7 @@ describe("organisations", () => {
       email: "jordan@example.com",
       organisation: { id: 1, name: "Umbrella & Sons" },
       role: "manager",
-      permissions: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign"],
+      permissions: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign", "claims.stage", "claims.close"],
       personId: 1,
     });
   });

@@ -220,8 +220,8 @@ test("seeds the deadline settings, the cover and the incident facts, and leaves 
   const claims = inserts.get("claims") ?? [];
   expect(claims).toHaveLength(2);
   for (const { sql, rows } of claims) {
-    expect(sql).toMatch(/INSERT INTO claims \([^)]*incident_on, incident_place, cause\)/);
+    expect(sql).toMatch(/INSERT INTO claims \([^)]*incident_on, incident_place, cause, stage\)/);
     expect(sql).not.toMatch(/assign_by|decide_by|details_version/);
-    for (const row of rows) expect([typeof row.incident_on, typeof row.incident_place, typeof row.cause]).toEqual(["string", "string", "string"]);
+    for (const row of rows) expect([typeof row.incident_on, typeof row.incident_place, typeof row.cause, typeof row.stage]).toEqual(["string", "string", "string", "string"]);
   }
 });

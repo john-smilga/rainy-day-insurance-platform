@@ -99,6 +99,9 @@ export const claims = pgTable(
     // The day by which the claim should have an owner, and a decision. Set by the database when the claim is filed.
     assignBy: date("assign_by"),
     decideBy: date("decide_by"),
+    // Where the claim is in its handling, apart from the decision status. Set by the database on filing and on a
+    // decision, and moved by people only along the moves of 0012_claim_stages.sql.
+    stage: text().notNull().default("filed"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
@@ -114,6 +117,8 @@ export const claims = pgTable(
     index("claims_tenant_id_reported_on_id").on(table.tenantId, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
     // The list of the claims of one owner, or of nobody, newest first.
     index("claims_tenant_id_owner_id_reported_on_id").on(table.tenantId, table.ownerId, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
+    // The list of the claims of one stage, newest first.
+    index("claims_tenant_id_stage_reported_on_id").on(table.tenantId, table.stage, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
     check("claims_status", sql`${table.status} IN ('open', 'in review', 'approved', 'rejected')`),
     check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
     check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),
@@ -126,6 +131,13 @@ export const claims = pgTable(
       sql`${table.cause} IN ('storm', 'flood', 'water_leak', 'fire', 'theft', 'collision', 'accidental_damage', 'illness_or_injury', 'travel_disruption', 'lost_luggage', 'other')`,
     ),
     check("claims_details_version", sql`${table.detailsVersion} >= 1`),
+    check("claims_stage", sql`${table.stage} IN ('filed', 'gathering_evidence', 'in_review', 'decided', 'paying', 'closed')`),
+    // The stage fits the decision status: before a decision, one of the first three; after it, decided or later, and
+    // paying only for an approved claim.
+    check(
+      "claims_stage_status",
+      sql`(${table.status} IN ('open', 'in review') AND ${table.stage} IN ('filed', 'gathering_evidence', 'in_review')) OR (${table.status} = 'approved' AND ${table.stage} IN ('decided', 'paying', 'closed')) OR (${table.status} = 'rejected' AND ${table.stage} IN ('decided', 'closed'))`,
+    ),
   ],
 );
 

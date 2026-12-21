@@ -25,6 +25,7 @@ import {
   readApiError,
   isClaimPage,
   ownerFromSearch,
+  stageFromSearch,
   statusFromSearch,
 } from "./claims";
 
@@ -311,13 +312,15 @@ describe("the owner filter", () => {
   it("shows no claims when the API did not apply the owner filter asked for, as an older API that lists every claim", () => {
     const older: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } };
     const other: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, owner: "unassigned" } };
-    expect(firstPage(older, "mine")).toEqual({ kind: "owner-filter-not-available" });
-    expect(firstPage(other, "mine")).toEqual({ kind: "owner-filter-not-available" });
-    expect(firstPage({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, owner: "mine" } }, "mine")).toMatchObject({ kind: "shown" });
+    const mine = { status: undefined, owner: "mine" } as const;
+    const unassigned = { status: undefined, owner: "unassigned" } as const;
+    expect(firstPage(older, mine)).toEqual({ kind: "owner-filter-not-available" });
+    expect(firstPage(other, mine)).toEqual({ kind: "owner-filter-not-available" });
+    expect(firstPage({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, owner: "mine" } }, mine)).toMatchObject({ kind: "shown" });
     expect(firstPage(older)).toMatchObject({ kind: "shown" });
     const shown: ListView = { kind: "shown", claims: [claimOf(2)], nextCursor: "c", more: "loading" };
-    expect(appendPage(shown, older, "unassigned")).toEqual({ kind: "owner-filter-not-available" });
-    expect(appendPage(shown, other, "unassigned")).toMatchObject({ kind: "shown", claims: [claimOf(2), claimOf(1)] });
+    expect(appendPage(shown, older, unassigned)).toEqual({ kind: "owner-filter-not-available" });
+    expect(appendPage(shown, other, unassigned)).toMatchObject({ kind: "shown", claims: [claimOf(2), claimOf(1)] });
   });
 
   it("tells an API that does not know owners apart from a role that may not own, when the address asks for mine", async () => {
@@ -624,5 +627,84 @@ describe("a decision with the version of the incident details", () => {
     expect(await decideClaim(2, 7, "approve", "", 1)).toEqual({ kind: "already-decided" });
     vi.stubGlobal("fetch", vi.fn(async () => new Response("made up", { status: 409 })));
     expect(await decideClaim(2, 7, "approve", "")).toEqual({ kind: "already-decided" });
+  });
+});
+
+describe("the stage of a claim and of a page", () => {
+  it("may come with any text as the stage, or without one from an older API, but never as a number", () => {
+    expect(isClaim({ ...claimOf(7), stage: "in_review" })).toBe(true);
+    expect(isClaim({ ...claimOf(7), stage: "on_hold" })).toBe(true);
+    expect(isClaim(claimOf(7))).toBe(true);
+    expect(isClaim({ ...claimOf(7), stage: 3 })).toBe(false);
+    expect(isClaim({ ...claimOf(7), stage: null })).toBe(false);
+  });
+
+  it("reads a page with a stage it applied, none, or none at all, but not one it does not know", () => {
+    for (const stage of [undefined, null, "filed", "closed"]) {
+      expect(isClaimPage({ data: [claimOf(1)], nextCursor: null, ...(stage === undefined ? {} : { stage }) })).toBe(true);
+    }
+    expect(isClaimPage({ data: [], nextCursor: null, stage: "done" })).toBe(false);
+  });
+
+  it.each([
+    ["", undefined],
+    ["?stage=in_review", "in_review"],
+    ["?stage=paying&owner=mine", "paying"],
+    ["?stage=In+review", undefined],
+    ["?stage=done", undefined],
+  ])("reads the stage filter of %j", (search, stage) => {
+    expect(stageFromSearch(search)).toBe(stage);
+  });
+
+  it("keeps all three filters in the address, and reads them back", () => {
+    const address = claimsAddress("approved", "mine", "paying");
+    expect(address).toBe("/claims?status=approved&owner=mine&stage=paying");
+    const search = address.slice(address.indexOf("?"));
+    expect([statusFromSearch(search), ownerFromSearch(search), stageFromSearch(search)]).toEqual(["approved", "mine", "paying"]);
+    expect(claimsAddress(undefined, undefined, "closed")).toBe("/claims?stage=closed");
+  });
+
+  it("asks the API for the stage filter", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ data: [], nextCursor: null, stage: "closed" }));
+    vi.stubGlobal("fetch", fetch);
+    await loadClaims(2, { stage: "closed", owner: "unassigned" }, new AbortController().signal);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims?owner=unassigned&stage=closed");
+    vi.unstubAllGlobals();
+  });
+
+  it("shows no claims when the API did not apply the stage filter sent, as an older API that lists every claim", () => {
+    const paying = { status: undefined, owner: undefined, stage: "paying" } as const;
+    const older: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } };
+    const other: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, stage: "closed" } };
+    const applied: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, stage: "paying" } };
+    expect(firstPage(older, paying)).toEqual({ kind: "stage-filter-not-available" });
+    expect(firstPage(other, paying)).toEqual({ kind: "stage-filter-not-available" });
+    expect(firstPage(applied, paying)).toMatchObject({ kind: "shown" });
+    // Without a stage filter, an older API's page is shown as it is.
+    expect(firstPage(older, { status: undefined, owner: undefined })).toMatchObject({ kind: "shown" });
+    const shown: ListView = { kind: "shown", claims: [claimOf(2)], nextCursor: "c", more: "loading" };
+    expect(appendPage(shown, older, paying)).toEqual({ kind: "stage-filter-not-available" });
+    expect(appendPage(shown, applied, paying)).toMatchObject({ kind: "shown", claims: [claimOf(2), claimOf(1)] });
+    expect(appendPage(shown, older)).toMatchObject({ kind: "shown" });
+  });
+
+  it("sends the stage with every page, and shows the claims only while the API applies it", async () => {
+    const asked: { query: ListQuery; answer: (outcome: Outcome<ClaimPage>) => void }[] = [];
+    const states: ListState[] = [];
+    const paging = createClaimPager(
+      (query) => new Promise<Outcome<ClaimPage>>((resolve) => asked.push({ query, answer: resolve })),
+      (state) => states.push(state),
+    );
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    paging.start("2   in_review", { status: undefined, owner: undefined, stage: "in_review" });
+    expect(asked[0]?.query).toEqual({ status: undefined, owner: undefined, stage: "in_review" });
+    asked[0]?.answer({ kind: "loaded", value: { data: [claimOf(9)], nextCursor: "cursor-a", stage: "in_review" } });
+    await settle();
+    paging.more();
+    expect(asked[1]?.query).toEqual({ status: undefined, owner: undefined, stage: "in_review", cursor: "cursor-a" });
+    // An API rolled back meanwhile answers the next page without the stage.
+    asked[1]?.answer({ kind: "loaded", value: { data: [claimOf(8)], nextCursor: null } });
+    await settle();
+    expect(states.at(-1)?.view).toEqual({ kind: "stage-filter-not-available" });
   });
 });

@@ -12,6 +12,7 @@ import type { AuditRow, HistoryStore } from "./history.js";
 import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-file.js";
 import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
+import type { StageMove } from "./stages.js";
 
 const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
 
@@ -51,6 +52,7 @@ const CLAIM: Claim = {
   deductibleCents: null,
   assignBy: null,
   decideBy: null,
+  stage: "filed",
 };
 
 /** Claim 6 of organisation 1, approved by Jordan, and owned by Morgan since Jordan gave it to Morgan. */
@@ -65,6 +67,7 @@ const DECIDED: Claim = {
   ownerId: 4,
   assignedBy: "Jordan Made-up",
   assignedOn: "2026-07-21",
+  stage: "decided",
 };
 
 /** The people of organisation 1 who may own claims. */
@@ -112,6 +115,9 @@ function oneClaim(): ClaimStore {
     editDetails: vi.fn(async (tenant: number, id: number, change: DetailsChange, version: number) =>
       tenant === 1 && id === CLAIM.id && version === CLAIM.detailsVersion ? { ...CLAIM, ...change, detailsVersion: version + 1 } : undefined,
     ),
+
+    // Claim 4 is at filed; a move from there changes it, any other changes nothing.
+    moveStage: vi.fn(async (tenant: number, id: number, move: StageMove) => (tenant === 1 && id === CLAIM.id && move.from === CLAIM.stage ? { ...CLAIM, stage: move.to } : undefined)),
   };
 }
 
@@ -257,7 +263,7 @@ describe("the claim routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app);
     const res = await request(app).get(LIST).set("Cookie", cookie);
-    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null, owner: null, incidentDetails: true }]);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null, owner: null, stage: null, incidentDetails: true }]);
   });
 
   it("names who decided a claim and their note, in the list and the detail", async () => {
@@ -473,7 +479,7 @@ describe("the claim routes", () => {
 
   it("answers 503 when the database is out", async () => {
     const fail = () => Promise.reject(new Error("made up"));
-    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail, owners: fail, findOwner: fail, take: fail, assign: fail, editDetails: fail };
+    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail, owners: fail, findOwner: fail, take: fail, assign: fail, editDetails: fail, moveStage: fail };
     const app = appWith(out);
     const { cookie, csrf } = await signIn(app);
     for (const res of [
@@ -647,6 +653,85 @@ describe("the owner routes", () => {
       expect(res.status).toBe(404);
       expectErrorShape(res.body, "not_found");
     }
+  });
+});
+
+describe("the stage route", () => {
+  const STAGE = `${LIST}/4/stage`;
+
+  it("moves the stage for a handler, as the signed-in person, with the whole claim, never kept", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(STAGE).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ stage: "gathering_evidence", currentStage: "filed" });
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { ...CLAIM, stage: "gathering_evidence" }]);
+    expect(claims.moveStage).toHaveBeenCalledWith(
+      1,
+      4,
+      { from: "filed", to: "gathering_evidence", status: null, permission: "claims.stage" },
+      "avery@example.com",
+      ["handler", "adjuster", "manager"],
+      { kind: "person", personId: 3 },
+    );
+  });
+
+  it("answers 401 without a session, and moves nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { csrf } = await signIn(app, "avery@example.com");
+    // The CSRF token comes from the cookie of a session, so without a session only the cookie of the token is sent.
+    const res = await request(app).post(STAGE).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf).send({ stage: "in_review", currentStage: "filed" });
+    expect(res.status).toBe(401);
+    expectErrorShape(res.body, "not_signed_in");
+    expect(claims.moveStage).not.toHaveBeenCalled();
+  });
+
+  it("refuses without the CSRF token, and moves nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(STAGE).set("Cookie", cookie).send({ stage: "in_review", currentStage: "filed" });
+    expect(res.status).toBe(403);
+    expectErrorShape(res.body, "csrf_failed");
+    expect(claims.moveStage).not.toHaveBeenCalled();
+  });
+
+  it("answers a form with 415, and moves nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(STAGE).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("stage=in_review&currentStage=filed");
+    expect(res.status).toBe(415);
+    expectErrorShape(res.body, "unsupported_body");
+    expect(claims.moveStage).not.toHaveBeenCalled();
+  });
+
+  it("answers a move from a stage the claim left with 409 stage_changed, in exactly the error shape", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(STAGE).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ stage: "in_review", currentStage: "gathering_evidence" });
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([
+      409,
+      "no-store",
+      { error: { code: "stage_changed", message: "Someone moved this claim to another stage first. Reload it to see where it is now." } },
+    ]);
+  });
+
+  it("answers a move the status does not allow with 422 stage_not_allowed", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/6/stage`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ stage: "closed", currentStage: "decided" });
+    expect([res.status, res.body]).toEqual([422, { error: { code: "stage_not_allowed", message: "This claim cannot move to that stage." } }]);
+  });
+
+  it("answers 404 for a claim of another organisation, and moves nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "riley@example.com");
+    const res = await request(app).post(STAGE).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ stage: "in_review", currentStage: "filed" });
+    expect(res.status).toBe(404);
+    expectErrorShape(res.body, "not_found");
+    expect(claims.moveStage).not.toHaveBeenCalled();
   });
 });
 

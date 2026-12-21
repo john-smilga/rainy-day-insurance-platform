@@ -3,6 +3,7 @@ import { causeLabel } from "./claim-file";
 import { bodyOf } from "./claims";
 import { fileSize, kindOf } from "./documents";
 import { money } from "./money";
+import { stageLabel } from "./stages";
 
 /** Who made a change: a person of the organisation, the system itself, or nobody the database was told of. */
 export type HistoryActor = { kind: "person"; id: number } | { kind: "system" } | { kind: "unknown" };
@@ -160,8 +161,17 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
     case "claim.recorded": {
       const status = textOf(after, "status");
       const owner = ownerOf(after);
+      const stage = textOf(after, "stage");
       const text = `${actor} recorded the claim when its history began.`;
-      return status !== undefined && owner !== undefined ? { text, detail: `Status ${status}, owner ${owner === null ? "Unassigned" : name(owner)}.` } : { text };
+      if (status === undefined || owner === undefined) return { text };
+      const ownerName = owner === null ? "Unassigned" : name(owner);
+      return { text, detail: stage === undefined ? `Status ${status}, owner ${ownerName}.` : `Status ${status}, stage ${stageLabel(stage)}, owner ${ownerName}.` };
+    }
+    case "claim.stage_changed": {
+      const from = textOf(before, "stage");
+      const to = textOf(after, "stage");
+      if (from === undefined || to === undefined) return { text: `${actor} changed the stage.` };
+      return { text: `${actor} moved the claim to ${stageLabel(to)}.`, detail: `From ${stageLabel(from)}.` };
     }
     case "document.recorded":
       return { text: `${actor} recorded ${textOf(after, "fileName") ?? "a document"} when the history began.` };

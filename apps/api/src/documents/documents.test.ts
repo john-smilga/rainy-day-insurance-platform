@@ -49,6 +49,7 @@ const claims: ClaimStore = {
   take: async () => undefined,
   assign: async () => undefined,
   editDetails: async () => undefined,
+  moveStage: async () => undefined,
 };
 
 function memoryFiles() {

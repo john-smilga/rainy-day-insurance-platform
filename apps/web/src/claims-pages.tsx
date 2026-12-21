@@ -38,6 +38,7 @@ import {
   OWNER_FILTERS,
   type OwnerFilter,
   ownerFromSearch,
+  stageFromSearch,
   statusFromSearch,
   UNCONFIRMED_MESSAGE,
 } from "./claims";
@@ -49,6 +50,8 @@ import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleA
 import { centsFromDollars, money } from "./money";
 import { allows, isOwnClaim } from "./permissions";
 import type { Organisation, Session } from "./session";
+import { StageSection } from "./stage-section";
+import { type Stage, stageColor, stageLabel, STAGES } from "./stages";
 
 // Kept with the claim's details since they show there too; named here as well for the pages that use them.
 export { DECIDED_BEFORE_SIGN_IN, NOT_RECORDED, statusColor, UNASSIGNED, UNKNOWN_OWNER } from "./claim-file";
@@ -151,7 +154,7 @@ export function Description({ text }: { text: string }) {
 }
 
 /** The claims that are shown, with a way to the next page. Without state, so a test can draw it. */
-export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView; onLoadMore: () => void; onClearOwner?: () => void }) {
+export function ClaimTable({ view, onLoadMore, onClearOwner, onClearStage }: { view: ListView; onLoadMore: () => void; onClearOwner?: () => void; onClearStage?: () => void }) {
   if (view.kind === "loading") return <Text className="mt-4">Loading…</Text>;
   if (view.kind === "signed-out") return <SignInLink what="your claims" />;
   if (view.kind === "not-available") return <Text className="mt-4">{NOT_AVAILABLE}</Text>;
@@ -167,10 +170,24 @@ export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView;
       </div>
     );
   }
+  if (view.kind === "stage-filter-not-available") {
+    return (
+      <div className="mt-4 flex flex-col items-start gap-4">
+        <Text>{STAGE_FILTER_NOT_AVAILABLE}</Text>
+        {onClearStage && (
+          <Button plain onClick={onClearStage}>
+            {SHOW_EVERY_STAGE}
+          </Button>
+        )}
+      </div>
+    );
+  }
   if (view.kind === "failed") return <Text className="mt-4">The claims cannot be loaded right now.</Text>;
   if (view.claims.length === 0) return <Text className="mt-4">There are no claims here.</Text>;
   // An older API names no owners, so the column is left out rather than shown empty.
   const withOwner = view.claims.some((claim) => claim.ownerId !== undefined);
+  // An older API names no stages either.
+  const withStage = view.claims.some((claim) => claim.stage !== undefined);
   return (
     <>
       <Table className="mt-4">
@@ -181,6 +198,7 @@ export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView;
             <TableHeader>Holder</TableHeader>
             <TableHeader>What happened</TableHeader>
             <TableHeader>Status</TableHeader>
+            {withStage && <TableHeader>Stage</TableHeader>}
             {withOwner && <TableHeader>Owner</TableHeader>}
             <TableHeader className="text-right">Amount</TableHeader>
             <TableHeader>Reported</TableHeader>
@@ -198,6 +216,7 @@ export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView;
               <TableCell>
                 <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>
               </TableCell>
+              {withStage && <TableCell>{stageCell(claim)}</TableCell>}
               {withOwner && <TableCell>{ownerCell(claim)}</TableCell>}
               <TableCell className="text-right tabular-nums">{money(claim.amountCents)}</TableCell>
               <TableCell className="tabular-nums">{claim.reportedOn}</TableCell>
@@ -222,7 +241,16 @@ export const ownerCell = (claim: Pick<Claim, "owner" | "ownerId">) => (claim.own
 export const OWNER_FILTER_NOT_AVAILABLE = "Filtering by owner is not available yet.";
 export const SHOW_EVERY_OWNER = "Show claims of every owner";
 
-/** The query part of a list address, which both filters are read from. */
+/** The stage in the list: a row from an older API, on a page mixed with newer rows, names no stage at all. */
+export function stageCell(claim: Pick<Claim, "stage">): ReactNode {
+  if (claim.stage === undefined) return UNKNOWN_STAGE;
+  return <Badge color={stageColor(claim.stage)}>{stageLabel(claim.stage)}</Badge>;
+}
+export const UNKNOWN_STAGE = "Unknown";
+export const STAGE_FILTER_NOT_AVAILABLE = "Filtering by stage is not available yet.";
+export const SHOW_EVERY_STAGE = "Show claims of every stage";
+
+/** The query part of a list address, which every filter is read from. */
 export const searchOf = (address: string) => (address.includes("?") ? address.slice(address.indexOf("?")) : "");
 
 /**
@@ -232,19 +260,23 @@ export const searchOf = (address: string) => (address.includes("?") ? address.sl
 export function ClaimListTools({
   status,
   owner,
+  stage,
   view,
   canFile,
   canOwn,
   onStatus,
   onOwner,
+  onStage,
 }: {
   status: ClaimStatus | undefined;
   owner: OwnerFilter | undefined;
+  stage?: Stage | undefined;
   view: ListView;
   canFile: boolean;
   canOwn: boolean;
   onStatus: (value: string) => void;
   onOwner: (value: string) => void;
+  onStage?: (value: string) => void;
 }) {
   return (
     <div className="mt-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
@@ -268,6 +300,17 @@ export function ClaimListTools({
             <option value="unassigned">{UNASSIGNED}</option>
           </Select>
         </Field>
+        <Field className="w-full sm:w-48">
+          <Label>Stage</Label>
+          <Select name="stage" value={stage ?? ""} onChange={(event) => onStage?.(event.target.value)}>
+            <option value="">Every stage</option>
+            {STAGES.map((item) => (
+              <option key={item} value={item}>
+                {stageLabel(item)}
+              </option>
+            ))}
+          </Select>
+        </Field>
       </div>
       {view.kind === "shown" && canFile && <Button href="/claims/new">File a claim</Button>}
     </div>
@@ -280,45 +323,63 @@ export function ClaimListTools({
  */
 export const ownerFilterFor = (owner: OwnerFilter | undefined, canOwn: boolean): OwnerFilter | undefined => (owner === "mine" && !canOwn ? undefined : owner);
 
-/** The list of the organisation's claims. Both filters are kept in the address. */
-/** `confirmedBy` changes each time the session confirms the same person again, as after coming back to the page. */
+/**
+ * The addresses of the list after a change of one filter, from the filters the address holds now. Each keeps the
+ * other filters; a value that is no filter clears that one.
+ */
+export function listAddresses({ status, owner, stage }: { status: ClaimStatus | undefined; owner: OwnerFilter | undefined; stage: Stage | undefined }) {
+  return {
+    status: (value: string) => claimsAddress(CLAIM_STATUSES.find((item) => item === value), owner, stage),
+    owner: (value: string) => claimsAddress(status, OWNER_FILTERS.find((item) => item === value), stage),
+    stage: (value: string) => claimsAddress(status, owner, STAGES.find((item) => item === value)),
+    clearOwner: claimsAddress(status, undefined, stage),
+    clearStage: claimsAddress(status, owner),
+  };
+}
+
+/**
+ * The list of the organisation's claims. Every filter is kept in the address. `confirmedBy` changes each time the
+ * session confirms the same person again, as after coming back to the page.
+ */
 function ClaimList({ organisation, confirmedBy }: { organisation: Organisation; confirmedBy: Session }) {
-  // Both filters are read from the address, so what it says and what is shown never part.
+  // The filters are read from the address, so what it says and what is shown never part.
   const [search, setSearch] = useState(() => window.location.search);
   const status = statusFromSearch(search);
   const ownerChoice = ownerFromSearch(search);
+  const stage = stageFromSearch(search);
   const canOwn = allows(confirmedBy, "claims.own");
   const owner = ownerFilterFor(ownerChoice, canOwn);
-  const key = `${organisation.id} ${status ?? ""} ${ownerChoice ?? ""}`;
+  const key = `${organisation.id} ${status ?? ""} ${ownerChoice ?? ""} ${stage ?? ""}`;
   const [state, setState] = useState<ListState>();
   const [pager] = useState(() => createClaimPager((query, signal) => loadClaims(organisation.id, query, signal), setState));
-  // Only what belongs to this organisation and filter counts, so a late answer for another never shows.
+  // Only what belongs to this organisation and these filters counts, so a late answer for another never shows.
   const view: ListView = state?.key === key ? state.view : { kind: "loading" };
 
   useEffect(() => {
-    pager.start(key, { status, owner, asked: ownerChoice });
-  }, [pager, key, status, owner, ownerChoice, confirmedBy]);
+    pager.start(key, { status, owner, asked: ownerChoice, stage });
+  }, [pager, key, status, owner, ownerChoice, stage, confirmedBy]);
   useEffect(() => () => pager.stop(), [pager]);
 
   const go = (address: string) => {
     window.history.replaceState(null, "", address);
     setSearch(searchOf(address));
   };
-  const changeStatus = (value: string) => go(claimsAddress(CLAIM_STATUSES.find((item) => item === value), ownerChoice));
-  const changeOwner = (value: string) => go(claimsAddress(status, OWNER_FILTERS.find((item) => item === value)));
+  const addresses = listAddresses({ status, owner: ownerChoice, stage });
 
   return (
     <>
       <ClaimListTools
         status={status}
         owner={owner}
+        stage={stage}
         view={view}
         canFile={allows(confirmedBy, "claims.file")}
         canOwn={canOwn}
-        onStatus={changeStatus}
-        onOwner={changeOwner}
+        onStatus={(value) => go(addresses.status(value))}
+        onOwner={(value) => go(addresses.owner(value))}
+        onStage={(value) => go(addresses.stage(value))}
       />
-      <ClaimTable view={view} onLoadMore={() => pager.more()} onClearOwner={() => go(claimsAddress(status))} />
+      <ClaimTable view={view} onLoadMore={() => pager.more()} onClearOwner={() => go(addresses.clearOwner)} onClearStage={() => go(addresses.clearStage)} />
     </>
   );
 }
@@ -806,14 +867,17 @@ type StackProps = DecisionSectionProps & {
   canAssign: boolean;
   /** Whether the person's role may correct the incident details. */
   canEdit: boolean;
+  /** Whether the person's role may move the stage before the decision, and after it. */
+  canStage: boolean;
+  canClose: boolean;
   personId: number | null | undefined;
 };
 
 /**
- * The incident details, the owner, the decision, the documents and the history of one claim, drawn with the page's
- * sending state. Without state.
+ * The incident details, the stage, the owner, the decision, the documents and the history of one claim, drawn with the
+ * page's sending state. Without state.
  */
-export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, canEdit, personId, reloading, ...decision }: StackProps) {
+export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, canEdit, canStage, canClose, personId, reloading, ...decision }: StackProps) {
   const { organisationId, claim } = decision;
   const { canDecide: _canDecide, ownClaim: _ownClaim, ...changes } = decision;
   return (
@@ -827,6 +891,7 @@ export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canO
           if (decision.seenVersion === before) decision.onSeenVersion?.(after);
         }}
       />
+      <StageSection {...changes} canStage={canStage} canClose={canClose} reloading={reloading} />
       <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
@@ -985,6 +1050,8 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           canOwn={allows(confirmedBy, "claims.own")}
           canAssign={allows(confirmedBy, "claims.assign")}
           canEdit={allows(confirmedBy, "claims.edit")}
+          canStage={allows(confirmedBy, "claims.stage")}
+          canClose={allows(confirmedBy, "claims.close")}
           personId={confirmedBy.kind === "signed-in" ? confirmedBy.personId : undefined}
           onAttempt={() => loads.attempt()}
           onAnswered={(attemptAt) => loads.answered(attemptAt)}

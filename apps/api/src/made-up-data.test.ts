@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, test } from "vitest";
 import { AUDIT_FIELDS } from "./audit.js";
 import { CAUSES } from "./claims.js";
-import { assignersOf, COVER, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
+import { assignersOf, COVER, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person, stageFor } from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
+import { STAGES } from "./stages.js";
 
 const size = { tenants: 7, policiesPerTenant: 20 };
 const everything = () => makeTenants(size).map((tenant) => ({ tenant, ...makePolicies(tenant, size) }));
@@ -260,7 +261,7 @@ describe("the history of the seed", () => {
     const states = entries.filter((entry) => entry.action === "claim.recorded");
     expect(states.map((entry) => [entry.claimId, entry.actorType, entry.actorId, entry.occurredAt])).toEqual(claims.map((claim) => [claim.id, "system", null, null]));
     expect(states.map((entry) => entry.newValues)).toEqual(
-      claims.map((claim) => ({ status: claim.status, decisionNote: null, decidedOn: claim.decidedOn, decidedById: null, ownerId: claim.ownerId })),
+      claims.map((claim) => ({ status: claim.status, decisionNote: null, decidedOn: claim.decidedOn, decidedById: null, ownerId: claim.ownerId, stage: claim.stage })),
     );
     expect(entries.map((entry) => entry.action)).toEqual([...filings, ...changes, ...states].map((entry) => entry.action));
     expect(entries.some((entry) => entry.action === "claim.decided")).toBe(false);
@@ -291,5 +292,39 @@ describe("the history of the seed", () => {
   it("gives the same rows twice", () => {
     const { claims, assignments } = seeded(1);
     expect(makeAuditEntries(claims, assignments)).toEqual(makeAuditEntries([...claims].reverse(), [...assignments].reverse()));
+  });
+});
+
+describe("the stages of the seed", () => {
+  const FITS: Record<string, readonly string[]> = {
+    open: ["filed", "gathering_evidence", "in_review"],
+    "in review": ["filed", "gathering_evidence", "in_review"],
+    approved: ["decided", "paying", "closed"],
+    rejected: ["decided", "closed"],
+  };
+  const tenant = makeTenants({ tenants: 1, policiesPerTenant: 100 })[0];
+
+  it("gives every claim a stage that fits its status, as the database checks", () => {
+    if (tenant === undefined) throw new Error("no tenant");
+    for (const claim of makePolicies(tenant, { tenants: 1, policiesPerTenant: 100 }).claims) expect(FITS[claim.status]).toContain(claim.stage);
+  });
+
+  it("shows every stage in an organisation of 100 policies", () => {
+    if (tenant === undefined) throw new Error("no tenant");
+    const stages = new Set(makePolicies(tenant, { tenants: 1, policiesPerTenant: 100 }).claims.map((claim) => claim.stage));
+    expect([...stages].toSorted()).toEqual([...STAGES].toSorted());
+  });
+
+  it.each([
+    ["open", 0, "filed"],
+    ["open", 1, "gathering_evidence"],
+    ["in review", 1, "in_review"],
+    ["approved", 0, "decided"],
+    ["approved", 1, "paying"],
+    ["approved", 2, "closed"],
+    ["rejected", 0, "decided"],
+    ["rejected", 1, "closed"],
+  ] as const)("gives a claim %s in round %i the stage %s", (status, round, stage) => {
+    expect(stageFor(status, round)).toBe(stage);
   });
 });

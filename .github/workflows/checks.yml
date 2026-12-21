@@ -267,6 +267,8 @@ jobs:
           # The rules the history must keep, as plain questions. One line per broken rule, with its count; nothing when all hold.
           # "After the start" means a claim above the highest one when the history began, and a row above the last one the
           # migration or the seed wrote itself. Every such row came from a trigger. The moment of the start is never compared.
+          # STAGE_HISTORY_FROM is the highest row before the stages were added, where a database was migrated from before
+          # them: decisions up to it have no move to decided. 0 for a seeded database.
           problems_sql() {
             cat <<SQL
           WITH start AS (SELECT last_claim_before, last_audit_before FROM audit_log_start),
@@ -312,6 +314,32 @@ jobs:
             -- Every claim, from before the start too: each starts at version 1, and only a correction with its row moves it.
             SELECT 'claim whose version differs from its history', count(*) FROM claims
             WHERE claims.details_version <> 1 + (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.details_changed' AND a.tenant_id = claims.tenant_id AND a.claim_id = claims.id)
+            UNION ALL
+            -- The newest row that holds the stage gives it. Without one, a claim from before the stages has the stage the
+            -- migration gave its status, and one filed after them is still filed until its decision, whatever its status.
+            SELECT 'claim whose stage differs from its history', count(*) FROM claims
+            LEFT JOIN LATERAL (
+              SELECT a.new_values ->> 'stage' AS stage FROM audit_log AS a
+              WHERE a.tenant_id = claims.tenant_id AND a.claim_id = claims.id AND a.action IN ('claim.recorded', 'claim.stage_changed') AND a.new_values ? 'stage'
+              ORDER BY a.id DESC LIMIT 1
+            ) AS latest ON true
+            WHERE coalesce(latest.stage, CASE
+              WHEN claims.status IN ('approved', 'rejected') THEN 'decided'
+              WHEN claims.status = 'in review' AND NOT EXISTS (
+                SELECT 1 FROM audit_log AS a
+                WHERE a.action = 'claim.filed' AND a.tenant_id = claims.tenant_id AND a.claim_id = claims.id AND a.id > ${STAGE_HISTORY_FROM:-0}
+              ) THEN 'in_review'
+              ELSE 'filed'
+            END) IS DISTINCT FROM claims.stage
+            UNION ALL
+            SELECT 'decision without its move to decided', count(*) FROM audit_log AS decision
+            -- A change of the status to in review keeps the stage, though the history calls it claim.decided.
+            WHERE decision.action = 'claim.decided' AND (decision.new_values ->> 'status') IN ('approved', 'rejected') AND decision.id > ${STAGE_HISTORY_FROM:-0}
+              AND (
+                SELECT count(*) FROM audit_log AS a
+                WHERE a.action = 'claim.stage_changed' AND a.tenant_id = decision.tenant_id AND a.claim_id = decision.claim_id
+                  AND (a.new_values ->> 'stage') = 'decided' AND a.request_id IS NOT DISTINCT FROM decision.request_id AND a.occurred_at = decision.occurred_at
+              ) <> 1
             UNION ALL
             SELECT 'claim decided more than once', count(*) FROM (
               SELECT 1 FROM audit_log WHERE action = 'claim.decided' GROUP BY tenant_id, claim_id HAVING count(*) > 1
@@ -394,7 +422,10 @@ jobs:
           test "$(query 'SELECT count(*) FROM claims JOIN tenants ON tenants.id = claims.tenant_id WHERE claims.assign_by IS DISTINCT FROM claims.reported_on + coalesce(tenants.assign_within_days, 1) OR claims.decide_by IS DISTINCT FROM claims.reported_on + coalesce(tenants.decide_within_days, 30)')" = 0
           # Every claim has its three incident facts, an incident on or before its report, and its first version.
           test "$(query 'SELECT count(*) FROM claims WHERE incident_on IS NULL OR incident_place IS NULL OR cause IS NULL OR incident_on > reported_on OR details_version <> 1')" = 0
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname IN ('claims_deadlines', 'claims_details_version')")" = 'claims_deadlines O,claims_details_version O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname IN ('claims_deadlines', 'claims_details_version', 'claims_stage')")" = 'claims_deadlines O,claims_details_version O,claims_stage O'
+          # Every stage is in the first company, and each claim's stage fits its status, as the constraint also holds.
+          test "$(query "SELECT string_agg(stage, ',' ORDER BY stage) FROM (SELECT DISTINCT stage FROM claims WHERE tenant_id = 1) AS stages")" = 'closed,decided,filed,gathering_evidence,in_review,paying'
+          test "$(query "SELECT count(*) FROM claims WHERE NOT ((status IN ('open', 'in review') AND stage IN ('filed', 'gathering_evidence', 'in_review')) OR (status = 'approved' AND stage IN ('decided', 'paying', 'closed')) OR (status = 'rejected' AND stage IN ('decided', 'closed')))")" = 0
           # A claim from before the start of the history, corrected twice: without the row of its first correction, its
           # version no longer matches its history. Undone at once, so nothing of it stays.
           recorded=$(query "SELECT min(id) FROM claims WHERE status IN ('open', 'in review')")
@@ -567,15 +598,16 @@ jobs:
           test "$(as_main "SELECT count(*) FROM audit_log WHERE id > $boundary AND actor_type <> 'unknown'")" = 0
           test "$(as_main "SELECT count(*) FROM audit_log WHERE id <= $boundary")" = "$(as_main "SELECT count(*) FROM audit_log WHERE action IN ('claim.recorded', 'document.recorded') OR actor_type = 'person'")"
 
-          # 5. Writes as plan 29's API makes them, naming nobody: one row each, by an unknown author, with no request.
+          # 5. Writes as plan 29's API makes them, naming nobody: one row each, by an unknown author, with no request, and a
+          # decision one more for its move to decided.
           last=$(as_main 'SELECT max(id) FROM audit_log')
           claim=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by) VALUES (1, 1, 'open', 'Made-up hail', 6000, current_date, 'web', 3) RETURNING id")
           as_api "UPDATE claims SET status = 'approved', decided_on = current_date, decided_by = 4, decision_note = 'Made-up note' WHERE id = $claim"
           as_api "WITH changed AS (UPDATE claims SET owner_id = 3 WHERE id = $claim RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed"
           as_api "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('2f4e6a8c-1b3d-4e5f-9a7b-6c5d4e3f2a1b', 1, $claim, 'made-up.pdf', 'application/pdf', 10, 3)"
           test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || coalesce(actor_id::text, '-') || ' ' || coalesce(request_id::text, '-'), ',' ORDER BY id) FROM audit_log WHERE id > $last")" = \
-            'claim.filed unknown - -,claim.decided unknown - -,claim.owner_changed unknown - -,document.uploaded unknown - -'
-          # 6. The same four, naming a person of the claim's company and a request: one row each, by that person.
+            'claim.filed unknown - -,claim.decided unknown - -,claim.stage_changed unknown - -,claim.owner_changed unknown - -,document.uploaded unknown - -'
+          # 6. The same four, naming a person of the claim's company and a request: the same rows, by that person.
           last=$(as_main 'SELECT max(id) FROM audit_log')
           request=5b0e9a1c-7d2f-4a3b-8c4d-9e0f1a2b3c4d
           named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true), set_config('rainy_day.request_id', '$request', true); $2; COMMIT"; }
@@ -584,7 +616,7 @@ jobs:
           as_api "$(named 1 "WITH changed AS (UPDATE claims SET owner_id = 4 WHERE id = $claim RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed")" > /dev/null
           as_api "$(named 3 "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('3a5c7e9b-2d4f-4a6b-8c0d-1e2f3a4b5c6d', 1, $claim, 'made-up.pdf', 'application/pdf', 10, 3)")" > /dev/null
           test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || actor_id || ' ' || request_id, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = \
-            "claim.filed person 3 $request,claim.decided person 4 $request,claim.owner_changed person 1 $request,document.uploaded person 3 $request"
+            "claim.filed person 3 $request,claim.decided person 4 $request,claim.stage_changed person 4 $request,claim.owner_changed person 1 $request,document.uploaded person 3 $request"
           # A person of another company is refused, and the change with it.
           if as_api "$(named 2 "UPDATE claims SET owner_id = 3 WHERE id = $claim")" > /dev/null 2>&1; then echo "A person of another company was named." >&2; exit 1; fi
           test "$(as_main "SELECT owner_id FROM claims WHERE id = $claim")" = 4
@@ -681,6 +713,9 @@ jobs:
           as_api "$(named 1 "WITH changed AS (UPDATE claims SET owner_id = 3 WHERE id = $owned RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed")" > /dev/null
           echo "Claims $open_claim, $decided and $owned are open, decided and owned."
           history_before=$(as_main 'SELECT count(*) FROM audit_log')
+          # The decision above was made before the stages, so it has no move to decided.
+          STAGE_HISTORY_FROM=$(as_main 'SELECT coalesce(max(id), 0) FROM audit_log')
+          export STAGE_HISTORY_FROM
 
           # 3. The image's full migration.
           migrate_with
@@ -756,6 +791,124 @@ jobs:
           test "$(state)" = "$before"
 
           # 11. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
+      - name: The claim-stage migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_claim_stage_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d "$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused with this error code, for the API's user or the main user.
+          api_refuses() {
+            local answer
+            if answer=$(as_api_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+          }
+          main_refuses() {
+            local answer
+            if answer=$(as_main_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          # A write of the API naming a person, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true); $2; COMMIT"; }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0011, as plan 33's API left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 11 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 11))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 12
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.columns WHERE table_name = 'claims' AND column_name = 'stage'")" = 0
+
+          # 2. Made-up rows: two companies, four people, a policy each, and an open, an in-review, an approved and a
+          # rejected claim, written as plan 33's API writes them.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 1500, '2026-01-02')"
+          file() { as_api "$(named 3 "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause) VALUES (1, 1, 'open', 'Made-up claim', 5000, '2026-03-01', 'web', 3, '2026-02-28', 'Made-up Lane 1, Drizzleton', 'storm') RETURNING id")" | tail -n 1; }
+          decide() { as_api "$(named 4 "UPDATE claims SET status = '$2', decision_note = NULL, decided_on = current_date, decided_by = 4 WHERE tenant_id = 1 AND id = $1 AND status IN ('open', 'in review')")" > /dev/null; }
+          open_claim=$(file)
+          in_review=$(file)
+          as_api "$(named 4 "UPDATE claims SET status = 'in review' WHERE id = $in_review")" > /dev/null
+          approved=$(file)
+          decide "$approved" approved
+          rejected=$(file)
+          decide "$rejected" rejected
+          history_before=$(as_main 'SELECT count(*) FROM audit_log')
+          # The two decisions above were made before the stages, so they have no move to decided.
+          STAGE_HISTORY_FROM=$(as_main 'SELECT coalesce(max(id), 0) FROM audit_log')
+          export STAGE_HISTORY_FROM
+
+          # 3. The image's full migration.
+          migrate_with
+
+          # 4. No history written, and each claim at the stage of its status.
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = "$history_before"
+          stages() { as_main "SELECT string_agg(stage, ',' ORDER BY id) FROM claims WHERE id IN ($open_claim, $in_review, $approved, $rejected)"; }
+          test "$(stages)" = 'filed,in_review,decided,decided'
+          test -z "$(audit_problems "$database")"
+
+          # 5. A decision as plan 33's API writes it moves the claim to decided, with one row after the decision's. A filing
+          # as it writes it starts at filed.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          decide "$open_claim" approved
+          test "$(as_main "SELECT stage FROM claims WHERE id = $open_claim")" = decided
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_id, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = 'claim.decided 4,claim.stage_changed 4'
+          test "$(as_main "SELECT old_values::text || ' ' || new_values::text FROM audit_log WHERE id > $last AND action = 'claim.stage_changed'")" = '{"stage": "filed"} {"stage": "decided"}'
+          fresh=$(file)
+          test "$(as_main "SELECT stage FROM claims WHERE id = $fresh")" = filed
+
+          # 6. As the API's user: an allowed move works and writes one row; a filing that names the stage is refused.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "UPDATE claims SET stage = 'in_review' WHERE id = $fresh")" > /dev/null
+          test "$(as_main "SELECT string_agg(action || ' ' || old_values::text || ' ' || new_values::text, ',') FROM audit_log WHERE id > $last")" = 'claim.stage_changed {"stage": "filed"} {"stage": "in_review"}'
+          api_refuses "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, stage) VALUES (1, 1, 'open', 'Made-up', 100, current_date, 'in_review')" 42501
+
+          # 7. Refused moves leave the claims and the history as they were: moves the stage fits its status but that are no
+          # move, moves that do not fit, and any change of a decision, its status, note, day or decider.
+          state() { as_main 'SELECT id, status, stage, decision_note, decided_on, decided_by FROM claims ORDER BY id' | sha256sum; as_main 'SELECT count(*) FROM audit_log'; }
+          before=$(state)
+          for change in \
+            "UPDATE claims SET stage = 'closed' WHERE id = $approved" \
+            "UPDATE claims SET stage = 'filed' WHERE id = $fresh" \
+            "UPDATE claims SET stage = 'decided' WHERE id = $fresh" \
+            "UPDATE claims SET stage = 'closed' WHERE id = $in_review" \
+            "UPDATE claims SET stage = 'paying' WHERE id = $rejected" \
+            "UPDATE claims SET status = 'approved', stage = 'paying' WHERE id = $rejected" \
+            "UPDATE claims SET status = 'rejected' WHERE id = $approved" \
+            "UPDATE claims SET decision_note = 'Made-up later note' WHERE id = $approved" \
+            "UPDATE claims SET decided_on = decided_on + 1 WHERE id = $open_claim" \
+            "UPDATE claims SET decided_by = 1 WHERE id = $rejected"; do
+            api_refuses "$(named 1 "$change")" 23514
+          done
+          # The trigger and the constraints hold for the main user too.
+          main_refuses "UPDATE claims SET stage = 'paying' WHERE id = $in_review" 23514
+          main_refuses "UPDATE claims SET decision_note = 'Made-up later note' WHERE id = $rejected" 23514
+          test "$(state)" = "$before"
+          test -z "$(audit_problems "$database")"
+
+          # 8. Running the migration again changes nothing, and its checks still pass.
+          everything() { for table in tenants policies claims audit_log; do as_main "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          before=$(everything)
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 9. Gone again.
           rm -rf "$older"
           query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
@@ -1112,6 +1265,7 @@ jobs:
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
           import { answerOrganisationOverview, createOrganisationLookup } from "/app/dist/organisations.js";
           import { createOrganisationOverview } from "/app/dist/overview.js";
+          import { answerStageMove } from "/app/dist/stages.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
@@ -1185,6 +1339,20 @@ jobs:
               ensure((await cause()) === kept, `the cause ${key} tried to change stays`);
             }
 
+            // 2c. Moving the stage of a filed claim: every role that works claims, never an admin.
+            const toEvidence = { stage: "gathering_evidence", currentStage: "filed" };
+            const stageOf = async (id) => (await query("SELECT stage FROM claims WHERE id = $1", [id])).rows[0].stage;
+            for (const key of ["avery", "morgan", "jordan", "taylor", "casey", "riley"]) {
+              const filed = await answerFiling(person[key].email, own(person[key]), newClaim(person[key]), parts);
+              const moved = await answerStageMove(person[key].email, own(person[key]), String(filed.body.id), toEvidence, parts);
+              ensure(moved.status === 200 && moved.body.stage === "gathering_evidence", `${key} moves the stage`);
+            }
+            for (const key of ["quinn", "drew"]) {
+              const claim = (await query("SELECT min(id) AS id FROM claims WHERE tenant_id = $1 AND stage = 'filed'", [person[key].tenantId])).rows[0].id;
+              ensure(refused(await answerStageMove(person[key].email, own(person[key]), String(claim), toEvidence, parts), "not_permitted"), `${key} cannot move the stage`);
+              ensure((await stageOf(claim)) === "filed", `the stage ${key} tried to move stays`);
+            }
+
             // 3. Uploads by an admin are refused before the file is read.
             for (const key of ["quinn", "drew"]) {
               const read = recordingRead();
@@ -1241,6 +1409,7 @@ jobs:
                 await answerDetailsChange(item.email, organisation, claim, change, parts),
                 await answerDecision(item.email, organisation, claim, "approved", {}, parts),
                 await answerDecision(item.email, organisation, claim, "rejected", {}, parts),
+                await answerStageMove(item.email, organisation, claim, { stage: "gathering_evidence", currentStage: "filed" }, parts),
                 await answerDocumentList(item.email, organisation, claim, documentParts),
                 await answerUpload(item.email, organisation, claim, read, documentParts),
                 await openDocument(item.email, organisation, claim, "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", false, documentParts),
@@ -1500,13 +1669,14 @@ jobs:
             ensure([filed, upload, taken, moved, decided].map((answer) => answer.status).join() === "201,201,200,200,200", "the five changes go through");
             const page = await history(avery.email, "1", claim);
             const ids = page.body.data.map((entry) => BigInt(entry.id));
-            ensure(page.status === 200 && page.body.data.length === 5 && ids.every((id, index) => index === 0 || id < ids[index - 1]), "five entries, newest first");
+            ensure(page.status === 200 && page.body.data.length === 6 && ids.every((id, index) => index === 0 || id < ids[index - 1]), "six entries, newest first");
             ensure(
-              isDeepStrictEqual(page.body.data.map((entry) => entry.action), ["claim.decided", "claim.owner_changed", "claim.owner_changed", "document.uploaded", "claim.filed"]),
-              "the entries are the decision, two changes of owner, the upload and the filing",
+              isDeepStrictEqual(page.body.data.map((entry) => entry.action), ["claim.stage_changed", "claim.decided", "claim.owner_changed", "claim.owner_changed", "document.uploaded", "claim.filed"]),
+              "the entries are the move to decided, the decision, two changes of owner, the upload and the filing",
             );
-            ensure(isDeepStrictEqual(actorsOf(page.body), [morgan.id, jordan.id, avery.id, avery.id, avery.id]), "each entry names who made it");
-            const [decision, , , , filing] = page.body.data;
+            ensure(isDeepStrictEqual(actorsOf(page.body), [morgan.id, morgan.id, jordan.id, avery.id, avery.id, avery.id]), "each entry names who made it");
+            const [stageMove, decision, , , , filing] = page.body.data;
+            ensure(isDeepStrictEqual([stageMove?.before, stageMove?.after], [{ stage: "filed" }, { stage: "decided" }]), "the move shows exactly the stage before and after");
             ensure(isDeepStrictEqual(decision?.after, { status: "approved", decisionNote: note, decidedOn: today }), "the decision shows exactly its status, note and day");
             ensure(isDeepStrictEqual(filing?.after, { amountCents: 4_200, reportedOn: today, channel: "web", incidentOn: null, incidentPlace: null, cause: null }), "the filing shows exactly its amount, day and channel, and no incident facts");
             const text = JSON.stringify(page.body);
@@ -1525,7 +1695,7 @@ jobs:
               cursor = part.body.nextCursor;
               if (cursor === null) break;
             }
-            ensure(sizes.join() === "2,2,1" && cursor === null, "pages of two hold 2, 2 and 1 entries, and the last has no next page");
+            ensure(sizes.join() === "2,2,2" && cursor === null, "pages of two hold 2, 2 and 2 entries, and the last has no next page");
             ensure(isDeepStrictEqual(walked, page.body.data.map((entry) => entry.id)) && new Set(walked).size === walked.length, "the pages hold the same entries as one page, none twice");
 
             // 4. Wrong queries and a claim that does not exist.
@@ -1717,11 +1887,13 @@ jobs:
                   `${avery.name} took the claim.`,
                   `${jordan.name} reassigned the claim from ${avery.name} to ${morgan.name}.`,
                   `${morgan.name} approved the claim.`,
+                  `${morgan.name} moved the claim to Decided.`,
                 ],
               ),
-              "the changes are the filing, the upload, the take, the change of owner and the decision, oldest first",
+              "the changes are the filing, the upload, the take, the change of owner, the decision and its move to decided, oldest first",
             );
-            ensure(isDeepStrictEqual(changes.map(([, , who]) => who), [avery.name, avery.name, avery.name, jordan.name, morgan.name]), "each change names who made it");
+            ensure(isDeepStrictEqual(changes.map(([, , who]) => who), [avery.name, avery.name, avery.name, jordan.name, morgan.name, morgan.name]), "each change names who made it");
+            ensure(claimValue(rows, "Stage") === "Decided", "the stage is Decided");
             ensure(section(rows, "File").find(([, , , event]) => event === "Downloaded by")?.[2] === avery.name, "Avery is named as who downloaded it");
 
             // 4. No account address, request id or key of the audit log.
@@ -1978,6 +2150,203 @@ jobs:
           test -z "$(audit_problems)"
           seed
           test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+      - name: "Claim stages: moves by role, conflicts and history, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
+          # request of its own.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerHistory, createHistoryStore } from "/app/dist/history.js";
+          import { prepareHistoryFile } from "/app/dist/history-file.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
+          import { answerStageMove, moveFor } from "/app/dist/stages.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, createTransaction(pool));
+          const parts = { find, store };
+          const historyParts = { find, claims: store, history: createHistoryStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const fieldOf = (answer) => answer.body?.error?.field;
+          const today = new Date().toISOString().slice(0, 10);
+          const move = (person, organisation, claim, body) => inRequest(() => answerStageMove(person.email, organisation, String(claim), body, parts));
+          const decide = (person, claim, status) => inRequest(() => answerDecision(person.email, "1", String(claim), status, {}, parts));
+          const rowOf = async (claim) => (await query("SELECT status, stage FROM claims WHERE id = $1", [claim])).rows[0];
+          const historyRows = async () => Number((await query("SELECT count(*) AS n FROM audit_log")).rows[0].n);
+          /** A change of the claim held open on its own connection, while another waits behind it on its lock. */
+          async function heldOpen(change, waiting, marker) {
+            const held = await pool.connect();
+            try {
+              await held.query("BEGIN");
+              const onHeld = (sql, values) => held.query(sql, values);
+              const made = await change(createClaimStore(onHeld, (work) => work(onHeld)));
+              const answer = waiting();
+              let waits = false;
+              for (let tries = 0; tries < 40 && !waits; tries += 1) {
+                const { rows } = await query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1", [`%${marker}%`]);
+                waits = rows[0].n > 0;
+                if (!waits) await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+              await held.query("COMMIT");
+              return { made, waits, answer: await answer };
+            } finally {
+              held.release();
+            }
+          }
+          /** Every claim of a list, page by page, with the stage each page says it applied. */
+          async function walk(person, organisation, asked) {
+            const ids = [];
+            const applied = [];
+            let cursor;
+            for (let round = 0; round < 1_000; round += 1) {
+              const page = await inRequest(() => answerClaimList(person.email, organisation, { ...asked, ...(cursor ? { cursor } : {}) }, parts));
+              ids.push(...page.body.data.map((claim) => claim.id));
+              applied.push(page.body.stage);
+              cursor = page.body.nextCursor;
+              if (cursor === null) break;
+            }
+            return { ids, applied };
+          }
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+            const newClaim = async (at) => (await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[at].policyNumber, description: "Made-up hail on the made-up conservatory", amountCents: 2_500 }, parts))).body;
+
+            // 1. Avery files a claim and moves it to gathering evidence; Morgan, who saw it filed, comes too late.
+            const filed = await newClaim(85);
+            const claim = filed.id;
+            ensure(filed.stage === "filed", "a new claim is filed");
+            const toEvidence = await move(avery, "1", claim, { stage: "gathering_evidence", currentStage: "filed" });
+            ensure(toEvidence.status === 200 && toEvidence.body.stage === "gathering_evidence", "avery moves it to gathering evidence");
+            let rows = await historyRows();
+            const late = await move(morgan, "1", claim, { stage: "in_review", currentStage: "filed" });
+            ensure(late.status === 409 && codeOf(late) === "stage_changed", "morgan's move from filed comes too late");
+            ensure((await rowOf(claim)).stage === "gathering_evidence" && (await historyRows()) === rows, "nothing of morgan's move is written");
+
+            // 2. Two moves at once from gathering evidence to in review: one wins, the other is told someone came first.
+            const race = await heldOpen(
+              (held) => held.moveStage(1, claim, moveFor("gathering_evidence", "in_review"), avery.email, rolesWith("claims.stage"), { kind: "person", personId: avery.id }),
+              () => move(morgan, "1", claim, { stage: "in_review", currentStage: "gathering_evidence" }),
+              "SET stage =",
+            );
+            ensure(race.made?.stage === "in_review" && race.waits, "the first move is made and the second waits for it");
+            ensure(race.answer.status === 409 && codeOf(race.answer) === "stage_changed", "of two moves at once only one wins");
+
+            // 3. Moves that do not exist, and bodies that are not a move.
+            for (const stage of ["paying", "decided"]) {
+              const refused = await move(avery, "1", claim, { stage, currentStage: "in_review" });
+              ensure(refused.status === 422 && codeOf(refused) === "stage_not_allowed", `in review to ${stage} is refused`);
+            }
+            for (const wrong of [{ stage: "gathering_evidence", currentStage: "in_review", colour: "made-up" }, { stage: "on_hold", currentStage: "in_review" }, { stage: "in_review", currentStage: "in_review" }]) {
+              ensure((await move(avery, "1", claim, wrong)).status === 400, `${JSON.stringify(wrong)} is refused`);
+            }
+
+            // 4. An admin may not; another organisation's manager never finds the claim.
+            rows = await historyRows();
+            const byAdmin = await move(quinn, "1", claim, { stage: "gathering_evidence", currentStage: "in_review" });
+            ensure(byAdmin.status === 403 && codeOf(byAdmin) === "not_permitted", "quinn may not move the stage");
+            for (const organisation of ["1", "2"]) {
+              ensure((await move(riley, organisation, claim, { stage: "gathering_evidence", currentStage: "in_review" })).status === 404, `riley gets 404 under organisation ${organisation}`);
+            }
+            ensure((await rowOf(claim)).stage === "in_review" && (await historyRows()) === rows, "the claim and its history are unchanged");
+
+            // 5. After a rejection, only a manager closes it, and a rejected claim is never paid.
+            ensure((await decide(morgan, claim, "rejected")).status === 200 && (await rowOf(claim)).stage === "decided", "morgan rejects it, which moves it to decided");
+            const byHandler = await move(avery, "1", claim, { stage: "closed", currentStage: "decided" });
+            ensure(byHandler.status === 403 && codeOf(byHandler) === "not_permitted", "avery may not close it");
+            const paid = await move(jordan, "1", claim, { stage: "paying", currentStage: "decided" });
+            ensure(paid.status === 422 && codeOf(paid) === "stage_not_allowed", "a rejected claim is not paid");
+            ensure((await move(jordan, "1", claim, { stage: "closed", currentStage: "decided" })).status === 200, "jordan closes it");
+            const reopened = await move(jordan, "1", claim, { stage: "paying", currentStage: "closed" });
+            ensure(reopened.status === 422 && codeOf(reopened) === "stage_not_allowed", "a closed claim stays closed");
+
+            // 6. An approved claim is paid, then closed.
+            const second = (await newClaim(86)).id;
+            ensure((await decide(morgan, second, "approved")).status === 200, "morgan approves a second claim");
+            ensure((await move(jordan, "1", second, { stage: "paying", currentStage: "decided" })).status === 200, "jordan moves it to paying");
+            ensure((await move(jordan, "1", second, { stage: "closed", currentStage: "paying" })).status === 200, "jordan closes it");
+
+            // 7. A move that waited for a decision finds the claim decided.
+            const third = (await newClaim(87)).id;
+            const behindDecision = await heldOpen(
+              (held) => held.decide(1, third, { status: "approved", note: null, detailsVersion: null }, morgan.email, today, { kind: "person", personId: morgan.id }),
+              () => move(avery, "1", third, { stage: "gathering_evidence", currentStage: "filed" }),
+              "SET stage =",
+            );
+            ensure(behindDecision.waits && behindDecision.answer.status === 409 && codeOf(behindDecision.answer) === "stage_changed", "the move behind the decision is told someone came first");
+            ensure(isDeepStrictEqual(await rowOf(third), { status: "approved", stage: "decided" }), "the claim is decided");
+
+            // 8. The list by stage, page by page, for its own organisation only.
+            const closed = await walk(jordan, "1", { stage: "closed" });
+            const { rows: closedRows } = await query("SELECT stage FROM claims WHERE id = ANY($1::int[])", [closed.ids]);
+            ensure(closed.ids.includes(claim) && closed.ids.includes(second), "the closed list holds both closed claims");
+            ensure(closedRows.every((row) => row.stage === "closed") && closed.applied.every((stage) => stage === "closed"), "the closed list holds only closed claims, and says so");
+            const inReview = await walk(avery, "1", { stage: "in_review", limit: "1" });
+            const { rows: allInReview } = await query("SELECT id FROM claims WHERE tenant_id = 1 AND stage = 'in_review'");
+            ensure(inReview.ids.length === allInReview.length && new Set(inReview.ids).size === inReview.ids.length, "pages of one walk every claim in review once");
+            ensure(isDeepStrictEqual([...inReview.ids].sort((a, b) => a - b), allInReview.map((row) => row.id).sort((a, b) => a - b)), "the walk holds exactly the claims in review");
+            const firstPage = await inRequest(() => answerClaimList(avery.email, "1", { stage: "in_review", limit: "1" }, parts));
+            const crossed = await inRequest(() => answerClaimList(avery.email, "1", { stage: "filed", cursor: firstPage.body.nextCursor }, parts));
+            ensure(crossed.status === 400 && fieldOf(crossed) === "cursor", "a cursor of another stage is refused");
+            const elsewhere = await walk(riley, "2", { stage: "closed" });
+            ensure(!elsewhere.ids.includes(claim) && !elsewhere.ids.includes(second), "the second organisation never lists them");
+
+            // 9. The history tells each move with only the stage, one right after each decision, and the file in words.
+            const page = await inRequest(() => answerHistory(avery.email, "1", String(claim), {}, historyParts));
+            const entries = page.body.data;
+            const moves = entries.filter((entry) => entry.action === "claim.stage_changed").map((entry) => [entry.before, entry.after]);
+            ensure(
+              isDeepStrictEqual(moves, [
+                [{ stage: "decided" }, { stage: "closed" }],
+                [{ stage: "in_review" }, { stage: "decided" }],
+                [{ stage: "gathering_evidence" }, { stage: "in_review" }],
+                [{ stage: "filed" }, { stage: "gathering_evidence" }],
+              ]),
+              "four moves, newest first, each with only the stage",
+            );
+            const decisionAt = entries.findIndex((entry) => entry.action === "claim.decided");
+            ensure(entries[decisionAt - 1]?.action === "claim.stage_changed" && isDeepStrictEqual(entries[decisionAt - 1]?.after, { stage: "decided" }), "the move to decided comes right after the decision");
+            ensure(!JSON.stringify(entries).includes("@"), "no entry holds an address");
+            const file = await inRequest(() => prepareHistoryFile(avery.email, "1", String(claim), historyParts));
+            let text = file.head;
+            for await (const chunk of file.rest) text += chunk;
+            ensure(text.includes(`"${avery.name} moved the claim to Gathering evidence.","From Filed."\r\n`), "the file tells the move in words");
+            ensure(text.includes('"Claim","","","Stage","Closed"\r\n'), "the file names the stage");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test -z "$(audit_problems)"
+          # 10. The rules name a decision without its move, and a move that differs from the claim. Undone at once.
+          decided_move=$(query "SELECT max(id) FROM audit_log WHERE action = 'claim.stage_changed' AND new_values ->> 'stage' = 'decided'")
+          audit_problems_after "DELETE FROM audit_log WHERE id = $decided_move" | grep -Fxq 'decision without its move to decided: 1'
+          audit_problems_after "UPDATE audit_log SET new_values = '{\"stage\": \"paying\"}' WHERE id = $decided_move" | grep -Fxq 'claim whose stage differs from its history: 1'
+          test -z "$(audit_problems)"
+          # 11. A new seed leaves nothing of the above.
+          seed
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -2050,13 +2419,17 @@ jobs:
             const filedValues = { policyId: policy.id, status: "open", description, amountCents: 12_300, reportedOn: today, channel: "web", filedById: avery.id, incidentOn: null, incidentPlace: null, cause: null };
             ensure(isDeepStrictEqual(filed?.new_values, filedValues), "the filing keeps exactly the values filed");
 
-            // 3. Morgan approves it with a note: one row with the decision before and after.
+            // 3. Morgan approves it with a note: one row with the decision before and after, then one with its move to decided.
             before = await lastId();
             const note = "Made-up roofer's quote checks out.";
             const decision = await inRequest(() => answerDecision(morgan.email, "1", String(claim), "approved", { note }, parts));
             rows = await rowsAfter(before);
-            ensure(decision.answer.status === 200 && rows.length === 1 && rows[0].action === "claim.decided", "a decision writes exactly one row");
-            ensure(rows[0]?.actor_id === morgan.id && rows[0].request_id === decision.id && rows[0].claim_id === claim, "the decision names Morgan and the request");
+            ensure(
+              decision.answer.status === 200 && isDeepStrictEqual(rows.map((row) => row.action), ["claim.decided", "claim.stage_changed"]),
+              "a decision writes exactly two rows, the decision and its move to decided",
+            );
+            ensure(rows.every((row) => row.actor_id === morgan.id && row.request_id === decision.id && row.claim_id === claim), "both rows name Morgan, the request and the claim");
+            ensure(isDeepStrictEqual([rows[1]?.old_values, rows[1]?.new_values], [{ stage: "filed" }, { stage: "decided" }]), "the move keeps exactly the stage before and after");
             ensure(isDeepStrictEqual(rows[0]?.old_values, { status: "open", decisionNote: null, decidedOn: null, decidedById: null }), "the decision keeps the values before");
             ensure(isDeepStrictEqual(rows[0]?.new_values, { status: "approved", decisionNote: note, decidedOn: today, decidedById: morgan.id }), "the decision keeps the values after");
 
@@ -2118,7 +2491,10 @@ jobs:
               const winner = deciders[answers.findIndex((answer) => answer.status === 200)];
               rows = await rowsAfter(before);
               ensure(answers.map((answer) => answer.status).sort().join() === "200,409", `of two decisions at once on claim ${id}, one wins`);
-              ensure(rows.length === 1 && rows[0].action === "claim.decided" && rows[0].actor_id === winner?.id, `the decision of claim ${id} writes one row, by the winner`);
+              ensure(
+                isDeepStrictEqual(rows.map((row) => [row.action, row.actor_id]), [["claim.decided", winner?.id], ["claim.stage_changed", winner?.id]]),
+                `the decision of claim ${id} writes two rows, by the winner`,
+              );
             }
             for (let round = 0; round < 3; round += 1) {
               const id = await freshClaim();
