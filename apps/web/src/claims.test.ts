@@ -12,6 +12,7 @@ import {
   type Claim,
   claimsAddress,
   decideClaim,
+  OLDER_API_DECISION,
   fileClaim,
   isClaim,
   isUndecided,
@@ -490,5 +491,138 @@ describe("a claim with an owner", () => {
     expect(isClaim({ ...claimOf(7), owner: null, ownerId: null, assignedBy: null, assignedOn: null })).toBe(true);
     expect(isClaim(claimOf(7))).toBe(true);
     for (const wrong of [{ owner: 3 }, { ownerId: "3" }, { ownerId: 1.5 }, { assignedBy: 1 }, { assignedOn: {} }]) expect(isClaim({ ...owned, ...wrong })).toBe(false);
+  });
+});
+
+describe("a claim with its incident details", () => {
+  const full = {
+    ...claimOf(7),
+    incidentOn: "2026-06-30",
+    incidentPlace: "Car park on Gale Street, Mistford",
+    cause: "storm",
+    detailsVersion: 2,
+    coverLimitCents: 5_000_000,
+    deductibleCents: 50_000,
+    assignBy: "2026-07-02",
+    decideBy: "2026-07-31",
+  };
+
+  it("may carry the new fields, null, or come from an older API without them", () => {
+    expect(isClaim(full)).toBe(true);
+    expect(isClaim({ ...full, incidentOn: null, incidentPlace: null, cause: null, coverLimitCents: null, deductibleCents: null, assignBy: null, decideBy: null })).toBe(true);
+    expect(isClaim(claimOf(7))).toBe(true);
+  });
+
+  it.each([
+    { incidentOn: 20260630 },
+    { incidentPlace: ["made up"] },
+    { cause: 3 },
+    { detailsVersion: 0 },
+    { detailsVersion: 1.5 },
+    { detailsVersion: "2" },
+    { detailsVersion: null },
+    { coverLimitCents: "5000000" },
+    { deductibleCents: 0.5 },
+    { assignBy: {} },
+    { decideBy: false },
+  ])("refuses a field of another type: %j", (wrong) => {
+    expect(isClaim({ ...full, ...wrong })).toBe(false);
+  });
+
+  it("reads a page that says whether its API files with incident details, and refuses another type", () => {
+    expect(isClaimPage({ data: [full], nextCursor: null, owner: null, incidentDetails: true })).toBe(true);
+    expect(isClaimPage({ data: [full], nextCursor: null })).toBe(true);
+    expect(isClaimPage({ data: [], nextCursor: null, incidentDetails: "yes" })).toBe(false);
+  });
+
+  it("places the API's message next to an incident input", () => {
+    for (const field of ["incidentOn", "incidentPlace", "cause"]) expect(formErrorsFrom({ code: "bad_request", message: "Made-up message.", field })).toEqual({ [field]: "Made-up message." });
+  });
+});
+
+describe("filing with incident details", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const input = { policyNumber: "RD-00000001", description: "Made up", amountCents: 100 };
+  const incident = { incidentOn: "2026-06-30", incidentPlace: "Rainport ferry terminal", cause: "travel_disruption" };
+
+  it("goes to its own address, with the facts beside the other fields and no incident key", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(claimOf(501), { status: 201 }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await fileClaim(2, { ...input, incident })).toEqual({ kind: "filed", claim: claimOf(501) });
+    const init = fetch.mock.calls[0]?.[1];
+    expect([fetch.mock.calls[0]?.[0], init?.method]).toEqual(["/api/v1/organisations/2/claim-filings", "POST"]);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      policyNumber: "RD-00000001",
+      description: "Made up",
+      amountCents: 100,
+      incidentOn: "2026-06-30",
+      incidentPlace: "Rainport ferry terminal",
+      cause: "travel_disruption",
+    });
+    expect(String(init?.body)).not.toContain('"incident"');
+  });
+
+  it("goes to the address of the claims without them", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(claimOf(501), { status: 201 }));
+    vi.stubGlobal("fetch", fetch);
+    await fileClaim(2, input);
+    expect([fetch.mock.calls[0]?.[0], fetch.mock.calls[0]?.[1]?.body]).toEqual(["/api/v1/organisations/2/claims", JSON.stringify(input)]);
+  });
+
+  it.each([
+    ["an older API's catch-all", Response.json(errorOf("not_found", "Not found."), { status: 404 })],
+    ["an address nobody answers", new Response("Not found", { status: 404 })],
+  ])("files nothing and says so after %s", async (_name, response) => {
+    vi.stubGlobal("fetch", vi.fn(async () => response));
+    expect(await fileClaim(2, { ...input, incident })).toEqual({ kind: "incident-not-available" });
+  });
+
+  it("places a refused incident input next to it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(errorOf("bad_request", "Made-up message.", "cause"), { status: 400 })));
+    expect(await fileClaim(2, { ...input, incident })).toEqual({ kind: "invalid", errors: { cause: "Made-up message." } });
+  });
+});
+
+describe("a decision with the version of the incident details", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the version only when there is one", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ ...claimOf(7), status: "approved" }));
+    vi.stubGlobal("fetch", fetch);
+    await decideClaim(2, 7, "approve", "Checks out.", 3);
+    await decideClaim(2, 7, "approve", "", 1);
+    await decideClaim(2, 7, "approve", "Checks out.");
+    await decideClaim(2, 7, "approve", "", undefined);
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([
+      JSON.stringify({ note: "Checks out.", detailsVersion: 3 }),
+      JSON.stringify({ detailsVersion: 1 }),
+      JSON.stringify({ note: "Checks out." }),
+      JSON.stringify({}),
+    ]);
+  });
+
+  it("reads a 400 to a decision that named the version as an older API, asks only once, and never sends it again without the version", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(errorOf("bad_request", "Made-up message."), { status: 400 }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await decideClaim(2, 7, "approve", "Made-up note", 3)).toEqual({ kind: "older-api" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ note: "Made-up note", detailsVersion: 3 });
+    expect(OLDER_API_DECISION).toContain("reload the page");
+  });
+
+  it("still reads a 400 for the note, or to a decision without a version, as a refusal", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(errorOf("bad_request", "Made-up note message.", "note"), { status: 400 })));
+    expect(await decideClaim(2, 7, "approve", "Made-up note", 3)).toEqual({ kind: "refused", message: "Made-up note message." });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(errorOf("bad_request", "Made-up message."), { status: 400 })));
+    expect(await decideClaim(2, 7, "approve", "Made-up note")).toEqual({ kind: "refused", message: "Made-up message." });
+  });
+
+  it("tells details that changed from a claim decided first", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(errorOf("details_changed", "Made-up message."), { status: 409 })));
+    expect(await decideClaim(2, 7, "approve", "", 1)).toEqual({ kind: "details-changed" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(errorOf("already_decided", "Made-up message."), { status: 409 })));
+    expect(await decideClaim(2, 7, "approve", "", 1)).toEqual({ kind: "already-decided" });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("made up", { status: 409 })));
+    expect(await decideClaim(2, 7, "approve", "")).toEqual({ kind: "already-decided" });
   });
 });

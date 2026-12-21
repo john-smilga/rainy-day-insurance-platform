@@ -63,6 +63,14 @@ const CLAIM: Claim = {
   ownerId: 4,
   assignedBy: null,
   assignedOn: null,
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 };
 
 const NOW = new Date("2026-12-21T14:05:09.876Z");
@@ -105,6 +113,7 @@ const claimsWith = (): ClaimStore => ({
   findOwner: vi.fn(async () => undefined),
   take: vi.fn(async () => undefined),
   assign: vi.fn(async () => undefined),
+  editDetails: vi.fn(async () => undefined),
 });
 
 const NAMES: Record<number, string> = { 1: "Jordan Made-up", 3: "Avery Made-up", 4: "Morgan Made-up" };
@@ -325,6 +334,37 @@ describe("documentRows and historyRows", () => {
       ["History", "2026-12-21 14:05:00", "Avery Made-up", "Avery Made-up filed the claim.", "$42.00, reported on 2026-12-21 through web."],
       ["History", "2026-12-21 14:06:00", "System", "System recorded the claim when its history began.", "Status open, owner Unassigned."],
       ["History", "2026-12-21 14:07:00", "Unknown", "Unknown assigned the claim to Unknown.", ""],
+    ]);
+  });
+
+  it("gives a filing with only some incident facts, and a change of them, as their sentences", () => {
+    const entries: HistoryEntry[] = [
+      {
+        id: "1",
+        action: "claim.filed",
+        occurredAt: "2026-12-21T14:05:00.000Z",
+        actor: { kind: "person", id: 3 },
+        before: null,
+        after: { amountCents: 4_200, reportedOn: "2026-12-21", channel: "web", incidentOn: null, incidentPlace: "At home", cause: null },
+      },
+      {
+        id: "2",
+        action: "claim.details_changed",
+        occurredAt: "2026-12-21T14:08:00.000Z",
+        actor: { kind: "person", id: 3 },
+        before: { incidentOn: null, cause: "storm" },
+        after: { incidentOn: "2026-12-20", cause: "flood" },
+      },
+    ];
+    expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
+      ["History", "2026-12-21 14:05:00", "Avery Made-up", "Avery Made-up filed the claim.", "$42.00, reported on 2026-12-21 through web. Place: At home."],
+      [
+        "History",
+        "2026-12-21 14:08:00",
+        "Avery Made-up",
+        "Avery Made-up changed the incident details.",
+        "Date of the incident: not recorded to 2026-12-20. Cause: Storm, wind or hail to Flood.",
+      ],
     ]);
   });
 });

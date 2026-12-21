@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { causeLabel } from "./claim-file";
 import { bodyOf } from "./claims";
 import { fileSize, kindOf } from "./documents";
 import { money } from "./money";
@@ -133,7 +134,14 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       const reportedOn = textOf(after, "reportedOn");
       const channel = textOf(after, "channel");
       const text = `${actor} filed the claim.`;
-      return amount !== undefined && reportedOn !== undefined && channel !== undefined ? { text, detail: `${money(amount)}, reported on ${reportedOn} through ${channel}.` } : { text };
+      const base = amount !== undefined && reportedOn !== undefined && channel !== undefined ? `${money(amount)}, reported on ${reportedOn} through ${channel}.` : "";
+      const detail = `${base}${filedFacts(after)}`.trim();
+      return detail === "" ? { text } : { text, detail };
+    }
+    case "claim.details_changed": {
+      const text = `${actor} changed the incident details.`;
+      const detail = changedFacts(before, after);
+      return detail === "" ? { text } : { text, detail };
     }
     case "claim.decided": {
       const status = textOf(after, "status");
@@ -160,6 +168,31 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
     default:
       return { text: `${actor} changed the claim.` };
   }
+}
+
+/** The recorded incident facts of a filing, in the order day, place, cause, each only when it is there. */
+function filedFacts(after: Record<string, unknown> | null): string {
+  const day = textOf(after, "incidentOn");
+  const place = textOf(after, "incidentPlace");
+  const cause = textOf(after, "cause");
+  return [day && ` Incident on ${day}.`, place && ` Place: ${place}.`, cause && ` Cause: ${causeLabel(cause)}.`].filter(Boolean).join("");
+}
+
+const NOT_RECORDED = "not recorded";
+
+/** One part for each incident fact that changed, in the order day, place, cause. */
+function changedFacts(before: Record<string, unknown> | null, after: Record<string, unknown> | null): string {
+  const changed = (key: string) => valueOf(before, key) !== undefined || valueOf(after, key) !== undefined;
+  const word = (values: Record<string, unknown> | null, key: string, label: (text: string) => string = (text) => text) => {
+    const text = textOf(values, key);
+    return text === undefined ? NOT_RECORDED : label(text);
+  };
+  const parts = [
+    changed("incidentOn") ? `Date of the incident: ${word(before, "incidentOn")} to ${word(after, "incidentOn")}.` : undefined,
+    changed("incidentPlace") ? `Place: ${word(before, "incidentPlace")} to ${word(after, "incidentPlace")}.` : undefined,
+    changed("cause") ? `Cause: ${word(before, "cause", causeLabel)} to ${word(after, "cause", causeLabel)}.` : undefined,
+  ];
+  return parts.filter((part) => part !== undefined).join(" ");
 }
 
 function ownerSentence(entry: HistoryEntry, actor: string, previous: number | null | undefined, next: number | null | undefined, name: (id: number) => string): string {

@@ -3,8 +3,13 @@ import { describe, expect, it } from "vitest";
 import { AUDIT_ACTIONS, AUDIT_FIELDS, auditedWrite, ENTITY_TYPES } from "./audit.js";
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
+import { COVER } from "./made-up-data.js";
 
 const MIGRATION = readFileSync(new URL("../migrations/0010_audit_log.sql", import.meta.url), "utf8");
+const CLAIM_FILE = readFileSync(new URL("../migrations/0011_claim_file.sql", import.meta.url), "utf8");
+
+/** The keys of a filing in 0010, before the incident facts. */
+const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
 
 /** Each call of a function in the text, with what stands between its parentheses. */
 function callsOf(name: string, text: string): string[] {
@@ -28,22 +33,25 @@ function callsOf(name: string, text: string): string[] {
 /** The keys of a jsonb_build_object call: its quoted words, since no value is quoted text. */
 const keysOf = (call: string) => [...call.matchAll(/'(\w+)'/g)].map((match) => match[1]);
 
-/** The text of each function of the migration, by name. */
-const functions = Object.fromEntries(
-  [...MIGRATION.matchAll(/CREATE FUNCTION public\.(\w+)\(([^)]*)\)[\s\S]*?\$\$;/g)].map((match) => [match[1], match[0]]),
-);
+/** The text of each function of a migration, by name, made or replaced. */
+const functionsOf = (text: string) =>
+  Object.fromEntries([...text.matchAll(/CREATE (?:OR REPLACE )?FUNCTION public\.(\w+)\(([^)]*)\)[\s\S]*?\$\$;/g)].map((match) => [match[1], match[0]]));
+
+const functions = functionsOf(MIGRATION);
 
 describe("the fields of the history", () => {
   it("are exactly these, per action", () => {
     expect(AUDIT_FIELDS).toEqual({
-      "claim.filed": ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"],
+      "claim.filed": ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById", "incidentOn", "incidentPlace", "cause"],
       "claim.decided": ["status", "decisionNote", "decidedOn", "decidedById"],
       "claim.owner_changed": ["ownerId"],
       "document.uploaded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
       "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"],
       "document.recorded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
+      "claim.details_changed": ["incidentOn", "incidentPlace", "cause"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
+    expect(AUDIT_ACTIONS).toEqual(["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed"]);
     expect(ENTITY_TYPES).toEqual(["claim", "document"]);
   });
 
@@ -54,7 +62,7 @@ describe("the fields of the history", () => {
     }
   });
 
-  it("are what the migration builds for each action, and nothing else", () => {
+  it("are what 0010 builds for each action, and nothing else, with the seven keys a filing had then", () => {
     const keys = callsOf("jsonb_build_object", MIGRATION).map((call) => keysOf(call));
     expect(keys).toEqual(
       [
@@ -65,7 +73,7 @@ describe("the fields of the history", () => {
         AUDIT_FIELDS["claim.recorded"],
         AUDIT_FIELDS["document.recorded"],
         // The triggers: a filing, a decision old and new, a change of owner old and new, an upload.
-        AUDIT_FIELDS["claim.filed"],
+        FILED_IN_0010,
         AUDIT_FIELDS["claim.decided"],
         AUDIT_FIELDS["claim.decided"],
         AUDIT_FIELDS["claim.owner_changed"],
@@ -110,6 +118,81 @@ describe("the functions of the history", () => {
     expect(at('FROM "claim_assignments"')).toBeLessThan(at('INSERT INTO "audit_log_start"'));
     expect(at('INSERT INTO "audit_log_start"')).toBeLessThan(at("CREATE TRIGGER"));
     expect(MIGRATION).toContain("clock_timestamp()");
+  });
+});
+
+describe("the claim file migration", () => {
+  const replaced = functionsOf(CLAIM_FILE);
+  const at = (text: string) => CLAIM_FILE.indexOf(text);
+
+  it("makes two functions and replaces two of the history", () => {
+    expect(Object.keys(replaced).toSorted()).toEqual(["audit_claim_insert", "audit_claim_update", "claim_deadlines", "claim_details_version"]);
+    expect(CLAIM_FILE).toMatch(/CREATE OR REPLACE FUNCTION public\.audit_claim_insert\(\)/);
+    expect(CLAIM_FILE).toMatch(/CREATE OR REPLACE FUNCTION public\.audit_claim_update\(\)/);
+  });
+
+  it.each(["audit_claim_insert", "audit_claim_update"])("keeps %s running as its owner with a fixed search path, schema names and no caller", (name) => {
+    const text = replaced[name] ?? "";
+    expect(text).toContain("SECURITY DEFINER");
+    expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+    for (const [, table] of text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN)\s+([\w.]+)/g)) expect(table).toMatch(/^public\./);
+    expect(text).toContain("public.audit_write(");
+    expect(CLAIM_FILE).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+  });
+
+  it.each(["claim_deadlines", "claim_details_version"])("gives %s a fixed search path, schema names and no caller, without running as its owner", (name) => {
+    const text = replaced[name] ?? "";
+    expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(text).not.toContain("SECURITY DEFINER");
+    for (const [, table] of text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN)\s+([\w.]+)/g)) expect(table).toMatch(/^(public\.|assign_days)/);
+    expect(CLAIM_FILE).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+  });
+
+  it("lets the cover of a policy be only both values or neither, never one of them alone", () => {
+    const cover = CLAIM_FILE.match(/ADD CONSTRAINT "policies_cover" CHECK \((.*)\);--> statement-breakpoint/)?.[1] ?? "";
+    // A comparison with an empty value is unknown, which a check lets through, so the pair says NOT NULL itself.
+    const [neither, both] = cover.split(" OR ");
+    expect(neither).toBe('("policies"."cover_limit_cents" IS NULL AND "policies"."deductible_cents" IS NULL)');
+    expect(both).toMatch(/^\("policies"\."cover_limit_cents" IS NOT NULL AND "policies"\."deductible_cents" IS NOT NULL AND /);
+  });
+
+  it("files with the keys of a filing today, in order", () => {
+    const calls = callsOf("jsonb_build_object", replaced.audit_claim_insert ?? "");
+    expect(calls.map((call) => keysOf(call))).toEqual([[...AUDIT_FIELDS["claim.filed"]]]);
+  });
+
+  it("keeps the decision and the change of owner of 0010, and adds a change of the facts with only their keys", () => {
+    const calls = callsOf("jsonb_build_object", replaced.audit_claim_update ?? "").map((call) => keysOf(call));
+    const before = callsOf("jsonb_build_object", functions.audit_claim_update ?? "").map((call) => keysOf(call));
+    expect(calls.slice(0, 4)).toEqual(before);
+    const facts = calls.slice(4).flat();
+    for (const key of facts) expect(AUDIT_FIELDS["claim.details_changed"]).toContain(key);
+    expect(new Set(facts)).toEqual(new Set(AUDIT_FIELDS["claim.details_changed"]));
+    expect(replaced.audit_claim_update).toContain("'claim.details_changed'");
+  });
+
+  it("never builds a whole row", () => {
+    expect(CLAIM_FILE).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
+  });
+
+  it("changes the table before every function, so its lock holds them all", () => {
+    expect(at('ALTER TABLE "claims"')).toBe(0);
+    expect(at("CREATE FUNCTION")).toBeGreaterThan(CLAIM_FILE.lastIndexOf('ALTER TABLE "claims"'));
+    expect(at('UPDATE "claims" SET "assign_by"')).toBeLessThan(at("CREATE TRIGGER"));
+    expect(at('UPDATE "policies"')).toBeLessThan(at("CREATE TRIGGER"));
+  });
+
+  it("sets the deadlines before each insert and the version before each update, row by row", () => {
+    expect(CLAIM_FILE).toContain('CREATE TRIGGER "claims_deadlines" BEFORE INSERT ON "claims" FOR EACH ROW EXECUTE FUNCTION public.claim_deadlines();');
+    expect(CLAIM_FILE).toContain('CREATE TRIGGER "claims_details_version" BEFORE UPDATE ON "claims" FOR EACH ROW EXECUTE FUNCTION public.claim_details_version();');
+    expect(CLAIM_FILE).not.toMatch(/INSERT INTO "?audit_log/);
+  });
+
+  it("gives policies that are already there the cover of the seed", () => {
+    for (const [product, { coverLimitCents, deductibleCents }] of Object.entries(COVER)) {
+      expect(CLAIM_FILE).toContain(`WHEN '${product}' THEN ${coverLimitCents} `);
+      expect(CLAIM_FILE).toMatch(new RegExp(`WHEN '${product}' THEN ${deductibleCents}( |\n)`));
+    }
   });
 });
 

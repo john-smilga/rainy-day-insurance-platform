@@ -7,7 +7,7 @@ import { createAttemptLimiter } from "./auth/attempts.js";
 import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
-import type { Assignment, Claim, ClaimStore, Owner } from "./claims.js";
+import type { Assignment, Claim, ClaimStore, DetailsChange, Owner } from "./claims.js";
 import type { AuditRow, HistoryStore } from "./history.js";
 import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-file.js";
 import { currentRequestId } from "./log.js";
@@ -43,6 +43,14 @@ const CLAIM: Claim = {
   ownerId: null,
   assignedBy: null,
   assignedOn: null,
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 };
 
 /** Claim 6 of organisation 1, approved by Jordan, and owned by Morgan since Jordan gave it to Morgan. */
@@ -100,6 +108,10 @@ function oneClaim(): ClaimStore {
       const owner = OWNERS.find((item) => item.id === ownerId);
       return { ...CLAIM, owner: owner?.name ?? null, ownerId, assignedBy: NAMES[email] ?? null, assignedOn: "2026-12-20" };
     }),
+    // Claim 4 is at version 1; an edit with that version changes it, any other changes nothing.
+    editDetails: vi.fn(async (tenant: number, id: number, change: DetailsChange, version: number) =>
+      tenant === 1 && id === CLAIM.id && version === CLAIM.detailsVersion ? { ...CLAIM, ...change, detailsVersion: version + 1 } : undefined,
+    ),
   };
 }
 
@@ -140,6 +152,97 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+describe("the incident details", () => {
+  const FILINGS = "/api/v1/organisations/1/claim-filings";
+  const FACTS = { incidentOn: "2026-07-01", incidentPlace: "Garden hutch at home", cause: "illness_or_injury" };
+
+  it("files a claim with its facts at its own address, and answers 201", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(FILINGS).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ...NEW, ...FACTS });
+    expect([res.status, res.headers["cache-control"]]).toEqual([201, "no-store"]);
+    expect(claims.file).toHaveBeenCalledWith(1, { ...NEW, incident: FACTS }, expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), "jordan@example.com", { kind: "person", personId: 1 });
+  });
+
+  it("refuses a filing with facts that lacks one, or the CSRF token, and stores nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const missing = await request(app).post(FILINGS).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ...NEW, incidentOn: FACTS.incidentOn, cause: FACTS.cause });
+    expect([missing.status, missing.body.error.field]).toEqual([400, "incidentPlace"]);
+    expect((await request(app).post(FILINGS).set("Cookie", cookie).send({ ...NEW, ...FACTS })).status).toBe(403);
+    expect(claims.file).not.toHaveBeenCalled();
+  });
+
+  it("files nothing at the address without facts when facts are sent there: they are dropped, as before", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    expect((await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ...NEW, ...FACTS })).status).toBe(201);
+    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.any(String), "jordan@example.com", { kind: "person", personId: 1 });
+  });
+
+  it("changes the facts and answers 200 with the claim, never kept", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).patch(`${LIST}/4`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ detailsVersion: 1, cause: "flood" });
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toMatchObject({ id: 4, cause: "flood", detailsVersion: 2 });
+    expect(claims.editDetails).toHaveBeenCalledWith(1, 4, { cause: "flood" }, 1, "avery@example.com", ["handler", "adjuster", "manager"], { kind: "person", personId: 3 });
+  });
+
+  it("answers 401 to an edit without a sign-in and 403 without the CSRF token, and changes nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const anonymous = await request(app).patch(`${LIST}/4`).set("X-CSRF-Token", csrf).send({ detailsVersion: 1, cause: "flood" });
+    expect(anonymous.status).toBe(403);
+    const withoutToken = await request(app).patch(`${LIST}/4`).set("Cookie", cookie).send({ detailsVersion: 1, cause: "flood" });
+    expect(withoutToken.status).toBe(403);
+    expectErrorShape(withoutToken.body, "csrf_failed");
+    // The CSRF token comes from the cookie of a session, so without a session only the cookie of the token is sent.
+    const signedOut = await request(app).patch(`${LIST}/4`).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf).send({ detailsVersion: 1, cause: "flood" });
+    expect(signedOut.status).toBe(401);
+    expectErrorShape(signedOut.body, "not_signed_in");
+    expect(claims.editDetails).not.toHaveBeenCalled();
+  });
+
+  it("answers 415 to a form body and 400 to no body, and changes nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const form = await request(app).patch(`${LIST}/4`).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("detailsVersion=1&cause=flood");
+    expect(form.status).toBe(415);
+    expectErrorShape(form.body, "unsupported_body");
+    const empty = await request(app).patch(`${LIST}/4`).set("Cookie", cookie).set("X-CSRF-Token", csrf);
+    expect(empty.status).toBe(400);
+    expectErrorShape(empty.body, "bad_request");
+    expect(claims.editDetails).not.toHaveBeenCalled();
+  });
+
+  it("answers 409 details_changed for an older version and 409 already_decided for a decided claim", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const stale = await request(app).patch(`${LIST}/4`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ detailsVersion: 7, cause: "flood" });
+    expect(stale.status).toBe(409);
+    expectErrorShape(stale.body, "details_changed");
+    const decided = await request(app).patch(`${LIST}/6`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ detailsVersion: 1, cause: "flood" });
+    expect(decided.status).toBe(409);
+    expectErrorShape(decided.body, "already_decided");
+  });
+
+  it("passes the version of a decision to the store", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ detailsVersion: 1 });
+    expect(res.status).toBe(200);
+    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status: "approved", note: null, detailsVersion: 1 }, "jordan@example.com", expect.any(String), { kind: "person", personId: 1 });
+  });
+});
+
 describe("the claim routes", () => {
   it.each([
     ["get", LIST],
@@ -154,7 +257,7 @@ describe("the claim routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app);
     const res = await request(app).get(LIST).set("Cookie", cookie);
-    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null, owner: null }]);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null, owner: null, incidentDetails: true }]);
   });
 
   it("names who decided a claim and their note, in the list and the detail", async () => {
@@ -246,7 +349,7 @@ describe("the claim routes", () => {
     const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(body);
     expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
     expect(res.body).toMatchObject({ id: 4, status, decidedBy: "Jordan Made-up", decisionNote: note, decidedOn: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
-    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status, note }, "jordan@example.com", res.body.decidedOn, { kind: "person", personId: 1 });
+    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status, note, detailsVersion: null }, "jordan@example.com", res.body.decidedOn, { kind: "person", personId: 1 });
   });
 
   it.each(["approve", "reject"])("refuses to %s without the CSRF token, before the sign-in, and decides nothing", async (action) => {
@@ -370,7 +473,7 @@ describe("the claim routes", () => {
 
   it("answers 503 when the database is out", async () => {
     const fail = () => Promise.reject(new Error("made up"));
-    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail, owners: fail, findOwner: fail, take: fail, assign: fail };
+    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail, owners: fail, findOwner: fail, take: fail, assign: fail, editDetails: fail };
     const app = appWith(out);
     const { cookie, csrf } = await signIn(app);
     for (const res of [

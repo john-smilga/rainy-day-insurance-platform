@@ -1,7 +1,6 @@
-import { type FormEvent, Fragment, type ReactNode, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { Badge } from "./components/badge";
 import { Button } from "./components/button";
-import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
 import { Description as FieldHint, ErrorMessage, Field, FieldGroup, Fieldset, Label, Legend } from "./components/fieldset";
 import { Heading, Subheading } from "./components/heading";
 import { Input } from "./components/input";
@@ -23,13 +22,17 @@ import {
   type DecisionResult,
   DECISIONS_NOT_AVAILABLE,
   decideClaim,
+  DETAILS_CHANGED_BEFORE_DECISION,
+  OLDER_API_DECISION,
   type FormErrors,
   fileClaim,
+  INCIDENT_NOT_AVAILABLE,
   isUndecided,
   type ListState,
   type ListView,
   loadClaim,
   loadClaims,
+  type NewClaim as NewClaimInput,
   NOTE_LIMIT,
   type Outcome,
   OWNER_FILTERS,
@@ -38,6 +41,8 @@ import {
   statusFromSearch,
   UNCONFIRMED_MESSAGE,
 } from "./claims";
+import { checkFiledIncident, statusColor, todayInUtc, UNASSIGNED, UNKNOWN_OWNER } from "./claim-file";
+import { ClaimFacts, DetailsSection, IncidentFields } from "./claim-file-sections";
 import { DocumentsSection } from "./documents-section";
 import { HistorySection } from "./history-section";
 import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleAnswer } from "./owner-section";
@@ -45,7 +50,8 @@ import { centsFromDollars, money } from "./money";
 import { allows, isOwnClaim } from "./permissions";
 import type { Organisation, Session } from "./session";
 
-export const statusColor: Record<string, "amber" | "sky" | "lime" | "red"> = { open: "amber", "in review": "sky", approved: "lime", rejected: "red" };
+// Kept with the claim's details since they show there too; named here as well for the pages that use them.
+export { DECIDED_BEFORE_SIGN_IN, NOT_RECORDED, statusColor, UNASSIGNED, UNKNOWN_OWNER } from "./claim-file";
 
 const NOT_AVAILABLE = "Claims are not available yet.";
 
@@ -211,9 +217,6 @@ export function ClaimTable({ view, onLoadMore, onClearOwner }: { view: ListView;
   );
 }
 
-export const UNASSIGNED = "Unassigned";
-export const UNKNOWN_OWNER = "Unknown";
-
 /** The owner in the list: a row from an older API, on a page mixed with newer rows, names no owner at all. */
 export const ownerCell = (claim: Pick<Claim, "owner" | "ownerId">) => (claim.ownerId === undefined ? UNKNOWN_OWNER : (claim.owner ?? UNASSIGNED));
 export const OWNER_FILTER_NOT_AVAILABLE = "Filtering by owner is not available yet.";
@@ -329,10 +332,21 @@ export function ClaimListPage({ session }: { session: Session | "loading" }) {
   );
 }
 
-type FormProps = { sending: boolean; errors: FormErrors; unconfirmed?: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void };
+type FormProps = {
+  sending: boolean;
+  errors: FormErrors;
+  unconfirmed?: boolean;
+  /** Whether the form asks for the incident details, which only an API that files them gets. */
+  incidentFields?: boolean;
+  /** The API no longer files with incident details: nothing was filed, and what was typed stays. */
+  incidentNotAvailable?: boolean;
+  /** Today in UTC, the latest day of an incident. */
+  today?: string;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+};
 
 /** The form for a new claim, without state, so a test can draw it. */
-export function ClaimForm({ sending, errors, unconfirmed = false, onSubmit }: FormProps) {
+export function ClaimForm({ sending, errors, unconfirmed = false, incidentFields = false, incidentNotAvailable = false, today = todayInUtc(new Date()), onSubmit }: FormProps) {
   return (
     <form onSubmit={onSubmit} className="mt-6 max-w-xl" noValidate>
       {/* Locked while sending, so nothing typed afterwards is lost by the move to the claim's page. */}
@@ -351,6 +365,7 @@ export function ClaimForm({ sending, errors, unconfirmed = false, onSubmit }: Fo
             <Textarea name="description" rows={4} invalid={errors.description !== undefined} />
             {errors.description && <ErrorMessage>{errors.description}</ErrorMessage>}
           </Field>
+          {incidentFields && <IncidentFields errors={errors} today={today} required />}
           <Field>
             <Label>Amount in dollars</Label>
             <Input name="amount" inputMode="decimal" invalid={errors.amountCents !== undefined} />
@@ -366,6 +381,11 @@ export function ClaimForm({ sending, errors, unconfirmed = false, onSubmit }: Fo
       {unconfirmed && (
         <Text role="alert" className="mt-6">
           {UNCONFIRMED_MESSAGE} <TextLink href="/claims">Go to your claims</TextLink>
+        </Text>
+      )}
+      {incidentNotAvailable && (
+        <Text role="alert" className="mt-6">
+          {INCIDENT_NOT_AVAILABLE}
         </Text>
       )}
       <div className="mt-8 flex gap-4">
@@ -385,15 +405,23 @@ export function ClaimForm({ sending, errors, unconfirmed = false, onSubmit }: Fo
 
 const DESCRIPTION_LIMIT = 2_000;
 
-/** The inputs of the form, or the errors of the amount and a too long description. The API checks the rest. */
-export function readForm(form: FormData): { ok: true; claim: { policyNumber: string; description: string; amountCents: number } } | { ok: false; errors: FormErrors } {
-  const amountCents = centsFromDollars(String(form.get("amount") ?? ""));
-  const description = String(form.get("description") ?? "");
+/**
+ * The inputs of the form, or the errors of the amount and a too long description, and with `incidentFields` those of
+ * the incident details. The API checks the rest.
+ */
+export function readForm(form: FormData, incidentFields = false, today = todayInUtc(new Date())): { ok: true; claim: NewClaimInput } | { ok: false; errors: FormErrors } {
+  const text = (name: string) => String(form.get(name) ?? "");
+  const amountCents = centsFromDollars(text("amount"));
+  const description = text("description");
   const errors: FormErrors = {};
   if (amountCents === undefined) errors.amountCents = "Enter an amount in dollars, such as 120.50.";
   if (description.length > DESCRIPTION_LIMIT) errors.description = `Keep it to ${DESCRIPTION_LIMIT.toLocaleString("en-US")} characters; this has ${description.length.toLocaleString("en-US")}.`;
-  if (amountCents === undefined || description.length > DESCRIPTION_LIMIT) return { ok: false, errors };
-  return { ok: true, claim: { policyNumber: String(form.get("policyNumber") ?? ""), description: String(form.get("description") ?? ""), amountCents } };
+  const incident = incidentFields ? checkFiledIncident({ incidentOn: text("incidentOn"), incidentPlace: text("incidentPlace"), cause: text("cause") }, today) : undefined;
+  if (incident !== undefined && !incident.ok) Object.assign(errors, incident.errors);
+  if (amountCents === undefined || Object.keys(errors).length > 0) return { ok: false, errors };
+  const claim: NewClaimInput = { policyNumber: text("policyNumber"), description, amountCents };
+  if (incident?.ok) claim.incident = incident.incident;
+  return { ok: true, claim };
 }
 
 /** After a filing, the claim's page takes the place of the form, so going back never shows the sent form again. */
@@ -425,6 +453,7 @@ function Filing({ organisation }: { organisation: Organisation }) {
   const [sending, setSending] = useState(false);
   const [errors, setErrors] = useState<FormErrors>({});
   const [unconfirmed, setUnconfirmed] = useState(false);
+  const [incidentNotAvailable, setIncidentNotAvailable] = useState(false);
   const [ended, setEnded] = useState<"signed-out" | "not-available">();
   // This form belongs to one person and organisation; it goes away when either changes, and so does every answer for it.
   const [sender] = useState(() =>
@@ -435,6 +464,7 @@ function Filing({ organisation }: { organisation: Organisation }) {
         setSending(false);
         if (filing.kind === "invalid") setErrors(filing.errors);
         else if (filing.kind === "unconfirmed") setUnconfirmed(true);
+        else if (filing.kind === "incident-not-available") setIncidentNotAvailable(true);
         else setEnded(filing.kind);
       },
     ),
@@ -453,10 +483,15 @@ function Filing({ organisation }: { organisation: Organisation }) {
     return () => controller.abort();
   }, [organisation.id]);
 
+  // Only an API that says it files with incident details gets them, at their own address.
+  const incidentFields = probe !== "loading" && probe.kind === "loaded" && probe.value.incidentDetails === true;
+  const today = todayInUtc(new Date());
+
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const read = readForm(new FormData(event.currentTarget));
+    const read = readForm(new FormData(event.currentTarget), incidentFields, today);
     setUnconfirmed(false);
+    setIncidentNotAvailable(false);
     if (!read.ok) return setErrors(read.errors);
     setSending(true);
     setErrors({});
@@ -467,7 +502,17 @@ function Filing({ organisation }: { organisation: Organisation }) {
   if (access.kind === "loading") return <Text className="mt-4">Loading…</Text>;
   if (access.kind === "sign-in") return <SignInLink what="your claims" />;
   if (access.kind === "message") return <Text className="mt-4">{access.text}</Text>;
-  return <ClaimForm sending={sending} errors={errors} unconfirmed={unconfirmed} onSubmit={onSubmit} />;
+  return (
+    <ClaimForm
+      sending={sending}
+      errors={errors}
+      unconfirmed={unconfirmed}
+      incidentFields={incidentFields}
+      incidentNotAvailable={incidentNotAvailable}
+      today={today}
+      onSubmit={onSubmit}
+    />
+  );
 }
 
 export function NewClaimPage({ session }: { session: Session | "loading" }) {
@@ -480,7 +525,7 @@ export function NewClaimPage({ session }: { session: Session | "loading" }) {
 }
 
 /** One claim, or what stands in its place. Without state, so a test can draw it. */
-export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "loading"; onRetry?: () => void }) {
+export function ClaimDetails({ outcome, onRetry, today = todayInUtc(new Date()) }: { outcome: Outcome<Claim> | "loading"; onRetry?: () => void; today?: string }) {
   if (outcome === "loading") return <Text className="mt-4">Loading…</Text>;
   if (outcome.kind === "signed-out") return <SignInLink what="this claim" />;
   if (outcome.kind === "not-found") return <Text className="mt-4">This claim was not found.</Text>;
@@ -497,44 +542,9 @@ export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "
       </>
     );
   }
-  const claim = outcome.value;
-  const rows: [string, ReactNode][] = [
-    ["Policy", claim.policyNumber],
-    ["Product", claim.product],
-    ["Holder", claim.holderName],
-    ["What happened", <span className="whitespace-pre-wrap wrap-anywhere">{claim.description}</span>],
-    ["Status", <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>],
-    ["Amount", money(claim.amountCents)],
-    ["Reported", claim.reportedOn],
-    ["Reported through", claim.channel],
-    // An older API names no filer, so the row is left out rather than guessed.
-    ...(claim.filedBy === undefined ? [] : [["Filed by", claim.filedBy ?? NOT_RECORDED] satisfies [string, ReactNode]]),
-    // An older API names no owner, so both rows are left out.
-    ...(claim.ownerId === undefined ? [] : [["Owner", claim.owner ?? UNASSIGNED] satisfies [string, ReactNode]]),
-    // A change that names nobody still has its day.
-    ...(claim.ownerId === undefined || claim.assignedOn === undefined || claim.assignedOn === null
-      ? []
-      : [["Owner changed", `${claim.assignedBy ?? UNKNOWN_OWNER} on ${claim.assignedOn}`] satisfies [string, ReactNode]]),
-    // The status says whether it was decided; an old decision may have no day.
-    ["Decided", isUndecided(claim) ? "Not yet" : (claim.decidedOn ?? NOT_RECORDED)],
-  ];
-  // An older API names nobody, so the row is left out rather than guessed.
-  if (!isUndecided(claim) && claim.decidedBy !== undefined) rows.push(["Decided by", claim.decidedBy ?? DECIDED_BEFORE_SIGN_IN]);
-  if (claim.decisionNote) rows.push(["Decision note", <span className="whitespace-pre-wrap wrap-anywhere">{claim.decisionNote}</span>]);
-  return (
-    <DescriptionList className="mt-6">
-      {rows.map(([term, details]) => (
-        <Fragment key={term}>
-          <DescriptionTerm>{term}</DescriptionTerm>
-          <DescriptionDetails>{details}</DescriptionDetails>
-        </Fragment>
-      ))}
-    </DescriptionList>
-  );
+  return <ClaimFacts claim={outcome.value} today={today} />;
 }
 
-export const DECIDED_BEFORE_SIGN_IN = "Decided before sign-in existed";
-export const NOT_RECORDED = "Not recorded";
 
 type DecisionFormProps = {
   note: string;
@@ -574,6 +584,8 @@ export function DecisionForm({ note, sending, busy = false, error, onNote, onDec
 export function decisionMessage(result: DecisionResult | undefined): string | undefined {
   if (result === undefined || result.kind === "decided") return undefined;
   if (result.kind === "already-decided") return ALREADY_DECIDED;
+  if (result.kind === "details-changed") return DETAILS_CHANGED_BEFORE_DECISION;
+  if (result.kind === "older-api") return OLDER_API_DECISION;
   if (result.kind === "refused" || result.kind === "not-permitted") return result.message;
   if (result.kind === "not-available") return DECISIONS_NOT_AVAILABLE;
   if (result.kind === "signed-out") return "Sign in again to decide this claim.";
@@ -598,8 +610,35 @@ export const offersDecision = (claim: Pick<Claim, "status" | "decidedBy">, resul
   isUndecided(claim) &&
   result?.kind !== "not-available" && result?.kind !== "signed-out" && result?.kind !== "already-decided" && result?.kind !== "not-permitted";
 
+export const DETAILS_TO_REVIEW = "The incident details changed. Review them before deciding.";
+
+/**
+ * Whether the claim shown holds incident details newer than the version the draft decision was written against. A claim
+ * of an older API has no version, so nothing to review.
+ */
+export const detailsToReview = (claim: Pick<Claim, "detailsVersion">, seenVersion: number | undefined) =>
+  typeof claim.detailsVersion === "number" && claim.detailsVersion !== seenVersion;
+
+/** The version a decision names: the one its draft stands on, or none for a claim of an older API. */
+export const versionToSend = (claim: Pick<Claim, "detailsVersion">, seenVersion: number | undefined) =>
+  typeof claim.detailsVersion === "number" ? seenVersion : undefined;
+
+type ReviewProps = {
+  /** The details changed since the draft was written: no decision until the person says they reviewed them. */
+  review?: boolean;
+  onReviewed?: () => void;
+};
+
 /** The decision on a claim: the form while it is undecided, and what came of a decision. Without effects. */
-export function DecisionArea({ claim, result, canDecide, ownClaim, ...form }: { claim: Claim; result: DecisionResult | undefined } & DecisionAccess & DecisionFormProps) {
+export function DecisionArea({
+  claim,
+  result,
+  canDecide,
+  ownClaim,
+  review = false,
+  onReviewed,
+  ...form
+}: { claim: Claim; result: DecisionResult | undefined } & DecisionAccess & DecisionFormProps & ReviewProps) {
   const access = { canDecide, ownClaim };
   const offered = offersDecision(claim, result, access);
   // Once the claim is decided, an older failure says nothing more; only who came first still matters.
@@ -610,7 +649,15 @@ export function DecisionArea({ claim, result, canDecide, ownClaim, ...form }: { 
     <section className="mt-10">
       <Subheading>Decision</Subheading>
       {ownUndecided && <Text className="mt-4">{OWN_CLAIM}</Text>}
-      {offered && <DecisionForm {...form} />}
+      {offered && review && (
+        <div className="mt-4">
+          <Text role="alert">{DETAILS_TO_REVIEW}</Text>
+          <Button outline className="mt-4" disabled={form.busy} onClick={() => onReviewed?.()}>
+            I have reviewed them
+          </Button>
+        </div>
+      )}
+      {offered && <DecisionForm {...form} busy={form.busy === true || review} />}
       {message && (
         <Text role="alert" className="mt-4">
           {message}
@@ -623,7 +670,8 @@ export function DecisionArea({ claim, result, canDecide, ownClaim, ...form }: { 
 /**
  * What is left of a decision's result once the claim was loaded again. On a claim that is still undecided, a passing
  * failure, such as a session that ended or an answer that never came, no longer holds, so the buttons come back; the
- * draft note is kept by the page. On a decided claim the result stays, such as the notice that someone came first.
+ * draft note is kept by the page. On a decided claim the result stays, such as the notice that someone came first. That
+ * the incident details changed stays on a claim that is still undecided, until the person decides again.
  */
 export function resultAfterLoad(
   result: DecisionResult | undefined,
@@ -631,6 +679,7 @@ export function resultAfterLoad(
   loadedAt: number,
   attemptAt: number,
 ): DecisionResult | undefined {
+  if (result?.kind === "details-changed" && isUndecided(claim)) return result;
   // A load that started before the attempt says nothing about it, so its warning stays.
   return isUndecided(claim) && loadedAt >= attemptAt ? undefined : result;
 }
@@ -674,12 +723,37 @@ type DecisionSectionProps = {
    */
   note: string;
   onNote: (note: string) => void;
+  /**
+   * The version of the incident details the draft decision was written against, kept with the draft note. A decision
+   * sends it, so the API refuses one made on details the person never saw.
+   */
+  seenVersion?: number | undefined;
+  /** The person reviewed the newer details, or made them: the draft now stands on this version. */
+  onSeenVersion?: ((version: number | undefined) => void) | undefined;
   /** Something on the page is sending, so no other change may start. */
   busy: boolean;
   onBusy: (busy: boolean) => void;
 } & DecisionAccess;
 
-function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onAnswered, onChanged, onReload, onConflict, note, onNote, busy, onBusy, canDecide, ownClaim }: DecisionSectionProps) {
+function DecisionSection({
+  organisationId,
+  claim,
+  loadedAt,
+  onAttempt,
+  onAnswered,
+  onChanged,
+  onReload,
+  onConflict,
+  note,
+  onNote,
+  seenVersion,
+  onSeenVersion,
+  busy,
+  onBusy,
+  canDecide,
+  ownClaim,
+}: DecisionSectionProps) {
+  const review = detailsToReview(claim, seenVersion);
   const [sending, setSending] = useState<DecisionAction>();
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<DecisionResult>();
@@ -692,7 +766,7 @@ function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onAnswere
   }
 
   const onDecide = (action: DecisionAction) => {
-    if (busy) return;
+    if (busy || review) return;
     const problem = checkNote(note);
     setError(problem);
     if (problem !== undefined) return;
@@ -701,17 +775,18 @@ function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onAnswere
     const at = onAttempt();
     setAttemptAt(at);
     onBusy(true);
-    void decideClaim(organisationId, claim.id, action, note).then((answer) => {
+    // The version the draft stands on, so nothing is decided on details that changed since.
+    void decideClaim(organisationId, claim.id, action, note, versionToSend(claim, seenVersion)).then((answer) => {
       const answered = onAnswered(at);
       setAttemptAt(answered.at);
       setSending(undefined);
       setResult(answer);
-      settleAnswer(answer.kind === "already-decided", answered, { onBusy, onConflict, onReload });
+      settleAnswer(answer.kind === "already-decided" || answer.kind === "details-changed", answered, { onBusy, onConflict, onReload });
       if (answer.kind === "decided") onChanged(answer.claim, answered);
     });
   };
 
-  return <DecisionArea claim={claim} result={result} canDecide={canDecide} ownClaim={ownClaim} note={note} sending={sending} busy={busy} error={error} onNote={(next) => {
+  return <DecisionArea claim={claim} result={result} canDecide={canDecide} ownClaim={ownClaim} review={review} onReviewed={() => onSeenVersion?.(claim.detailsVersion)} note={note} sending={sending} busy={busy} error={error} onNote={(next) => {
         onNote(next);
         setError((shown) => noteErrorAfterEdit(shown, next));
       }}
@@ -729,15 +804,29 @@ type StackProps = DecisionSectionProps & {
   onUploaded?: (() => void) | undefined;
   canOwn: boolean;
   canAssign: boolean;
+  /** Whether the person's role may correct the incident details. */
+  canEdit: boolean;
   personId: number | null | undefined;
 };
 
-/** The owner, the decision, the documents and the history of one claim, drawn with the page's sending state. Without state. */
-export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, personId, reloading, ...decision }: StackProps) {
+/**
+ * The incident details, the owner, the decision, the documents and the history of one claim, drawn with the page's
+ * sending state. Without state.
+ */
+export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, canEdit, personId, reloading, ...decision }: StackProps) {
   const { organisationId, claim } = decision;
   const { canDecide: _canDecide, ownClaim: _ownClaim, ...changes } = decision;
   return (
     <>
+      <DetailsSection
+        {...changes}
+        canEdit={canEdit}
+        reloading={reloading}
+        // The person's own correction: a draft that stood on the details before it stands on the new ones.
+        onSaved={(before, after) => {
+          if (decision.seenVersion === before) decision.onSeenVersion?.(after);
+        }}
+      />
       <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
@@ -837,11 +926,15 @@ export function createClaimLoads() {
 /** The key of a claim's sections: the same for every load of one claim, so its draft note stays across them. */
 export const sectionsKey = (organisationId: number, claimId: number) => `${organisationId} ${claimId}`;
 
-/** A draft decision note, with the key of the claim it was written for. */
-export type DraftNote = { key: string; note: string };
+/** A draft decision note, with the key of the claim it was written for and the version of the details it stands on. */
+export type DraftNote = { key: string; note: string; version: number | undefined };
 
-/** The draft note of this claim: only one written for it, so a note never moves to another claim. */
-export const noteFor = (draft: DraftNote | undefined, key: string) => (draft?.key === key ? draft.note : "");
+/**
+ * The draft of this claim, or a new one, empty, on the version of the details first shown. Only one written for this
+ * claim, so a note never moves to another claim.
+ */
+export const draftFor = (draft: DraftNote | undefined, key: string, claim: Pick<Claim, "detailsVersion">): DraftNote =>
+  draft?.key === key ? draft : { key, note: "", version: claim.detailsVersion };
 
 /** `confirmedBy` changes each time the session confirms the same person again; the claim is then loaded again. */
 function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation: Organisation; id: number | undefined; pending: boolean; confirmedBy: Session }) {
@@ -866,16 +959,22 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
   }, [organisation.id, id, key, reloads, confirmedBy, loads]);
 
   const reload = () => setReloads((count) => count + 1);
+  const loaded = outcome !== "loading" && outcome.kind === "loaded" ? outcome.value : undefined;
+  // Followed during the render: the draft of a claim starts on the version of the details first shown.
+  const current = loaded === undefined ? undefined : draftFor(draft, sectionsKey(organisation.id, loaded.id), loaded);
+  if (current !== undefined && current !== draft) setDraft(current);
 
   return (
     <>
       <ClaimDetails outcome={outcome} onRetry={reload} />
-      {outcome !== "loading" && outcome.kind === "loaded" && (
+      {outcome !== "loading" && outcome.kind === "loaded" && current !== undefined && (
         // One key for both sections, so another claim starts them afresh.
         <ClaimSections
           key={sectionsKey(organisation.id, outcome.value.id)}
-          note={noteFor(draft, sectionsKey(organisation.id, outcome.value.id))}
-          onNote={(note) => setDraft({ key: sectionsKey(organisation.id, outcome.value.id), note })}
+          note={current.note}
+          onNote={(note) => setDraft({ ...current, note })}
+          seenVersion={current.version}
+          onSeenVersion={(version) => setDraft({ ...current, version })}
           organisationId={organisation.id}
           claim={outcome.value}
           loadedAt={shown?.startedAt ?? 0}
@@ -885,6 +984,7 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           canUpload={allows(confirmedBy, "documents.upload")}
           canOwn={allows(confirmedBy, "claims.own")}
           canAssign={allows(confirmedBy, "claims.assign")}
+          canEdit={allows(confirmedBy, "claims.edit")}
           personId={confirmedBy.kind === "signed-in" ? confirmedBy.personId : undefined}
           onAttempt={() => loads.attempt()}
           onAnswered={(attemptAt) => loads.answered(attemptAt)}

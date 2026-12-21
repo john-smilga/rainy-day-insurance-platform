@@ -300,6 +300,19 @@ jobs:
             ) AS latest ON true
             WHERE (latest.new_values ->> 'ownerId') IS DISTINCT FROM claims.owner_id::text
             UNION ALL
+            SELECT 'claim whose incident details differ from its history', count(*) FROM claims
+            CROSS JOIN (VALUES ('incidentOn'), ('incidentPlace'), ('cause')) AS facts (key)
+            JOIN LATERAL (
+              SELECT a.new_values #>> ARRAY[facts.key] AS value FROM audit_log AS a
+              WHERE a.tenant_id = claims.tenant_id AND a.claim_id = claims.id AND a.action IN ('claim.filed', 'claim.details_changed') AND a.new_values ? facts.key
+              ORDER BY a.id DESC LIMIT 1
+            ) AS latest ON true
+            WHERE latest.value IS DISTINCT FROM CASE facts.key WHEN 'incidentOn' THEN claims.incident_on::text WHEN 'incidentPlace' THEN claims.incident_place ELSE claims.cause END
+            UNION ALL
+            -- Every claim, from before the start too: each starts at version 1, and only a correction with its row moves it.
+            SELECT 'claim whose version differs from its history', count(*) FROM claims
+            WHERE claims.details_version <> 1 + (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.details_changed' AND a.tenant_id = claims.tenant_id AND a.claim_id = claims.id)
+            UNION ALL
             SELECT 'claim decided more than once', count(*) FROM (
               SELECT 1 FROM audit_log WHERE action = 'claim.decided' GROUP BY tenant_id, claim_id HAVING count(*) > 1
             ) AS twice
@@ -374,6 +387,22 @@ jobs:
           test "$(query "SELECT string_agg(filers::text, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(DISTINCT filed_by) AS filers FROM claims WHERE tenant_id IN (1, 2) GROUP BY tenant_id) AS counted")" = '3,3'
           test "$(query "SELECT count(*) FROM claims JOIN people ON people.id = claims.filed_by WHERE people.role = 'admin'")" = 0
           test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND filed_by IS NOT NULL')" = 0
+          # Every policy has the cover of its product, and only the first company has settings of its own.
+          test "$(query "SELECT string_agg(DISTINCT product || ' ' || cover_limit_cents || ' ' || deductible_cents, ',' ORDER BY product || ' ' || cover_limit_cents || ' ' || deductible_cents) FROM policies")" = 'auto 5000000 50000,home 25000000 100000,pet 750000 25000,travel 1000000 10000'
+          test "$(query "SELECT string_agg(id || ' ' || coalesce(assign_within_days::text, '-') || ' ' || coalesce(decide_within_days::text, '-'), ',' ORDER BY id) FROM tenants")" = '1 2 21,2 - -,3 - -,4 - -,5 - -'
+          # The database set the deadlines of every claim, from its company's days or the defaults of 1 and 30.
+          test "$(query 'SELECT count(*) FROM claims JOIN tenants ON tenants.id = claims.tenant_id WHERE claims.assign_by IS DISTINCT FROM claims.reported_on + coalesce(tenants.assign_within_days, 1) OR claims.decide_by IS DISTINCT FROM claims.reported_on + coalesce(tenants.decide_within_days, 30)')" = 0
+          # Every claim has its three incident facts, an incident on or before its report, and its first version.
+          test "$(query 'SELECT count(*) FROM claims WHERE incident_on IS NULL OR incident_place IS NULL OR cause IS NULL OR incident_on > reported_on OR details_version <> 1')" = 0
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname IN ('claims_deadlines', 'claims_details_version')")" = 'claims_deadlines O,claims_details_version O'
+          # A claim from before the start of the history, corrected twice: without the row of its first correction, its
+          # version no longer matches its history. Undone at once, so nothing of it stays.
+          recorded=$(query "SELECT min(id) FROM claims WHERE status IN ('open', 'in review')")
+          test "$recorded" -le "$(query 'SELECT last_claim_before FROM audit_log_start')"
+          corrected="UPDATE claims SET incident_place = 'Made-up first place' WHERE id = $recorded; UPDATE claims SET incident_place = 'Made-up second place' WHERE id = $recorded"
+          test -z "$(audit_problems_after "$corrected")"
+          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $recorded)")" = 'claim whose version differs from its history: 1'
+          test "$(rows)" = "$first"
           # The checks below change rows only inside a transaction they undo, so nothing of them stays, not even history.
           as_main_verbose() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
           # Refused with this error code on this constraint.
@@ -602,6 +631,133 @@ jobs:
           # 10. Gone again.
           rm -rf "$older"
           query 'DROP DATABASE rainy_day_audit_upgrade'
+      - name: The claim-file migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_claim_file_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for the API's user with this error code, and with a constraint when one is named.
+          api_refuses() {
+            local answer
+            if answer=$(as_api_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+            if [ -n "${3:-}" ]; then printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $3\$"; fi
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          # A write of the API naming a person, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true); $2; COMMIT"; }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0010, as plan 32's API left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 10 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 10))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 11
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.columns WHERE table_name = 'claims' AND column_name = 'details_version'")" = 0
+
+          # 2. Made-up rows: two companies, four people, one policy of each product, and an open, a decided and an owned
+          # claim, written as plan 32's API writes them, with and without a person named.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 1, 'RD-90000002', 'auto', 'Hugo Galebrook', 3000, '2026-01-02'), (3, 1, 'RD-90000003', 'travel', 'Iris Fogwell', 1000, '2026-01-03'), (4, 2, 'RD-90000004', 'pet', 'Bruno Mistral', 1500, '2026-01-04')"
+          file_old_way() { echo "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by) VALUES (1, $1, 'open', 'Made-up claim filed the old way', 5000, '$2', 'web', 3) RETURNING id"; }
+          open_claim=$(as_api "$(file_old_way 1 2026-03-01)")
+          decided=$(as_api "$(named 3 "$(file_old_way 2 2026-03-02)")" | tail -n 1)
+          as_api "$(named 4 "UPDATE claims SET status = 'approved', decided_on = '2026-03-05', decided_by = 4, decision_note = 'Made-up note' WHERE id = $decided")" > /dev/null
+          owned=$(as_api "$(file_old_way 3 2026-03-03)")
+          as_api "$(named 1 "WITH changed AS (UPDATE claims SET owner_id = 3 WHERE id = $owned RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed")" > /dev/null
+          echo "Claims $open_claim, $decided and $owned are open, decided and owned."
+          history_before=$(as_main 'SELECT count(*) FROM audit_log')
+
+          # 3. The image's full migration.
+          migrate_with
+
+          # 4. No history written, the cover of each product, deadlines from the report day, no facts, version 1.
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = "$history_before"
+          test "$(as_main "SELECT string_agg(product || ' ' || cover_limit_cents || ' ' || deductible_cents, ',' ORDER BY id) FROM policies")" = 'home 25000000 100000,auto 5000000 50000,travel 1000000 10000,pet 750000 25000'
+          test "$(as_main 'SELECT count(*) FROM claims WHERE assign_by IS DISTINCT FROM reported_on + 1 OR decide_by IS DISTINCT FROM reported_on + 30 OR incident_on IS NOT NULL OR incident_place IS NOT NULL OR cause IS NOT NULL OR details_version <> 1')" = 0
+          test "$(as_main 'SELECT count(*) FROM claims')" = 3
+
+          # 5. A filing as plan 32's API writes it gets its deadlines, version 1 and its facts as null in the history. With
+          # days of its company, the next one gets those.
+          claim=$(as_api "$(named 3 "$(file_old_way 1 2026-04-01)")" | tail -n 1)
+          test "$(as_main "SELECT (assign_by - reported_on) || ' ' || (decide_by - reported_on) || ' ' || details_version FROM claims WHERE id = $claim")" = '1 30 1'
+          test "$(as_main "SELECT (new_values - ARRAY['policyId', 'status', 'description', 'amountCents', 'reportedOn', 'channel', 'filedById'])::text FROM audit_log WHERE action = 'claim.filed' AND claim_id = $claim")" = '{"cause": null, "incidentOn": null, "incidentPlace": null}'
+          as_main 'UPDATE tenants SET assign_within_days = 3 WHERE id = 1'
+          next=$(as_api "$(file_old_way 1 2026-04-02)")
+          test "$(as_main "SELECT (assign_by - reported_on) || ' ' || (decide_by - reported_on) FROM claims WHERE id = $next")" = '3 30'
+
+          # 6. As the API's user with a person named: each change of the facts is one row with only what changed, and moves
+          # the version; a change of status or owner alone writes no such row and keeps the version.
+          details_rows() { as_main "SELECT count(*) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $claim"; }
+          newest_details() { as_main "SELECT old_values::text || ' ' || new_values::text FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $claim ORDER BY id DESC LIMIT 1"; }
+          version() { as_main "SELECT details_version FROM claims WHERE id = $claim"; }
+          as_api "$(named 3 "UPDATE claims SET cause = 'flood' WHERE id = $claim")" > /dev/null
+          test "$(details_rows) $(version)" = '1 2'
+          test "$(newest_details)" = '{"cause": null} {"cause": "flood"}'
+          test "$(as_main "SELECT actor_type || ' ' || actor_id FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $claim")" = 'person 3'
+          as_api "$(named 4 "UPDATE claims SET incident_on = '2026-03-30', incident_place = 'Made-up Lane 4, Drizzleton', cause = 'water_leak' WHERE id = $claim")" > /dev/null
+          test "$(details_rows) $(version)" = '2 3'
+          test "$(newest_details)" = '{"cause": "flood", "incidentOn": null, "incidentPlace": null} {"cause": "water_leak", "incidentOn": "2026-03-30", "incidentPlace": "Made-up Lane 4, Drizzleton"}'
+          as_api "$(named 4 "UPDATE claims SET status = 'in review' WHERE id = $claim")" > /dev/null
+          as_api "$(named 1 "WITH changed AS (UPDATE claims SET owner_id = 4 WHERE id = $claim RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed")" > /dev/null
+          test "$(details_rows) $(version)" = '2 3'
+
+          # 7. The version, the deadlines, the cover and the settings are the database's own.
+          api_refuses "UPDATE claims SET details_version = 9 WHERE id = $claim" 42501
+          api_refuses "UPDATE claims SET assign_by = current_date WHERE id = $claim" 42501
+          api_refuses 'UPDATE policies SET cover_limit_cents = 1 WHERE id = 1' 42501
+          api_refuses 'UPDATE tenants SET decide_within_days = 5 WHERE id = 1' 42501
+          as_main "UPDATE claims SET details_version = 9 WHERE id = $claim"
+          test "$(version)" = 3
+
+          # 8. Facts the database refuses on their own constraints.
+          incident_claim() { echo "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, incident_on, incident_place, cause) VALUES (1, 1, 'open', 'Made-up', 100, '2026-04-01', 'web', $1, $2, $3)"; }
+          api_refuses "$(incident_claim "'2026-04-02'" "'Made-up place'" "'storm'")" 23514 claims_incident_on
+          api_refuses "$(incident_claim "'2026-03-31'" "repeat('x', 201)" "'storm'")" 23514 claims_incident_place
+          api_refuses "$(incident_claim "'2026-03-31'" "'Made-up place'" "'hail'")" 23514 claims_cause
+          # A cover is both values or neither: each half alone is refused, for the main user too.
+          main_refuses() {
+            local answer
+            if answer=$(docker compose exec -T database psql -U rainy_day -d "$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+            printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $3\$"
+          }
+          main_refuses 'UPDATE policies SET deductible_cents = NULL WHERE id = 1' 23514 policies_cover
+          main_refuses 'UPDATE policies SET cover_limit_cents = NULL WHERE id = 1' 23514 policies_cover
+          main_refuses "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on, cover_limit_cents) VALUES (9, 1, 'RD-90000009', 'home', 'Made-up Holder', 2000, '2026-01-01', 100000)" 23514 policies_cover
+          main_refuses "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on, deductible_cents) VALUES (9, 1, 'RD-90000009', 'home', 'Made-up Holder', 2000, '2026-01-01', 1000)" 23514 policies_cover
+          test "$(as_main "BEGIN; UPDATE policies SET cover_limit_cents = NULL, deductible_cents = NULL WHERE id = 1 RETURNING id; ROLLBACK")" = 1
+
+          # 9. A claim that was there before the migration, corrected twice: without the row of its first correction, its
+          # version no longer matches its history. Undone at once.
+          corrected="UPDATE claims SET incident_place = 'Made-up first place' WHERE id = $open_claim; UPDATE claims SET incident_place = 'Made-up second place' WHERE id = $open_claim"
+          test -z "$(audit_problems_after "$corrected" "$database")"
+          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $open_claim)" "$database")" = 'claim whose version differs from its history: 1'
+
+          # 10. Running the migration again changes nothing, and its checks of the history still pass.
+          test -z "$(audit_problems "$database")"
+          state() { for table in tenants policies claims audit_log; do as_main "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          before=$(state)
+          migrate_with
+          test "$(state)" = "$before"
+
+          # 11. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
         run: |
           # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
@@ -947,7 +1103,8 @@ jobs:
           # person, not read from the map of roles, so this check does not just repeat it.
           docker exec -i --env NO_FILER_CLAIM="$no_filer" api node --input-type=module - <<'EOF'
           import pg from "pg";
-          import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { answerDetailsChange } from "/app/dist/claim-details.js";
+          import { answerClaim, answerClaimList, answerDecision, answerFiling, answerIncidentFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
@@ -987,6 +1144,8 @@ jobs:
             const seeded = (tenantId) => String(makePolicies(tenants[tenantId - 1], size).claims[0].id);
             const policyOf = (tenantId) => makePolicies(tenants[tenantId - 1], size).policies[3].policyNumber;
             const newClaim = (item) => ({ policyNumber: policyOf(item.tenantId), description: `Made-up claim filed by ${item.name}`, amountCents: 1_500 });
+            const facts = { incidentOn: new Date().toISOString().slice(0, 10), incidentPlace: "Made-up corner of Cloud Row", cause: "other" };
+            const change = { detailsVersion: 1, cause: "fire" };
 
             // 1. Everyone reads their own organisation.
             for (const item of people) {
@@ -1006,6 +1165,24 @@ jobs:
               const before = await countIn(person[key].tenantId);
               ensure(refused(await answerFiling(person[key].email, own(person[key]), newClaim(person[key]), parts), "not_permitted"), `${key} cannot file`);
               ensure((await countIn(person[key].tenantId)) === before, `nothing is filed for ${key}`);
+            }
+
+            // 2b. Filing with the incident facts, and correcting them.
+            for (const key of ["avery", "morgan", "jordan", "taylor", "casey", "riley"]) {
+              const filed = await answerIncidentFiling(person[key].email, own(person[key]), { ...newClaim(person[key]), ...facts }, parts);
+              ensure(filed.status === 201 && filed.body.cause === "other", `${key} files a claim with its facts`);
+              const changed = await answerDetailsChange(person[key].email, own(person[key]), String(filed.body.id), change, parts);
+              ensure(changed.status === 200 && changed.body.cause === "fire", `${key} corrects the cause`);
+            }
+            for (const key of ["quinn", "drew"]) {
+              const before = await countIn(person[key].tenantId);
+              ensure(refused(await answerIncidentFiling(person[key].email, own(person[key]), { ...newClaim(person[key]), ...facts }, parts), "not_permitted"), `${key} cannot file with facts`);
+              ensure((await countIn(person[key].tenantId)) === before, `nothing is filed with facts for ${key}`);
+              const claim = seeded(person[key].tenantId);
+              const cause = async () => (await query("SELECT cause FROM claims WHERE id = $1", [claim])).rows[0].cause;
+              const kept = await cause();
+              ensure(refused(await answerDetailsChange(person[key].email, own(person[key]), claim, change, parts), "not_permitted"), `${key} cannot correct the facts`);
+              ensure((await cause()) === kept, `the cause ${key} tried to change stays`);
             }
 
             // 3. Uploads by an admin are refused before the file is read.
@@ -1060,6 +1237,8 @@ jobs:
                 await answerClaimList(item.email, organisation, {}, parts),
                 await answerClaim(item.email, organisation, claim, parts),
                 await answerFiling(item.email, organisation, newClaim(item), parts),
+                await answerIncidentFiling(item.email, organisation, { ...newClaim(item), ...facts }, parts),
+                await answerDetailsChange(item.email, organisation, claim, change, parts),
                 await answerDecision(item.email, organisation, claim, "approved", {}, parts),
                 await answerDecision(item.email, organisation, claim, "rejected", {}, parts),
                 await answerDocumentList(item.email, organisation, claim, documentParts),
@@ -1329,7 +1508,7 @@ jobs:
             ensure(isDeepStrictEqual(actorsOf(page.body), [morgan.id, jordan.id, avery.id, avery.id, avery.id]), "each entry names who made it");
             const [decision, , , , filing] = page.body.data;
             ensure(isDeepStrictEqual(decision?.after, { status: "approved", decisionNote: note, decidedOn: today }), "the decision shows exactly its status, note and day");
-            ensure(isDeepStrictEqual(filing?.after, { amountCents: 4_200, reportedOn: today, channel: "web" }), "the filing shows exactly its amount, day and channel");
+            ensure(isDeepStrictEqual(filing?.after, { amountCents: 4_200, reportedOn: today, channel: "web", incidentOn: null, incidentPlace: null, cause: null }), "the filing shows exactly its amount, day and channel, and no incident facts");
             const text = JSON.stringify(page.body);
             for (const hidden of ["description", "policyId", "filedById", "uploadedById", "decidedById", "requestId", "request_id", "@", description]) {
               ensure(!text.includes(hidden), `no entry holds ${hidden}`);
@@ -1624,6 +1803,181 @@ jobs:
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed
           test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+      - name: "The claim file: incident facts on filing, edits and decisions with a version, deadlines and cover, and their history, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
+          # request of its own.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerDetailsChange } from "/app/dist/claim-details.js";
+          import { answerDecision, answerFiling, answerIncidentFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerHistory, createHistoryStore } from "/app/dist/history.js";
+          import { prepareHistoryFile } from "/app/dist/history-file.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { COVER, makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, createTransaction(pool));
+          const parts = { find, store };
+          const historyParts = { find, claims: store, history: createHistoryStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const fieldOf = (answer) => answer.body?.error?.field;
+          const dayFrom = (days) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+          const today = dayFrom(0);
+          const edit = (person, organisation, claim, body) => inRequest(() => answerDetailsChange(person.email, organisation, String(claim), body, parts));
+          const rowOf = async (claim) => (await query("SELECT incident_on::text, incident_place, cause, details_version, status FROM claims WHERE id = $1", [claim])).rows[0];
+          const detailsRows = async (claim) => Number((await query("SELECT count(*) AS n FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $1", [claim])).rows[0].n);
+          /** A change of the claim held open on its own connection, while another waits behind it on its lock. */
+          async function heldOpen(change, waiting, marker) {
+            const held = await pool.connect();
+            try {
+              await held.query("BEGIN");
+              const onHeld = (sql, values) => held.query(sql, values);
+              const made = await change(createClaimStore(onHeld, (work) => work(onHeld)));
+              const answer = waiting();
+              let waits = false;
+              for (let tries = 0; tries < 40 && !waits; tries += 1) {
+                const { rows } = await query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1", [`%${marker}%`]);
+                waits = rows[0].n > 0;
+                if (!waits) await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+              await held.query("COMMIT");
+              return { made, waits, answer: await answer };
+            } finally {
+              held.release();
+            }
+          }
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+            const policy = policies[5];
+            const facts = { incidentOn: dayFrom(-3), incidentPlace: "Made-up car park on Gale Street, Mistford", cause: "storm" };
+            const body = { policyNumber: policy.policyNumber, description: "Made-up hail on the roof of the car", amountCents: 64_000, ...facts };
+
+            // 1. A filing with its facts gets them, version 1, the deadlines of organisation 1 and the cover of its product.
+            const filed = await inRequest(() => answerIncidentFiling(avery.email, "1", body, parts));
+            const claim = filed.body.id;
+            ensure(filed.status === 201 && filed.body.incidentOn === facts.incidentOn && filed.body.incidentPlace === facts.incidentPlace && filed.body.cause === "storm", "a filing keeps its facts");
+            ensure(filed.body.detailsVersion === 1 && filed.body.assignBy === dayFrom(2) && filed.body.decideBy === dayFrom(21), "a filing starts at version 1 with the deadlines of its organisation");
+            ensure(filed.body.coverLimitCents === COVER[policy.product].coverLimitCents && filed.body.deductibleCents === COVER[policy.product].deductibleCents, "a claim shows the cover of its product");
+            const older = await inRequest(() => answerFiling(avery.email, "1", body, parts));
+            ensure(older.status === 201 && older.body.incidentOn === null && older.body.incidentPlace === null && older.body.cause === null, "the older address files without the facts, as before");
+            for (const [wrong, field] of [
+              [{ incidentOn: undefined }, "incidentOn"],
+              [{ incidentOn: dayFrom(1) }, "incidentOn"],
+              [{ incidentPlace: "   " }, "incidentPlace"],
+              [{ cause: "hail" }, "cause"],
+            ]) {
+              const refused = await inRequest(() => answerIncidentFiling(avery.email, "1", { ...body, ...wrong }, parts));
+              ensure(refused.status === 400 && fieldOf(refused) === field, `a filing with ${JSON.stringify(wrong)} is refused on ${field}`);
+            }
+
+            // 2. An edit names the version it saw; the same values again change nothing.
+            const flood = await edit(avery, "1", claim, { detailsVersion: 1, cause: "flood" });
+            ensure(flood.status === 200 && flood.body.cause === "flood" && flood.body.detailsVersion === 2, "avery changes the cause to flood, version 2");
+            const late = await edit(morgan, "1", claim, { detailsVersion: 1, incidentPlace: "Made-up late place" });
+            ensure(late.status === 409 && codeOf(late) === "details_changed", "morgan's edit of version 1 comes too late");
+            ensure((await rowOf(claim)).incident_place === facts.incidentPlace && (await detailsRows(claim)) === 1, "nothing of morgan's edit is written");
+            const same = await edit(avery, "1", claim, { detailsVersion: 2, cause: "flood" });
+            ensure(same.status === 200 && same.body.detailsVersion === 2 && (await detailsRows(claim)) === 1, "the same cause again keeps version 2 and writes no history");
+
+            // 3. Two edits of version 2 at once: one wins, the other is told someone came first.
+            const editor = { kind: "person", personId: avery.id };
+            const race = await heldOpen(
+              (held) => held.editDetails(1, claim, { incidentPlace: "Made-up first place" }, 2, avery.email, rolesWith("claims.edit"), editor),
+              () => edit(morgan, "1", claim, { detailsVersion: 2, incidentPlace: "Made-up second place" }),
+              "incident_place = coalesce",
+            );
+            ensure(race.made?.detailsVersion === 3 && race.waits, "the first edit is made and the second waits for it");
+            ensure(race.answer.status === 409 && codeOf(race.answer) === "details_changed", "of two edits at once only one wins");
+            ensure((await rowOf(claim)).incident_place === "Made-up first place", "the first edit is kept");
+
+            // 4. An edit that waited for a change of owner answers that owner and who changed it.
+            const second = (await inRequest(() => answerIncidentFiling(avery.email, "1", { ...body, policyNumber: policies[6].policyNumber }, parts))).body.id;
+            const behindOwner = await heldOpen(
+              (held) => held.assign(1, second, { ownerId: morgan.id, currentOwnerId: null }, jordan.email, rolesWith("claims.own"), { kind: "person", personId: jordan.id }),
+              () => edit(avery, "1", second, { detailsVersion: 1, cause: "flood" }),
+              "incident_place = coalesce",
+            );
+            ensure(behindOwner.waits && behindOwner.answer.status === 200, "the edit waits for the change of owner and goes through");
+            ensure(behindOwner.answer.body.owner === morgan.name && behindOwner.answer.body.assignedBy === jordan.name, "the edit answers the owner and who changed it");
+
+            // 5. A day after the report, and bodies that are not an edit.
+            const { rows: past } = await query("SELECT id, (reported_on + 1)::text AS day FROM claims WHERE tenant_id = 1 AND status IN ('open', 'in review') AND reported_on < current_date - 1 ORDER BY id LIMIT 1");
+            const afterReport = await edit(avery, "1", past[0].id, { detailsVersion: 1, incidentOn: past[0].day });
+            ensure(afterReport.status === 400 && fieldOf(afterReport) === "incidentOn", "a day after the report is refused");
+            for (const wrong of [{ detailsVersion: 3, cause: null }, { detailsVersion: 3, cause: "fire", colour: "made-up" }, { detailsVersion: 3 }, { cause: "fire" }]) {
+              ensure((await edit(avery, "1", claim, wrong)).status === 400, `${JSON.stringify(wrong)} is refused`);
+            }
+
+            // 6. An admin may not; another organisation's manager never finds the claim.
+            const before = await rowOf(claim);
+            const byAdmin = await edit(quinn, "1", claim, { detailsVersion: 3, cause: "fire" });
+            ensure(byAdmin.status === 403 && codeOf(byAdmin) === "not_permitted", "quinn may not edit");
+            for (const organisation of ["1", "2"]) {
+              ensure((await edit(riley, organisation, claim, { detailsVersion: 3, cause: "fire" })).status === 404, `riley gets 404 under organisation ${organisation}`);
+            }
+            ensure(isDeepStrictEqual(await rowOf(claim), before), "the claim is unchanged");
+
+            // 7. A decision on an older version is refused; on the current one it goes through, and then no edit does.
+            const stale = await inRequest(() => answerDecision(jordan.email, "1", String(claim), "approved", { detailsVersion: 1 }, parts));
+            ensure(stale.status === 409 && codeOf(stale) === "details_changed" && (await rowOf(claim)).status === "open", "a decision on version 1 is refused and the claim stays open");
+            const approved = await inRequest(() => answerDecision(morgan.email, "1", String(claim), "approved", { detailsVersion: 3 }, parts));
+            ensure(approved.status === 200 && approved.body.status === "approved", "morgan approves the current version");
+            const afterDecision = await edit(jordan, "1", claim, { detailsVersion: 3, cause: "fire" });
+            ensure(afterDecision.status === 409 && codeOf(afterDecision) === "already_decided", "a decided claim is not edited");
+            const withoutVersion = await inRequest(() => answerDecision(jordan.email, "1", String(second), "rejected", {}, parts));
+            ensure(withoutVersion.status === 200 && withoutVersion.body.status === "rejected", "a decision without a version works as before");
+
+            // 8. The history holds the facts of the filing and each edit with only what changed.
+            const page = await inRequest(() => answerHistory(avery.email, "1", String(claim), {}, historyParts));
+            const entries = page.body.data;
+            const filing = entries.find((entry) => entry.action === "claim.filed");
+            ensure(filing?.after.incidentOn === facts.incidentOn && filing.after.incidentPlace === facts.incidentPlace && filing.after.cause === "storm", "the filing holds its facts");
+            const edits = entries.filter((entry) => entry.action === "claim.details_changed").reverse();
+            ensure(
+              isDeepStrictEqual(edits.map((entry) => [entry.before, entry.after]), [
+                [{ cause: "storm" }, { cause: "flood" }],
+                [{ incidentPlace: facts.incidentPlace }, { incidentPlace: "Made-up first place" }],
+              ]),
+              "two edits, each with only what changed",
+            );
+            ensure(!/detailsVersion|assignBy|@/.test(JSON.stringify(entries)), "no entry holds the version, a deadline or an address");
+
+            // 9. The file says it in words.
+            const file = await inRequest(() => prepareHistoryFile(avery.email, "1", String(claim), historyParts));
+            let text = file.head;
+            for await (const chunk of file.rest) text += chunk;
+            ensure(text.includes(`${avery.name} changed the incident details.`) && text.includes("Cause: Storm, wind or hail to Flood."), "the file tells the edit in words");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # 10. The history keeps its rules, and a new seed leaves nothing of the above.
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test -z "$(audit_problems)"
+          seed
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -1693,7 +2047,7 @@ jobs:
               "the filing names the organisation, Avery and the action",
             );
             ensure(filed?.entity_id === String(claim) && filed.claim_id === claim && filed.old_values === null && filed.request_id === filing.id, "the filing names the claim and the request");
-            const filedValues = { policyId: policy.id, status: "open", description, amountCents: 12_300, reportedOn: today, channel: "web", filedById: avery.id };
+            const filedValues = { policyId: policy.id, status: "open", description, amountCents: 12_300, reportedOn: today, channel: "web", filedById: avery.id, incidentOn: null, incidentPlace: null, cause: null };
             ensure(isDeepStrictEqual(filed?.new_values, filedValues), "the filing keeps exactly the values filed");
 
             // 3. Morgan approves it with a note: one row with the decision before and after.

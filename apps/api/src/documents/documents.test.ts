@@ -48,6 +48,7 @@ const claims: ClaimStore = {
   findOwner: async () => undefined,
   take: async () => undefined,
   assign: async () => undefined,
+  editDetails: async () => undefined,
 };
 
 function memoryFiles() {

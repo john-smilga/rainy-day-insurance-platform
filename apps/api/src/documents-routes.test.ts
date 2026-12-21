@@ -33,6 +33,7 @@ const claims: ClaimStore = {
   findOwner: async () => undefined,
   take: async () => undefined,
   assign: async () => undefined,
+  editDetails: async () => undefined,
 };
 
 const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");

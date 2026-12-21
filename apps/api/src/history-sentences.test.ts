@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HistoryEntry } from "./history.js";
-import { actorName, describeEntry, fileSize, kindOf, money, UNKNOWN } from "./history-sentences.js";
+import { actorName, causeLabel, describeEntry, fileSize, kindOf, money, UNKNOWN } from "./history-sentences.js";
 
 // The same examples as the web app's history test, so the file and the panel say the same.
 const PEOPLE = new Map([
@@ -78,6 +78,51 @@ describe("describeEntry", () => {
     expect(say({ action: "document.recorded", actor: system, before: null, after: {} }).text).toBe("System recorded a document when the history began.");
   });
 
+  it("tells the incident facts of a filing after its detail, each only when it is there, in a fixed order", () => {
+    const base = { amountCents: 123_456, reportedOn: "2026-12-01", channel: "web" };
+    const filed = (facts: Record<string, unknown>) => say({ action: "claim.filed", actor: { kind: "person", id: 3 }, before: null, after: { ...base, ...facts } });
+    const line = "$1,234.56, reported on 2026-12-01 through web.";
+    expect(filed({ incidentOn: null, incidentPlace: null, cause: null })).toEqual({ text: "Avery Made-up filed the claim.", detail: line });
+    expect(filed({ incidentOn: "2026-11-29" }).detail).toBe(`${line} Incident on 2026-11-29.`);
+    expect(filed({ incidentPlace: "14 Puddle Lane, Drizzleton" }).detail).toBe(`${line} Place: 14 Puddle Lane, Drizzleton.`);
+    expect(filed({ cause: "water_leak" }).detail).toBe(`${line} Cause: Water leak.`);
+    expect(filed({ cause: "storm", incidentPlace: "At home", incidentOn: "2026-11-29" }).detail).toBe(
+      `${line} Incident on 2026-11-29. Place: At home. Cause: Storm, wind or hail.`,
+    );
+  });
+
+  it("tells a change of the incident details, one part for each fact that changed", () => {
+    const changed = (before: Record<string, unknown> | null, after: Record<string, unknown> | null) =>
+      say({ action: "claim.details_changed", actor: { kind: "person", id: 3 }, before, after });
+    expect(changed({ incidentOn: "2026-11-28" }, { incidentOn: "2026-11-29" })).toEqual({
+      text: "Avery Made-up changed the incident details.",
+      detail: "Date of the incident: 2026-11-28 to 2026-11-29.",
+    });
+    expect(changed({ incidentPlace: "At home" }, { incidentPlace: "Rainport ferry terminal" }).detail).toBe("Place: At home to Rainport ferry terminal.");
+    expect(changed({ cause: "storm" }, { cause: "flood" }).detail).toBe("Cause: Storm, wind or hail to Flood.");
+    expect(changed({ cause: "flood", incidentOn: null, incidentPlace: "At home" }, { incidentPlace: "Garden hutch at home", cause: "fire", incidentOn: "2026-11-29" }).detail).toBe(
+      "Date of the incident: not recorded to 2026-11-29. Place: At home to Garden hutch at home. Cause: Flood to Fire or smoke.",
+    );
+    expect(changed({ cause: null }, { cause: "lost_luggage" }).detail).toBe("Cause: not recorded to Lost or delayed luggage.");
+    expect(changed({ cause: "storm" }, { cause: "hail_storm" }).detail).toBe("Cause: Storm, wind or hail to hail storm.");
+    expect(changed({}, {})).toEqual({ text: "Avery Made-up changed the incident details." });
+    expect(changed(null, null)).toEqual({ text: "Avery Made-up changed the incident details." });
+  });
+
+  it("words every cause, and one it does not know by its value", () => {
+    expect(["storm", "fire", "theft", "collision", "accidental_damage", "illness_or_injury", "travel_disruption", "other"].map(causeLabel)).toEqual([
+      "Storm, wind or hail",
+      "Fire or smoke",
+      "Theft or break-in",
+      "Collision",
+      "Accidental damage",
+      "Illness or injury",
+      "Travel disruption",
+      "Something else",
+    ]);
+    expect(causeLabel("hail_storm")).toBe("hail storm");
+  });
+
   it("tells an action it does not know only by who", () => {
     expect(say({ action: "claim.renamed", before: null, after: null })).toEqual({ text: "Jordan Made-up changed the claim." });
   });
@@ -90,9 +135,9 @@ describe("describeEntry", () => {
 
   it("never shows a key or raw JSON", () => {
     const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
-    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "made.up"]) {
-      const { text, detail = "" } = say({ action, before: strange, after: strange });
-      expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote/);
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "made.up"]) {
+      const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 } }, after: { ...strange, incidentPlace: ["x"] } });
+      expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote|incidentPlace|cause:/);
     }
   });
 });

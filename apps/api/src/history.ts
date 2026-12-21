@@ -2,7 +2,7 @@
 
 import { z } from "zod";
 import { AUDIT_ACTIONS, type AUDIT_FIELDS, type AuditAction } from "./audit.js";
-import { type Answer, CLAIM_STATUSES, type ClaimStore, DEFAULT_LIMIT, limitParam, NOTE_LIMIT } from "./claims.js";
+import { type Answer, CLAIM_STATUSES, type ClaimStore, DEFAULT_LIMIT, limitParam, NOTE_LIMIT, PLACE_LIMIT } from "./claims.js";
 import { NAME_LIMIT, SIZE_LIMIT, STORED_TYPES, type StoredType } from "./documents/documents.js";
 import { apiError, type ErrorAnswer } from "./errors.js";
 import type { Query } from "./fill-database.js";
@@ -54,6 +54,15 @@ const status = z.enum(CLAIM_STATUSES);
 const fileName = codePoints(1, NAME_LIMIT);
 const contentType = z.enum(STORED_TYPES);
 const sizeBytes = z.int().min(1).max(SIZE_LIMIT);
+const incidentOn = z.iso.date().nullable();
+const incidentPlace = codePoints(1, PLACE_LIMIT).nullable();
+// A format, not the list, so a cause added later still shows.
+const cause = z
+  .string()
+  .max(40)
+  .regex(/^[a-z]+(_[a-z]+)*$/)
+  .nullable();
+const incident = { incidentOn, incidentPlace, cause };
 
 type Allowed = { [Action in AuditAction]: Partial<Record<(typeof AUDIT_FIELDS)[Action][number], z.ZodType>> };
 
@@ -63,12 +72,13 @@ type Allowed = { [Action in AuditAction]: Partial<Record<(typeof AUDIT_FIELDS)[A
  * and the actor of the row is the person who filed, uploaded or decided.
  */
 export const HISTORY_FIELDS: Allowed = {
-  "claim.filed": { amountCents: z.int(), reportedOn: z.iso.date(), channel: codePoints(1, 40) },
+  "claim.filed": { amountCents: z.int(), reportedOn: z.iso.date(), channel: codePoints(1, 40), ...incident },
   "claim.decided": { status, decisionNote: codePoints(1, NOTE_LIMIT).nullable(), decidedOn: z.iso.date().nullable() },
   "claim.owner_changed": { ownerId },
   "document.uploaded": { fileName, contentType, sizeBytes },
   "claim.recorded": { status, ownerId },
   "document.recorded": { fileName, contentType, sizeBytes },
+  "claim.details_changed": incident,
 };
 
 const isAuditAction = (action: string): action is AuditAction => AUDIT_ACTIONS.some((known) => known === action);

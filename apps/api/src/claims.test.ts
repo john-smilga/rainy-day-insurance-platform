@@ -5,6 +5,8 @@ import {
   answerClaimList,
   answerDecision,
   answerFiling,
+  answerIncidentFiling,
+  CAUSES,
   type Claim,
   type ClaimPage,
   type ClaimStore,
@@ -13,7 +15,8 @@ import {
   decodeCursor,
   encodeCursor,
   type ListRequest,
-  readDecisionNote,
+  readDecision,
+  readIncidentClaim,
   readListQuery,
   readNewClaim,
 } from "./claims.js";
@@ -53,6 +56,14 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   ownerId: null,
   assignedBy: null,
   assignedOn: null,
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -96,6 +107,7 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
     findOwner: vi.fn(async () => undefined),
     take: vi.fn(async () => undefined),
     assign: vi.fn(async () => undefined),
+    editDetails: vi.fn(async () => undefined),
   };
   return { store, stored };
 }
@@ -289,7 +301,10 @@ describe("answerClaimList", () => {
 
   it("gives an empty mine list, not an error, to a person who owns nothing", async () => {
     const { store } = memoryStore();
-    expect(await answerClaimList("drew@example.com", "2", { owner: "mine" }, { find, store })).toEqual({ status: 200, body: { data: [], nextCursor: null, owner: "mine" } });
+    expect(await answerClaimList("drew@example.com", "2", { owner: "mine" }, { find, store })).toEqual({
+      status: 200,
+      body: { data: [], nextCursor: null, owner: "mine", incidentDetails: true },
+    });
   });
 
   it("answers 400 to a wrong query, and reads no claims", async () => {
@@ -382,14 +397,14 @@ describe("answerFiling", () => {
   });
 });
 
-describe("readDecisionNote", () => {
+describe("readDecision", () => {
   it("takes a note, trimmed, and no note from a missing body, a missing note or one of only spaces", () => {
-    expect(readDecisionNote({ note: "  Made-up roofer's quote checks out.  " })).toEqual({ ok: true, note: "Made-up roofer's quote checks out." });
-    for (const body of [undefined, {}, { note: "" }, { note: "   " }]) expect(readDecisionNote(body)).toEqual({ ok: true, note: null });
+    expect(readDecision({ note: "  Made-up roofer's quote checks out.  " })).toEqual({ ok: true, note: "Made-up roofer's quote checks out.", detailsVersion: null });
+    for (const body of [undefined, {}, { note: "" }, { note: "   " }]) expect(readDecision(body)).toEqual({ ok: true, note: null, detailsVersion: null });
   });
 
   it("refuses a note with a null character, which PostgreSQL cannot keep, naming the note", () => {
-    expect(readDecisionNote({ note: "Made-up\u0000note" })).toMatchObject({
+    expect(readDecision({ note: "Made-up\u0000note" })).toMatchObject({
       ok: false,
       answer: { status: 400, body: { error: { code: "bad_request", field: "note", message: "Remove the null character from this text." } } },
     });
@@ -397,19 +412,19 @@ describe("readDecisionNote", () => {
 
   it("refuses a field it does not know, such as a misspelt note, without naming an input", () => {
     for (const body of [{ decisionNote: "Made up" }, { note: "Made up", status: "approved" }]) {
-      const read = readDecisionNote(body);
+      const read = readDecision(body);
       expect(read).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request" } } } });
       if (!read.ok) expect(read.answer.body.error.field).toBeUndefined();
     }
   });
 
   it("takes a note of 1,000 characters and refuses a longer one, naming the note", () => {
-    expect(readDecisionNote({ note: "x".repeat(1_000) }).ok).toBe(true);
+    expect(readDecision({ note: "x".repeat(1_000) }).ok).toBe(true);
     // Counted in code points like PostgreSQL's char_length: an umbrella emoji is one character, though two UTF-16 units.
-    expect(readDecisionNote({ note: `${"x".repeat(999)}\u{1F302}` }).ok).toBe(true);
-    expect(readDecisionNote({ note: `${"x".repeat(1_000)}\u{1F302}` })).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "note" } } } });
+    expect(readDecision({ note: `${"x".repeat(999)}\u{1F302}` }).ok).toBe(true);
+    expect(readDecision({ note: `${"x".repeat(1_000)}\u{1F302}` })).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "note" } } } });
     for (const body of [{ note: "x".repeat(1_001) }, { note: 7 }, "made up", []]) {
-      expect(readDecisionNote(body)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request", field: "note" } } } });
+      expect(readDecision(body)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request", field: "note" } } } });
     }
   });
 });
@@ -427,7 +442,7 @@ describe("answerDecision", () => {
     const { store } = twoOrganisations();
     const answer = await answerDecision("riley@example.com", "2", claim, status, body, { find, store }, today);
     expect(answer).toEqual({ status: 200, body: expect.objectContaining({ id: Number(claim), status, decidedOn: "2026-08-02", decidedBy: "Riley Made-up", decisionNote: note }) });
-    expect(store.decide).toHaveBeenCalledWith(2, Number(claim), { status, note }, "riley@example.com", "2026-08-02", { kind: "person", personId: 2 });
+    expect(store.decide).toHaveBeenCalledWith(2, Number(claim), { status, note, detailsVersion: null }, "riley@example.com", "2026-08-02", { kind: "person", personId: 2 });
   });
 
   it.each([
@@ -498,6 +513,7 @@ describe("answerDecision", () => {
       owners: vi.fn(),
       findOwner: vi.fn(),
       take: vi.fn(),
+      editDetails: vi.fn(),
       assign: vi.fn(),
     };
     return store;
@@ -605,18 +621,18 @@ describe("createClaimStore", () => {
   it("files on a policy of the organisation, looked up by its number, by a person of the organisation", async () => {
     const { store, asked } = recording();
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", " Riley@Example.com ", RILEY);
-    expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02", "riley@example.com"]);
+    expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02", "riley@example.com", null, null, null]);
     expect(asked[0]?.sql).toContain("WHERE policies.tenant_id = $1 AND policies.policy_number = $2");
     expect(asked[0]?.sql).toContain("JOIN people ON people.tenant_id = policies.tenant_id AND people.email = $6");
-    expect(asked[0]?.sql).toContain("filed_by)");
+    expect(asked[0]?.sql).toContain("filed_by, incident_on");
     expect(asked[0]?.sql).toContain("'web', people.id");
   });
 
   it("decides one undecided claim of the organisation in one statement, by a person of the organisation, and reads nothing more when nothing changed", async () => {
     const { store, asked } = recording([]);
-    expect(await store.decide(2, 4, { status: "approved", note: null }, " Riley@Example.com ", "2026-08-02", RILEY)).toBeUndefined();
+    expect(await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, " Riley@Example.com ", "2026-08-02", RILEY)).toBeUndefined();
     expect(asked).toHaveLength(1);
-    expect(asked[0]?.values).toEqual([2, 4, "approved", null, "2026-08-02", "riley@example.com"]);
+    expect(asked[0]?.values).toEqual([2, 4, "approved", null, "2026-08-02", "riley@example.com", null]);
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
     expect(asked[0]?.sql).toContain("AND people.tenant_id = $1 AND people.email = $6");
     expect(asked[0]?.sql).toContain("AND claims.filed_by IS DISTINCT FROM people.id");
@@ -629,7 +645,7 @@ describe("createClaimStore", () => {
       asked.push(sql);
       return { rows: [asked.length === 1 ? { ...row, status: "approved" } : fresh] };
     });
-    expect(await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY)).toEqual(fresh);
+    expect(await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY)).toEqual(fresh);
     expect(asked).toHaveLength(2);
     expect(asked[0]).toContain("WITH decided AS");
     expect(asked[1]).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2");
@@ -644,10 +660,10 @@ describe("createClaimStore", () => {
       expect(sql).toContain("WITH decided AS");
       return { rows: [{ ...row, status: "approved" }] };
     });
-    await expect(store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY)).rejects.toThrow("the connection broke");
+    await expect(store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY)).rejects.toThrow("the connection broke");
     expect([calls, ends]).toEqual([2, ["rollback"]]);
     const kept = storeOf(async () => ({ rows: [{ ...row, status: "approved" }] }));
-    await kept.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await kept.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
     expect(ends).toEqual(["commit"]);
   });
 
@@ -657,7 +673,7 @@ describe("createClaimStore", () => {
       calls += 1;
       return { rows: calls === 1 ? [{ ...row, status: "approved" }] : [] };
     });
-    expect(await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY)).toMatchObject({ id: 4, status: "approved" });
+    expect(await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY)).toMatchObject({ id: 4, status: "approved" });
   });
 
   it("filters the list by the owner inside the organisation", async () => {
@@ -681,7 +697,7 @@ describe("createClaimStore", () => {
     await store.find(2, 4);
     await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
-    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
     const names = ["claims", "claims", "filed", "decided", "claims"];
     expect(asked).toHaveLength(names.length);
     for (const [index, { sql }] of asked.entries()) {
@@ -704,7 +720,7 @@ describe("createClaimStore", () => {
     await store.owners(2, ["handler"]);
     await store.findOwner(2, 6, ["handler"]);
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
-    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
     await store.take(2, 4, "taylor@example.com", ["handler"], TAYLOR);
     await store.assign(2, 4, { ownerId: 6, currentOwnerId: null }, "riley@example.com", ["handler"], RILEY);
     // The triggers of the database write the history; no statement does.
@@ -774,7 +790,7 @@ describe("createClaimStore", () => {
     await store.find(2, 4);
     await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
-    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
     const [found, listed, filed, decided] = asked.map(({ sql }) => sql);
     for (const [sql, name] of [
       [found, "claims"],
@@ -812,7 +828,7 @@ describe("createClaimStore", () => {
     await store.findOwner(2, 6, ["handler"]);
     expect([ends, settings]).toEqual([[], []]);
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
-    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
     await store.take(2, 4, "taylor@example.com", ["handler"], TAYLOR);
     await store.assign(2, 4, { ownerId: 6, currentOwnerId: null }, "riley@example.com", ["handler"], RILEY);
     expect(ends).toEqual(["commit", "commit", "commit", "commit"]);
@@ -836,5 +852,254 @@ describe("createClaimStore", () => {
       ["person", "6", "made-up-first"],
       ["system", "", ""],
     ]);
+  });
+
+  it("files the incident facts as parameters, and never the deadlines or the version", async () => {
+    const { store, asked } = recording();
+    const incident = { incidentOn: "2026-07-30", incidentPlace: "14 Puddle Lane, Drizzleton", cause: "storm" as const };
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100, incident }, "2026-08-02", "riley@example.com", RILEY);
+    expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02", "riley@example.com", "2026-07-30", "14 Puddle Lane, Drizzleton", "storm"]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("filed_by, incident_on, incident_place, cause)");
+    expect(sql).toContain("people.id, $7::date, $8::text, $9::text");
+    expect(sql.slice(0, sql.indexOf("RETURNING"))).not.toMatch(/assign_by|decide_by|details_version/);
+  });
+
+  it("reads the incident facts, the version, the cover of the policy and the deadlines in every read", async () => {
+    const { store, asked } = recording();
+    await store.find(2, 4);
+    const sql = asked[0]?.sql ?? "";
+    for (const column of [
+      'claims.incident_on::text AS "incidentOn"',
+      'claims.incident_place AS "incidentPlace"',
+      "claims.cause",
+      'claims.details_version AS "detailsVersion"',
+      'policies.cover_limit_cents AS "coverLimitCents"',
+      'policies.deductible_cents AS "deductibleCents"',
+      'claims.assign_by::text AS "assignBy"',
+      'claims.decide_by::text AS "decideBy"',
+    ]) {
+      expect(sql).toContain(column);
+    }
+  });
+
+  it("reads a cause this API does not know, so one written by a newer API never fails a read", async () => {
+    expect(await recording([{ ...row, cause: "hail_storm" }]).store.find(2, 4)).toMatchObject({ cause: "hail_storm" });
+    await expect(recording([{ ...row, detailsVersion: 0 }]).store.find(2, 4)).rejects.toThrow();
+  });
+
+  it("decides only while the version is the one sent, when one is sent", async () => {
+    const { store, asked } = recording([]);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: 3 }, "riley@example.com", "2026-08-02", RILEY);
+    expect(asked[0]?.values).toEqual([2, 4, "approved", null, "2026-08-02", "riley@example.com", 3]);
+    expect(asked[0]?.sql).toContain("AND ($7::int IS NULL OR claims.details_version = $7::int)");
+  });
+
+  it("edits the facts of an undecided claim of the organisation at the version seen, by a person whose role may edit", async () => {
+    const { store, asked } = recording([]);
+    const roles = ["handler", "adjuster", "manager"] as const;
+    expect(await store.editDetails(2, 4, { cause: "flood" }, 1, " Taylor@Example.com ", roles, TAYLOR)).toBeUndefined();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.values).toEqual([2, 4, 1, null, null, "flood", "taylor@example.com", roles]);
+    const sql = asked[0]?.sql ?? "";
+    for (const part of [
+      "claims.tenant_id = $1",
+      "editors.tenant_id = $1",
+      "claims.details_version = $3",
+      "claims.status IN ('open', 'in review')",
+      "coalesce($4::date, claims.incident_on) <= claims.reported_on",
+      "IS DISTINCT FROM (claims.incident_on, claims.incident_place, claims.cause)",
+      "editors.email = $7",
+      "editors.role = ANY($8::text[])",
+    ]) {
+      expect(sql).toContain(part);
+    }
+    const set = sql.slice(sql.indexOf("SET"), sql.indexOf("FROM people"));
+    expect(set.match(/(\w+) =/g)).toEqual(["incident_on =", "incident_place =", "cause ="]);
+  });
+
+  it("answers an edit with the claim read again in the same transaction, and reads nothing when nothing changed", async () => {
+    const asked: string[] = [];
+    const fresh = { ...row, cause: "flood", detailsVersion: 2, owner: "Morgan Example", ownerId: 4 };
+    const store = storeOf(async (sql) => {
+      asked.push(sql);
+      return { rows: asked.length === 1 ? [{ id: 4 }] : [fresh] };
+    });
+    expect(await store.editDetails(2, 4, { cause: "flood" }, 1, "taylor@example.com", ["handler"], TAYLOR)).toEqual(fresh);
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).toContain("UPDATE claims");
+    expect(asked[1]).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2");
+    expect([ends, settings]).toEqual([["commit"], [["person", "6", REQUEST_ID]]]);
+    const { store: none, asked: once } = recording([]);
+    await none.editDetails(2, 4, { cause: "flood" }, 1, "taylor@example.com", ["handler"], TAYLOR);
+    expect(once).toHaveLength(1);
+  });
+
+  it("never writes the version, the history, the policies or the organisations", async () => {
+    const { store, asked } = recording([]);
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: 1 }, "riley@example.com", "2026-08-02", RILEY);
+    await store.take(2, 4, "taylor@example.com", ["handler"], TAYLOR);
+    await store.assign(2, 4, { ownerId: 6, currentOwnerId: null }, "riley@example.com", ["handler"], RILEY);
+    await store.editDetails(2, 4, { incidentOn: "2026-07-01" }, 1, "taylor@example.com", ["handler"], TAYLOR);
+    for (const { sql } of asked) {
+      // Each SET and each list of inserted columns is one line.
+      expect(sql).not.toMatch(/SET [^\n]*(details_version|assign_by|decide_by)|INSERT INTO claims \([^)]*(details_version|assign_by|decide_by)/);
+      expect(sql).not.toMatch(/(INSERT INTO|UPDATE)\s+(audit_log|policies|tenants)/i);
+    }
+  });
+});
+
+describe("readIncidentClaim", () => {
+  const today = "2026-08-02";
+  const body = {
+    policyNumber: "RD-00000001",
+    description: "A tree fell on the garage",
+    amountCents: 50_000,
+    incidentOn: "2026-07-30",
+    incidentPlace: "  14 Puddle Lane, Drizzleton  ",
+    cause: "storm",
+  };
+
+  it("takes the three facts with today's fields, trimmed", () => {
+    expect(readIncidentClaim(body, today)).toEqual({
+      ok: true,
+      claim: {
+        policyNumber: "RD-00000001",
+        description: "A tree fell on the garage",
+        amountCents: 50_000,
+        incident: { incidentOn: "2026-07-30", incidentPlace: "14 Puddle Lane, Drizzleton", cause: "storm" },
+      },
+    });
+    expect(readIncidentClaim({ ...body, incidentOn: today }, today).ok).toBe(true);
+    for (const cause of CAUSES) expect(readIncidentClaim({ ...body, cause }, today).ok).toBe(true);
+  });
+
+  it.each(["incidentOn", "incidentPlace", "cause"])("requires %s", (field) => {
+    const without: Record<string, unknown> = { ...body };
+    delete without[field];
+    expect(readIncidentClaim(without, today)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field } } } });
+  });
+
+  it.each([
+    ["a day after today", { incidentOn: "2026-08-03" }, "incidentOn"],
+    ["a day before 2000", { incidentOn: "1999-12-31" }, "incidentOn"],
+    ["not a day", { incidentOn: "30/07/2026" }, "incidentOn"],
+    ["a day that does not exist", { incidentOn: "2026-02-30" }, "incidentOn"],
+    ["a place of only spaces", { incidentPlace: "   " }, "incidentPlace"],
+    ["a place of 201 umbrellas", { incidentPlace: "\u{1F302}".repeat(201) }, "incidentPlace"],
+    ["a place with a null character", { incidentPlace: "Made-up\u0000place" }, "incidentPlace"],
+    ["a cause not in the list", { cause: "hail" }, "cause"],
+    ["a null cause", { cause: null }, "cause"],
+  ])("refuses %s, naming it", (_name, change, field) => {
+    expect(readIncidentClaim({ ...body, ...change }, today)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request", field } } } });
+  });
+
+  it("keeps a place of exactly 200 code points, counted like PostgreSQL", () => {
+    expect(readIncidentClaim({ ...body, incidentPlace: "\u{1F302}".repeat(200) }, today).ok).toBe(true);
+  });
+
+  it("says which fact is wrong in words", () => {
+    expect(readIncidentClaim({ ...body, cause: "hail" }, today)).toMatchObject({ ok: false, answer: { body: { error: { message: "Choose a cause from the list." } } } });
+    expect(readIncidentClaim({ ...body, incidentPlace: "Made-up\u0000place" }, today)).toMatchObject({
+      ok: false,
+      answer: { body: { error: { message: "Remove the null character from this text." } } },
+    });
+  });
+
+  it("leaves readNewClaim as it was: the facts are dropped there", () => {
+    expect(readNewClaim(body)).toEqual({ ok: true, claim: { policyNumber: "RD-00000001", description: "A tree fell on the garage", amountCents: 50_000 } });
+  });
+});
+
+describe("answerIncidentFiling", () => {
+  const today = () => new Date("2026-08-01T23:30:00-05:00");
+  const facts = { incidentOn: "2026-07-30", incidentPlace: "Rainport ferry terminal", cause: "travel_disruption" as const };
+  const body = { policyNumber: "RD-00000001", description: "The ferry did not sail", amountCents: 50_000, ...facts };
+
+  it("files with the facts, reported today in UTC, by the person", async () => {
+    const { store } = memoryStore([]);
+    expect((await answerIncidentFiling("riley@example.com", "2", body, { find, store }, today)).status).toBe(201);
+    expect(store.file).toHaveBeenCalledWith(
+      2,
+      { policyNumber: "RD-00000001", description: "The ferry did not sail", amountCents: 50_000, incident: facts },
+      "2026-08-02",
+      "riley@example.com",
+      { kind: "person", personId: 2 },
+    );
+  });
+
+  it("refuses a day after today in UTC, and files nothing", async () => {
+    const { store } = memoryStore([]);
+    expect(await answerIncidentFiling("riley@example.com", "2", { ...body, incidentOn: "2026-08-03" }, { find, store }, today)).toMatchObject({
+      status: 400,
+      body: { error: { field: "incidentOn" } },
+    });
+    expect((await answerIncidentFiling("riley@example.com", "2", { ...body, incidentOn: "2026-08-02" }, { find, store }, today)).status).toBe(201);
+  });
+
+  it("checks the organisation and the role before the body, as a filing does", async () => {
+    const { store } = memoryStore([]);
+    expect((await answerIncidentFiling("riley@example.com", "1", body, { find, store }, today)).status).toBe(404);
+    expect((await answerIncidentFiling("drew@example.com", "2", "made up", { find, store }, today)).status).toBe(403);
+    expect(store.file).not.toHaveBeenCalled();
+  });
+
+  it("answers 422 for a policy the organisation does not have", async () => {
+    const { store } = memoryStore([]);
+    expect(await answerIncidentFiling("riley@example.com", "2", { ...body, policyNumber: "RD-99999999" }, { find, store }, today)).toMatchObject({
+      status: 422,
+      body: { error: { code: "unknown_policy" } },
+    });
+  });
+});
+
+describe("readDecision", () => {
+  it("takes a version of the incident facts with or without a note", () => {
+    expect(readDecision({ detailsVersion: 3 })).toEqual({ ok: true, note: null, detailsVersion: 3 });
+    expect(readDecision({ note: "Made up", detailsVersion: 1 })).toEqual({ ok: true, note: "Made up", detailsVersion: 1 });
+    expect(readDecision({ detailsVersion: 2_147_483_647 }).ok).toBe(true);
+  });
+
+  it.each([0, 1.5, -1, "2", null, 2_147_483_648])("refuses the version %j, naming it", (detailsVersion) => {
+    expect(readDecision({ detailsVersion })).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "detailsVersion" } } } });
+  });
+});
+
+describe("answerDecision with a version", () => {
+  const today = () => new Date("2026-08-02T10:00:00Z");
+  const unchanged = (claim: Claim | undefined) => {
+    const { store } = memoryStore([]);
+    return { ...store, decide: vi.fn(async () => undefined), find: vi.fn(async () => claim) };
+  };
+
+  it("passes the version to the store", async () => {
+    const { store } = memoryStore([claimOf(1, "2026-07-10")]);
+    await answerDecision("riley@example.com", "2", "1", "approved", { detailsVersion: 1 }, { find, store }, today);
+    expect(store.decide).toHaveBeenCalledWith(2, 1, { status: "approved", note: null, detailsVersion: 1 }, "riley@example.com", "2026-08-02", { kind: "person", personId: 2 });
+  });
+
+  it("answers 409 details_changed for another version, after a decided claim and before the person's own claim", async () => {
+    const stale = { ...claimOf(1, "2026-07-10"), detailsVersion: 2 };
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", { detailsVersion: 1 }, { find, store: unchanged(stale) }, today)).toEqual({
+      status: 409,
+      body: { error: { code: "details_changed", message: "Someone changed the details of this claim first. Reload it to see them." } },
+    });
+    const decided = { ...stale, status: "approved" as const };
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", { detailsVersion: 1 }, { find, store: unchanged(decided) }, today)).toMatchObject({
+      body: { error: { code: "already_decided" } },
+    });
+    const own = { ...stale, filedById: 2 };
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", { detailsVersion: 1 }, { find, store: unchanged(own) }, today)).toMatchObject({
+      body: { error: { code: "details_changed" } },
+    });
+  });
+
+  it("never answers details_changed without a version, or with the version the claim has", async () => {
+    const stale = { ...claimOf(1, "2026-07-10"), detailsVersion: 2, filedById: 2 };
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged(stale) }, today)).toMatchObject({ body: { error: { code: "own_claim" } } });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", { detailsVersion: 2 }, { find, store: unchanged(stale) }, today)).toMatchObject({
+      body: { error: { code: "own_claim" } },
+    });
   });
 });

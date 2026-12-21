@@ -57,6 +57,14 @@ const CLAIM: Claim = {
   ownerId: null,
   assignedBy: null,
   assignedOn: null,
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 };
 
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
@@ -73,6 +81,7 @@ function fakes() {
     findOwner: vi.fn(async () => undefined),
     take: vi.fn(async () => ({ ...CLAIM, owner: "Avery Example", ownerId: 3, assignedBy: "Avery Example", assignedOn: "2026-12-20" })),
     assign: vi.fn(async () => ({ ...CLAIM, owner: "Morgan Example", ownerId: 4, assignedBy: "Jordan Example", assignedOn: "2026-12-20" })),
+    editDetails: vi.fn(async () => ({ ...CLAIM, cause: "flood", detailsVersion: 2 })),
   };
   const documents: DocumentStore = {
     list: vi.fn(async () => [DOCUMENT]),
@@ -133,7 +142,7 @@ const BASE = "/api/v1/organisations/:organisationId";
 const DOCUMENTS = `${BASE}/claims/:claimId/documents`;
 
 /** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
-const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
+const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
   { method: "get", path: `${BASE}/overview`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/overview").set("Cookie", cookie) },
   { method: "get", path: `${BASE}/claims`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims").set("Cookie", cookie) },
   { method: "get", path: `${BASE}/claims/:claimId`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4").set("Cookie", cookie) },
@@ -142,6 +151,21 @@ const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: 
     path: `${BASE}/claims`,
     call: (app, { cookie, csrf }) =>
       request(app).post("/api/v1/organisations/1/claims").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ policyNumber: "RD-00000004", description: "Made-up flood", amountCents: 100 }),
+  },
+  {
+    method: "post",
+    path: `${BASE}/claim-filings`,
+    call: (app, { cookie, csrf }) =>
+      request(app)
+        .post("/api/v1/organisations/1/claim-filings")
+        .set("Cookie", cookie)
+        .set("X-CSRF-Token", csrf)
+        .send({ policyNumber: "RD-00000004", description: "Made-up flood", amountCents: 100, incidentOn: "2026-07-01", incidentPlace: "At home", cause: "flood" }),
+  },
+  {
+    method: "patch",
+    path: `${BASE}/claims/:claimId`,
+    call: (app, { cookie, csrf }) => request(app).patch("/api/v1/organisations/1/claims/4").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ detailsVersion: 1, cause: "flood" }),
   },
   {
     method: "post",
@@ -192,6 +216,8 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`GET ${BASE}/claims`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`GET ${BASE}/claims/:claimId`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${BASE}/claims`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`POST ${BASE}/claim-filings`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`PATCH ${BASE}/claims/:claimId`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
   [`POST ${BASE}/claims/:claimId/approve`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
   [`POST ${BASE}/claims/:claimId/reject`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
   [`GET ${BASE}/claim-owners`]: { handler: 403, adjuster: 403, manager: 200, admin: 403 },
@@ -239,6 +265,17 @@ describe("every role on every organisation route", () => {
       if (expected === 403) expect(res.body).toEqual({ error: { code: "not_permitted", message: "Your role does not allow this." } });
     });
   }
+});
+
+describe("the edit of the incident details", () => {
+  it("changes nothing for an admin", async () => {
+    const { app, claims } = fakes();
+    const route = ROUTES.find((item) => item.method === "patch");
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.status).toBe(403);
+    expect(claims.editDetails).not.toHaveBeenCalled();
+    expect(claims.find).not.toHaveBeenCalled();
+  });
 });
 
 describe("the read routes ask for claims.view", () => {

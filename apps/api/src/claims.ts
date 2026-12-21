@@ -10,6 +10,28 @@ import { ROLES, type Role } from "./roles.js";
 export const CLAIM_STATUSES = ["open", "in review", "approved", "rejected"] as const;
 export type ClaimStatus = (typeof CLAIM_STATUSES)[number];
 
+/** What caused the loss. One list for every product. */
+export const CAUSES = [
+  "storm",
+  "flood",
+  "water_leak",
+  "fire",
+  "theft",
+  "collision",
+  "accidental_damage",
+  "illness_or_injury",
+  "travel_disruption",
+  "lost_luggage",
+  "other",
+] as const;
+export type Cause = (typeof CAUSES)[number];
+
+/** The earliest day of a loss this API takes. */
+export const EARLIEST_INCIDENT = "2000-01-01";
+
+/** The longest place of a loss, in code points. */
+export const PLACE_LIMIT = 200;
+
 /** A claim as the API gives it, with the policy it belongs to. */
 export type Claim = {
   id: number;
@@ -40,26 +62,51 @@ export type Claim = {
   assignedBy: string | null;
   /** The day of the latest change of owner in UTC, or nothing when the owner never changed. */
   assignedOn: string | null;
+  /** The day of the loss, or nothing for a claim filed before it was recorded. */
+  incidentOn: string | null;
+  /** Where the loss happened, as typed, or nothing for a claim filed before it was recorded. */
+  incidentPlace: string | null;
+  /** What caused the loss, one of `CAUSES` when this API wrote it, or nothing for a claim filed before it was recorded. */
+  cause: string | null;
+  /** Counts the changes of the three facts above; an edit or a decision names the one the person saw. */
+  detailsVersion: number;
+  /** What the policy pays at most for one claim, or nothing for a policy without cover recorded. */
+  coverLimitCents: number | null;
+  /** What the holder pays first, or nothing for a policy without cover recorded. */
+  deductibleCents: number | null;
+  /** The day by which the claim should have an owner, set when it was filed. */
+  assignBy: string | null;
+  /** The day by which the claim should be decided, set when it was filed. */
+  decideBy: string | null;
 };
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
 export const OWNER_FILTERS = ["mine", "unassigned"] as const;
 export type OwnerFilter = (typeof OWNER_FILTERS)[number];
 
-/** A page of claims, with the owner filter it applied, so a client can tell an API that knows none. */
-export type ClaimPage = { data: Claim[]; nextCursor: string | null; owner: OwnerFilter | null };
+/**
+ * A page of claims, with the owner filter it applied, so a client can tell an API that knows none. `incidentDetails`
+ * tells a client that this API files claims with their incident facts at its own address.
+ */
+export type ClaimPage = { data: Claim[]; nextCursor: string | null; owner: OwnerFilter | null; incidentDetails: true };
 
 /** Where a page starts: after the claim with this day and id, under the same status and owner filters. */
 export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null; owner: OwnerFilter | null };
 
-export type NewClaim = { policyNumber: string; description: string; amountCents: number };
+/** The incident facts of a filing. */
+export type Incident = { incidentOn: string; incidentPlace: string; cause: Cause };
 
-/** What a decision makes of a claim. */
+export type NewClaim = { policyNumber: string; description: string; amountCents: number; incident?: Incident };
+
+/** What a decision makes of a claim. `detailsVersion`, when given, is the version of the incident facts the person saw. */
 export type DecidedStatus = "approved" | "rejected";
-export type Decision = { status: DecidedStatus; note: string | null };
+export type Decision = { status: DecidedStatus; note: string | null; detailsVersion: number | null };
 
-/** The statuses a claim can still be decided from. */
-const UNDECIDED: readonly ClaimStatus[] = ["open", "in review"];
+/** A change of the incident facts: only those that are sent. */
+export type DetailsChange = { incidentOn?: string; incidentPlace?: string; cause?: Cause };
+
+/** The statuses a claim can still be decided, or changed, from. */
+export const UNDECIDED: readonly ClaimStatus[] = ["open", "in review"];
 
 export const NOTE_LIMIT = 1_000;
 
@@ -75,17 +122,21 @@ const FIELD_MESSAGES: Record<string, string> = {
   amountCents: "Enter an amount from $0.01 to $1,000,000.",
   note: "Keep the note to 1,000 characters.",
   owner: "Choose mine or unassigned.",
+  incidentOn: "Enter the day it happened, not after today.",
+  incidentPlace: "Say where it happened in 1 to 200 characters.",
+  cause: "Choose a cause from the list.",
+  detailsVersion: "Reload the claim and try again.",
 };
 
 /** PostgreSQL cannot keep a null character in text, so it is refused here instead of failing in the database. */
 const NULL_CHARACTER = "Remove the null character from this text.";
 const withoutNull = (text: string) => !text.includes("\u0000");
 
-const badInput = (field: string | undefined, message?: string): ErrorAnswer =>
+export const badInput = (field: string | undefined, message?: string): ErrorAnswer =>
   apiError("bad_request", field === undefined ? {} : { field, message: message ?? FIELD_MESSAGES[field] ?? "This value is not valid." });
 
 /** The answer for what Zod refused: the first named input, with its own message unless the text held a null character. */
-const refusal = (error: z.ZodError, fallback?: string): ErrorAnswer => {
+export const refusal = (error: z.ZodError, fallback?: string): ErrorAnswer => {
   const issue = error.issues[0];
   return badInput(firstField(error) ?? fallback, issue?.message === NULL_CHARACTER ? NULL_CHARACTER : undefined);
 };
@@ -116,6 +167,26 @@ const newClaim = z.object({
   amountCents: z.int().min(1).max(100_000_000),
 });
 
+/**
+ * The checks of the three incident facts, the same for a filing and an edit. Whether the day is after today, or after
+ * the report day, is checked where that day is known. The place is counted in code points, as PostgreSQL's char_length
+ * does. Null is never a fact: a recorded fact can be corrected, not erased.
+ */
+export const incidentFields = {
+  incidentOn: z.iso.date().refine((day) => day >= EARLIEST_INCIDENT),
+  incidentPlace: z
+    .string()
+    .trim()
+    .refine((place) => {
+      const length = [...place].length;
+      return length >= 1 && length <= PLACE_LIMIT;
+    })
+    .refine(withoutNull, NULL_CHARACTER),
+  cause: z.enum(CAUSES),
+};
+
+const incidentClaim = newClaim.extend(incidentFields);
+
 // Strict, so a field of another name, such as a misspelt note, is refused rather than dropped without a word.
 // Counted in code points, as PostgreSQL's char_length does, so an emoji is one character.
 const decisionBody = z.strictObject({
@@ -125,6 +196,8 @@ const decisionBody = z.strictObject({
     .refine((note) => [...note].length <= NOTE_LIMIT)
     .refine(withoutNull, NULL_CHARACTER)
     .optional(),
+  // The version of the incident facts the person saw. Missing from a web app that knows none, which is then not checked.
+  detailsVersion: z.int().min(1).max(LARGEST_ID).optional(),
 });
 
 const cursorShape = z.object({
@@ -172,14 +245,26 @@ export function readNewClaim(body: unknown): { ok: true; claim: NewClaim } | { o
   return parsed.success ? { ok: true, claim: parsed.data } : { ok: false, answer: refusal(parsed.error) };
 }
 
-/** The body of a decision, checked. A missing body or note, or one of only spaces, is no note. */
-export function readDecisionNote(body: unknown): { ok: true; note: string | null } | { ok: false; answer: ErrorAnswer } {
+/** The body of a filing with incident facts, checked. Text is trimmed. The day of the loss cannot be after today. */
+export function readIncidentClaim(body: unknown, today: string): { ok: true; claim: NewClaim } | { ok: false; answer: ErrorAnswer } {
+  const parsed = incidentClaim.safeParse(body);
+  if (!parsed.success) return { ok: false, answer: refusal(parsed.error) };
+  const { policyNumber, description, amountCents, incidentOn, incidentPlace, cause } = parsed.data;
+  if (incidentOn > today) return { ok: false, answer: badInput("incidentOn") };
+  return { ok: true, claim: { policyNumber, description, amountCents, incident: { incidentOn, incidentPlace, cause } } };
+}
+
+/**
+ * The body of a decision, checked. A missing body or note, or one of only spaces, is no note. Without a version, the
+ * incident facts are not checked.
+ */
+export function readDecision(body: unknown): { ok: true; note: string | null; detailsVersion: number | null } | { ok: false; answer: ErrorAnswer } {
   const parsed = decisionBody.safeParse(body ?? {});
   if (!parsed.success) {
     const unknownField = parsed.error.issues.some((issue) => issue.code === "unrecognized_keys");
     return { ok: false, answer: unknownField ? badInput(undefined) : refusal(parsed.error, "note") };
   }
-  return { ok: true, note: parsed.data.note || null };
+  return { ok: true, note: parsed.data.note || null, detailsVersion: parsed.data.detailsVersion ?? null };
 }
 
 /** A person who may own claims. */
@@ -202,6 +287,21 @@ export type ClaimStore = {
    * claim changed: it is not there, it was already decided, the person filed it, or there is no such person.
    */
   decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string, actor: AuditActor): Promise<Claim | undefined>;
+  /**
+   * Changes the incident facts of an undecided claim of the organisation whose version is still `version`, by the
+   * person of the organisation with this email, when their role is one of these. Nothing when no claim changed: it is
+   * not there, it was decided, its version moved, the day would be after the report day, nothing differs, or there is
+   * no such person.
+   */
+  editDetails(
+    organisationId: number,
+    claimId: number,
+    change: DetailsChange,
+    version: number,
+    editorEmail: string,
+    roles: readonly Role[],
+    actor: AuditActor,
+  ): Promise<Claim | undefined>;
   /** The people of the organisation with one of these roles, in id order. */
   owners(organisationId: number, roles: readonly Role[]): Promise<Owner[]>;
   /** That one person, only inside the organisation and only with one of these roles. */
@@ -248,7 +348,15 @@ const columns = (claims: string, latest = "latest") => `
   owners.name AS "owner",
   ${claims}.owner_id AS "ownerId",
   ${latest}.assigned_by_name AS "assignedBy",
-  ${latest}.assigned_on AS "assignedOn"
+  ${latest}.assigned_on AS "assignedOn",
+  ${claims}.incident_on::text AS "incidentOn",
+  ${claims}.incident_place AS "incidentPlace",
+  ${claims}.cause,
+  ${claims}.details_version AS "detailsVersion",
+  policies.cover_limit_cents AS "coverLimitCents",
+  policies.deductible_cents AS "deductibleCents",
+  ${claims}.assign_by::text AS "assignBy",
+  ${claims}.decide_by::text AS "decideBy"
 `;
 
 /**
@@ -312,11 +420,11 @@ const FIND = `
 `;
 
 // The policy and the person who files are looked up inside the organisation, so a claim can only ever join a policy and
-// a filer of its own tenant.
+// a filer of its own tenant. The deadlines and the version are the database's.
 const FILE = `
   WITH filed AS (
-    INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by)
-    SELECT policies.tenant_id, policies.id, 'open', $3::text, $4::int, $5::date, 'web', people.id
+    INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause)
+    SELECT policies.tenant_id, policies.id, 'open', $3::text, $4::int, $5::date, 'web', people.id, $7::date, $8::text, $9::text
     FROM policies
     JOIN people ON people.tenant_id = policies.tenant_id AND people.email = $6
     WHERE policies.tenant_id = $1 AND policies.policy_number = $2
@@ -329,13 +437,15 @@ const FILE = `
 
 // One statement, so of two people deciding at once only the first changes the row: the second waits for its lock, then
 // finds the claim decided. The person is looked up inside the organisation, so only someone of its own can decide, and
-// the statement itself keeps a person from deciding a claim they filed. A claim with no known filer can be decided.
+// the statement itself keeps a person from deciding a claim they filed. A claim with no known filer can be decided. With
+// a version, only while the incident facts are still the ones the person saw.
 const DECIDE = `
   WITH decided AS (
     UPDATE claims
     SET status = $3::text, decision_note = $4::text, decided_on = $5::date, decided_by = people.id
     FROM people
     WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')
+      AND ($7::int IS NULL OR claims.details_version = $7::int)
       AND people.tenant_id = $1 AND people.email = $6
       AND claims.filed_by IS DISTINCT FROM people.id
     RETURNING claims.*
@@ -343,6 +453,22 @@ const DECIDE = `
   SELECT ${columns("decided")}
   FROM decided
   ${withPolicy("decided")}
+`;
+
+// One statement: the claim, the person who edits and their role are all looked up inside the organisation. Only an
+// undecided claim whose version is still the one the person saw changes, and only when a fact really differs, so of two
+// edits at once only the first does: the second waits for its lock, then finds a new version. The trigger of the
+// database moves the version and the history records the change; this statement writes neither.
+const EDIT_DETAILS = `
+  UPDATE claims
+  SET incident_on = coalesce($4::date, claims.incident_on), incident_place = coalesce($5::text, claims.incident_place), cause = coalesce($6::text, claims.cause)
+  FROM people AS editors
+  WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.details_version = $3 AND claims.status IN ('open', 'in review')
+    AND (coalesce($4::date, claims.incident_on) IS NULL OR coalesce($4::date, claims.incident_on) <= claims.reported_on)
+    AND (coalesce($4::date, claims.incident_on), coalesce($5::text, claims.incident_place), coalesce($6::text, claims.cause))
+      IS DISTINCT FROM (claims.incident_on, claims.incident_place, claims.cause)
+    AND editors.tenant_id = $1 AND editors.email = $7 AND editors.role = ANY($8::text[])
+  RETURNING claims.id
 `;
 
 const OWNERS = `
@@ -424,6 +550,15 @@ const claimRow = z.object({
   ownerId: z.int().nullable(),
   assignedBy: z.string().nullable(),
   assignedOn: z.string().nullable(),
+  incidentOn: z.string().nullable(),
+  incidentPlace: z.string().nullable(),
+  // Any text, so a cause written by a newer API never fails a read.
+  cause: z.string().nullable(),
+  detailsVersion: z.int().min(1),
+  coverLimitCents: z.int().nullable(),
+  deductibleCents: z.int().nullable(),
+  assignBy: z.string().nullable(),
+  decideBy: z.string().nullable(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
@@ -443,21 +578,33 @@ export function createClaimStore(query: Query, transaction: Transaction, request
       const { rows } = await query(FIND, [organisationId, claimId]);
       return readRows(rows)[0];
     },
-    async file(organisationId, { policyNumber, description, amountCents }, reportedOn, filerEmail, actor) {
-      const values = [organisationId, policyNumber, description, amountCents, reportedOn, filerEmail.trim().toLowerCase()];
+    async file(organisationId, { policyNumber, description, amountCents, incident }, reportedOn, filerEmail, actor) {
+      const facts = [incident?.incidentOn ?? null, incident?.incidentPlace ?? null, incident?.cause ?? null];
+      const values = [organisationId, policyNumber, description, amountCents, reportedOn, filerEmail.trim().toLowerCase(), ...facts];
       const { rows } = await auditedWrite(transaction, actor, requestId(), FILE, values);
       return readRows(rows)[0];
     },
-    async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn, actor) {
+    async decide(organisationId, claimId, { status, note, detailsVersion }, deciderEmail, decidedOn, actor) {
       // One transaction, so a read that fails also undoes the decision, and the error answered is true. The read is a
       // statement of its own: a decision that waited for a change of owner made at the same moment would otherwise
       // answer the new owner with the history as it was before that change, which one statement cannot see.
       return audited(transaction, actor, requestId(), async (inside) => {
-        const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase()]);
+        const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase(), detailsVersion]);
         const decided = readRows(rows)[0];
         if (decided === undefined) return undefined;
         const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
         return readRows(fresh)[0] ?? decided;
+      });
+    },
+    async editDetails(organisationId, claimId, { incidentOn, incidentPlace, cause }, version, editorEmail, roles, actor) {
+      // As a decision: the read is a statement of its own in the same transaction, so an edit that waited for a change of
+      // owner answers that change's history too.
+      return audited(transaction, actor, requestId(), async (inside) => {
+        const values = [organisationId, claimId, version, incidentOn ?? null, incidentPlace ?? null, cause ?? null, editorEmail.trim().toLowerCase(), roles];
+        const { rows } = await inside(EDIT_DETAILS, values);
+        if (rows.length === 0) return undefined;
+        const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
+        return readRows(fresh)[0];
       });
     },
     async owners(organisationId, roles) {
@@ -499,7 +646,7 @@ export async function answerClaimList(email: string, organisationId: unknown, qu
   const last = data.at(-1);
   const nextCursor =
     rows.length > request.limit && last ? encodeCursor({ reportedOn: last.reportedOn, id: last.id, status: request.status, owner: request.owner }) : null;
-  return { status: 200, body: { data, nextCursor, owner: request.owner } };
+  return { status: 200, body: { data, nextCursor, owner: request.owner, incidentDetails: true } };
 }
 
 /** One claim of the organisation. A claim of another organisation is as unknown as one that does not exist. */
@@ -516,15 +663,37 @@ export async function answerFiling(
   email: string,
   organisationId: unknown,
   body: unknown,
-  { find, store }: ClaimParts,
+  parts: ClaimParts,
   now: () => Date = () => new Date(),
+): Promise<Answer<Claim>> {
+  return fileWith(email, organisationId, parts, now, () => readNewClaim(body));
+}
+
+/** Files a new claim with its incident facts, all three required, as `answerFiling` does. */
+export async function answerIncidentFiling(
+  email: string,
+  organisationId: unknown,
+  body: unknown,
+  parts: ClaimParts,
+  now: () => Date = () => new Date(),
+): Promise<Answer<Claim>> {
+  return fileWith(email, organisationId, parts, now, (today) => readIncidentClaim(body, today));
+}
+
+/** Files with the body as `read` checks it, which may compare with today. */
+async function fileWith(
+  email: string,
+  organisationId: unknown,
+  { find, store }: ClaimParts,
+  now: () => Date,
+  read: (today: string) => { ok: true; claim: NewClaim } | { ok: false; answer: ErrorAnswer },
 ): Promise<Answer<Claim>> {
   const checked = await checkOrganisation(email, organisationId, find, "claims.file");
   if (!checked.ok) return checked.answer;
-  const read = readNewClaim(body);
-  if (!read.ok) return read.answer;
   const today = now().toISOString().slice(0, 10);
-  const claim = await store.file(checked.id, read.claim, today, email, { kind: "person", personId: checked.personId });
+  const filing = read(today);
+  if (!filing.ok) return filing.answer;
+  const claim = await store.file(checked.id, filing.claim, today, email, { kind: "person", personId: checked.personId });
   if (claim !== undefined) return { status: 201, body: claim };
   // Nothing filed: tell a person removed a moment ago from a policy number the organisation does not have.
   return (await find(email)) === undefined ? apiError("no_organisation") : apiError("unknown_policy", { field: "policyNumber" });
@@ -547,15 +716,18 @@ export async function answerDecision(
   if (!checked.ok) return checked.answer;
   const id = readId(claimId);
   if (id === undefined) return apiError("not_found");
-  const read = readDecisionNote(body);
+  const read = readDecision(body);
   if (!read.ok) return read.answer;
   const today = now().toISOString().slice(0, 10);
-  const decided = await store.decide(checked.id, id, { status, note: read.note }, email, today, { kind: "person", personId: checked.personId });
+  const decision = { status, note: read.note, detailsVersion: read.detailsVersion };
+  const decided = await store.decide(checked.id, id, decision, email, today, { kind: "person", personId: checked.personId });
   if (decided !== undefined) return { status: 200, body: decided };
-  // Nothing changed: tell a claim that is not there from one that was decided already or one the person filed.
+  // Nothing changed: tell a claim that is not there from one that was decided already, one whose incident facts changed
+  // since the person saw them, and one the person filed.
   const claim = await store.find(checked.id, id);
   if (claim === undefined) return apiError("not_found");
   if (!UNDECIDED.includes(claim.status)) return apiError("already_decided");
+  if (read.detailsVersion !== null && claim.detailsVersion !== read.detailsVersion) return apiError("details_changed");
   if (claim.filedById === checked.personId) return apiError("own_claim");
   // Still undecided, so the person was not found in the organisation, as when they were removed a moment ago.
   return apiError("no_organisation");

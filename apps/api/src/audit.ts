@@ -1,10 +1,18 @@
 // The history of changes. Triggers of the database write it, in the same transaction as each change; see the
-// migration 0010_audit_log.sql. The API only says who makes the change and in which request.
+// migrations 0010_audit_log.sql and 0011_claim_file.sql. The API only says who makes the change and in which request.
 
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 
-export const AUDIT_ACTIONS = ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded"] as const;
+export const AUDIT_ACTIONS = [
+  "claim.filed",
+  "claim.decided",
+  "claim.owner_changed",
+  "document.uploaded",
+  "claim.recorded",
+  "document.recorded",
+  "claim.details_changed",
+] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
 export const ENTITY_TYPES = ["claim", "document"] as const;
@@ -12,17 +20,21 @@ export type EntityType = (typeof ENTITY_TYPES)[number];
 
 const DOCUMENT_FIELDS = ["fileName", "contentType", "sizeBytes", "uploadedById"] as const;
 
+const INCIDENT_FIELDS = ["incidentOn", "incidentPlace", "cause"] as const;
+
 /**
  * The keys of the values each action keeps, in the API's names. People are named by id, never by email or name. The
- * triggers build exactly these, and a test compares them.
+ * triggers build exactly these, and a test compares them. A change of the incident facts keeps only the keys that
+ * changed, always some of these three.
  */
 export const AUDIT_FIELDS = {
-  "claim.filed": ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"],
+  "claim.filed": ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById", ...INCIDENT_FIELDS],
   "claim.decided": ["status", "decisionNote", "decidedOn", "decidedById"],
   "claim.owner_changed": ["ownerId"],
   "document.uploaded": DOCUMENT_FIELDS,
   "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"],
   "document.recorded": DOCUMENT_FIELDS,
+  "claim.details_changed": INCIDENT_FIELDS,
 } as const satisfies Record<AuditAction, readonly string[]>;
 
 /** Who makes a change: a person of the organisation, or the system itself. */

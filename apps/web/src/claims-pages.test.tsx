@@ -13,7 +13,10 @@ import {
   UNASSIGNED,
   UNKNOWN_OWNER,
   type DraftNote,
-  noteFor,
+  draftFor,
+  versionToSend,
+  detailsToReview,
+  DETAILS_TO_REVIEW,
   heldAfterChange,
   searchOf,
   SHOW_EVERY_OWNER,
@@ -47,7 +50,10 @@ import {
   DECISION_UNCONFIRMED,
   type DecisionResult,
   DECISIONS_NOT_AVAILABLE,
+  DETAILS_CHANGED_BEFORE_DECISION,
+  OLDER_API_DECISION,
   firstPage,
+  INCIDENT_NOT_AVAILABLE,
   type ListView,
   loadClaims,
   ownerFromSearch,
@@ -181,6 +187,37 @@ describe("the form for a new claim", () => {
     expect(html).toContain("Made-up policy message.");
     expect(html).toContain("Made-up form message.");
     expect(html).not.toMatch(/<textarea[^>]*data-invalid=""/);
+  });
+
+  it("reads the incident details only when the form asks for them, and names each one that is wrong", () => {
+    const fields = { policyNumber: "RD-00000001", description: "Made up", amount: "10" };
+    const incident = { incidentOn: "2026-12-20", incidentPlace: " Rainport ferry terminal ", cause: "travel_disruption" };
+    expect(readForm(form({ ...fields, ...incident }))).toEqual({ ok: true, claim: { policyNumber: "RD-00000001", description: "Made up", amountCents: 1_000 } });
+    expect(readForm(form({ ...fields, ...incident }), true, "2026-12-21")).toEqual({
+      ok: true,
+      claim: { policyNumber: "RD-00000001", description: "Made up", amountCents: 1_000, incident: { ...incident, incidentPlace: "Rainport ferry terminal" } },
+    });
+    expect(readForm(form({ ...fields, amount: "x", incidentOn: "2026-12-22", incidentPlace: "", cause: "" }), true, "2026-12-21")).toEqual({
+      ok: false,
+      errors: { amountCents: expect.any(String), incidentOn: expect.any(String), incidentPlace: expect.any(String), cause: expect.any(String) },
+    });
+  });
+
+  it("asks for the incident details only from an API that files them", () => {
+    const asked = renderToStaticMarkup(<ClaimForm sending={false} errors={{}} incidentFields today="2026-12-21" onSubmit={() => undefined} />);
+    for (const name of ["incidentOn", "incidentPlace", "cause"]) expect(asked).toContain(`name="${name}"`);
+    expect(asked).toContain('max="2026-12-21"');
+    const older = renderToStaticMarkup(<ClaimForm sending={false} errors={{}} onSubmit={() => undefined} />);
+    for (const name of ["incidentOn", "incidentPlace", "cause"]) expect(older).not.toContain(`name="${name}"`);
+  });
+
+  it("says nothing was filed when the API no longer files with incident details, and keeps the form with what was typed", () => {
+    const html = renderToStaticMarkup(<ClaimForm sending={false} errors={{}} incidentFields incidentNotAvailable onSubmit={() => undefined} />);
+    expect(html).toContain(INCIDENT_NOT_AVAILABLE);
+    // The inputs are the browser's own, so what was typed stays in them; the form is still there to send again.
+    expect(html).toMatch(/<textarea[^>]*name="description"/);
+    expect(html).not.toMatch(/<input[^>]*name="incidentPlace"[^>]*value=/);
+    expect(html).toContain("File the claim");
   });
 
   it("offers no way out while a claim is on its way", () => {
@@ -500,7 +537,7 @@ describe("the decision on a claim", () => {
     expect(decisionMessage(undefined)).toBeUndefined();
   });
 
-  it("draws the owner, the decision and the documents as three sections without keys of their own, so they never share one", () => {
+  it("draws the incident details, the owner, the decision, the documents and the history as sections without keys of their own, so they never share one", () => {
     const props = {
       organisationId: 2,
       claim: { ...OPEN, ownerId: null, owner: null },
@@ -511,6 +548,7 @@ describe("the decision on a claim", () => {
       canUpload: true,
       canOwn: true,
       canAssign: false,
+      canEdit: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),
@@ -521,7 +559,7 @@ describe("the decision on a claim", () => {
     };
     const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
     for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "History"]) expect(html).toContain(text);
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
@@ -537,6 +575,107 @@ describe("the decision on a claim", () => {
     const checking = SectionStack({ ...props, pending: true, busy: false, onBusy: () => undefined });
     const held: unknown = checking.props.children;
     expect(Array.isArray(held) && [held.at(-2)?.props.pending, held.at(-1)?.props.pending]).toEqual([true, true]);
+  });
+
+  it("draws the incident details first, with Edit only for a role that may correct them", () => {
+    const props = {
+      organisationId: 2,
+      claim: { ...OPEN, ownerId: null, owner: null, detailsVersion: 1, incidentOn: null, incidentPlace: null, cause: null },
+      loadedAt: 0,
+      pending: false,
+      canDecide: true,
+      ownClaim: false,
+      canUpload: true,
+      canOwn: true,
+      canAssign: false,
+      personId: 6,
+      onAttempt: () => 1,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
+      onReload: () => undefined,
+      note: "",
+      onNote: () => undefined,
+    };
+    const html = renderToStaticMarkup(<ClaimSections {...props} canEdit />);
+    expect(html.indexOf("Incident details")).toBeGreaterThan(-1);
+    expect(html.indexOf("Incident details")).toBeLessThan(html.indexOf(">Owner<"));
+    expect(html).toMatch(/>Edit</);
+    expect(renderToStaticMarkup(<ClaimSections {...props} canEdit={false} />)).not.toContain("Incident details");
+  });
+
+  it("says the incident details changed before a decision, keeps it through the reload of an undecided claim, and still offers to decide", () => {
+    const changed: DecisionResult = { kind: "details-changed" };
+    expect(decisionMessage(changed)).toBe(DETAILS_CHANGED_BEFORE_DECISION);
+    expect(resultAfterLoad(changed, OPEN, 9, 1)).toBe(changed);
+    expect(resultAfterLoad(changed, { ...OPEN, status: "approved" }, 9, 1)).toBe(changed);
+    expect(offersDecision(OPEN, changed, DECIDER)).toBe(true);
+    const html = area(OPEN, changed);
+    expect([html.includes(DETAILS_CHANGED_BEFORE_DECISION), html.includes("Approve")]).toEqual([true, true]);
+  });
+
+  it("says the API is older after a decision it could not read, and keeps the note and the form", () => {
+    const older: DecisionResult = { kind: "older-api" };
+    expect(decisionMessage(older)).toBe(OLDER_API_DECISION);
+    expect(offersDecision(OPEN, older, DECIDER)).toBe(true);
+    const html = renderToStaticMarkup(
+      <DecisionArea canDecide ownClaim={false} claim={OPEN} result={older} note="Made-up kept note" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+    );
+    expect([html.includes(OLDER_API_DECISION), html.includes("Made-up kept note</textarea>")]).toEqual([true, true]);
+  });
+
+  it("asks to review incident details newer than the draft before deciding, and sends the version the draft stands on", () => {
+    expect([detailsToReview({ detailsVersion: 3 }, 2), detailsToReview({ detailsVersion: 3 }, undefined), detailsToReview({ detailsVersion: 3 }, 3), detailsToReview({}, 2)]).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+    expect([versionToSend({ detailsVersion: 3 }, 3), versionToSend({ detailsVersion: 3 }, 2), versionToSend({}, 2)]).toEqual([3, 2, undefined]);
+    const props = { claim: { ...OPEN, detailsVersion: 3 }, result: undefined, canDecide: true, ownClaim: false, note: "Made-up draft", sending: undefined, error: undefined, onNote: () => undefined, onDecide: () => undefined };
+    const asked = renderToStaticMarkup(<DecisionArea {...props} review onReviewed={() => undefined} />);
+    expect(asked).toContain(DETAILS_TO_REVIEW);
+    expect(asked).toContain("I have reviewed them");
+    // Approve and reject are locked; the button that accepts the newer details is not.
+    expect(asked.match(/<button[^>]*disabled=""/g)).toHaveLength(2);
+    expect(asked.match(/<button/g)).toHaveLength(3);
+    expect(asked).toContain("Made-up draft</textarea>");
+    const reviewed = renderToStaticMarkup(<DecisionArea {...props} review={false} />);
+    expect(reviewed).not.toContain(DETAILS_TO_REVIEW);
+    expect(reviewed).not.toMatch(/<button[^>]*disabled=""/);
+  });
+
+  it("asks for the review in the sections when the draft stands on an older version, and moves it along with the person's own correction", () => {
+    const seen: (number | undefined)[] = [];
+    const props = {
+      organisationId: 2,
+      claim: { ...OPEN, ownerId: null, owner: null, detailsVersion: 3, incidentOn: null, incidentPlace: null, cause: null },
+      loadedAt: 0,
+      pending: false,
+      canDecide: true,
+      ownClaim: false,
+      canUpload: true,
+      canOwn: true,
+      canAssign: false,
+      canEdit: true,
+      personId: 6,
+      onAttempt: () => 1,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
+      onReload: () => undefined,
+      note: "",
+      onNote: () => undefined,
+      onSeenVersion: (version: number | undefined) => seen.push(version),
+    };
+    expect(renderToStaticMarkup(<ClaimSections {...props} seenVersion={2} />)).toContain(DETAILS_TO_REVIEW);
+    expect(renderToStaticMarkup(<ClaimSections {...props} seenVersion={3} />)).not.toContain(DETAILS_TO_REVIEW);
+    const details = (seenVersion: number) => {
+      const children: unknown = SectionStack({ ...props, seenVersion, busy: false, onBusy: () => undefined }).props.children;
+      return Array.isArray(children) ? children[0] : undefined;
+    };
+    // Saved from version 3 to 4 while the draft stood on 3: it now stands on 4. A draft on an older version stays.
+    details(3).props.onSaved(3, 4);
+    details(2).props.onSaved(3, 4);
+    expect(seen).toEqual([4]);
   });
 
   it("disables the decision while another change of the claim is on its way", () => {
@@ -823,6 +962,7 @@ describe("the owner of a claim on the pages", () => {
       canUpload: true,
       canOwn: true,
       canAssign: false,
+      canEdit: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),
@@ -885,9 +1025,12 @@ describe("the owner of a claim on the pages", () => {
   });
 
   it("keeps a draft note for its claim alone, above the sections, so a failed reload and a retry do not lose it", () => {
-    const draft: DraftNote = { key: sectionsKey(2, 7), note: "Made-up draft" };
-    expect(noteFor(draft, sectionsKey(2, 7))).toBe("Made-up draft");
-    expect([noteFor(draft, sectionsKey(2, 8)), noteFor(draft, sectionsKey(3, 7)), noteFor(undefined, sectionsKey(2, 7))]).toEqual(["", "", ""]);
+    const draft: DraftNote = { key: sectionsKey(2, 7), note: "Made-up draft", version: 2 };
+    // The same draft object for its own claim, even once the details moved on: its version stays until reviewed.
+    expect(draftFor(draft, sectionsKey(2, 7), { detailsVersion: 3 })).toBe(draft);
+    expect(draftFor(draft, sectionsKey(2, 8), { detailsVersion: 3 })).toEqual({ key: sectionsKey(2, 8), note: "", version: 3 });
+    expect(draftFor(draft, sectionsKey(3, 7), {})).toEqual({ key: sectionsKey(3, 7), note: "", version: undefined });
+    expect(draftFor(undefined, sectionsKey(2, 7), { detailsVersion: 1 })).toEqual({ key: sectionsKey(2, 7), note: "", version: 1 });
   });
 
   it("offers to clear the owner filter when it is not available", () => {

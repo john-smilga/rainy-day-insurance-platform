@@ -43,6 +43,14 @@ const CLAIM: Claim = {
   ownerId: null,
   assignedBy: null,
   assignedOn: null,
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 };
 
 const AT = new Date("2026-12-21T14:05:00.000Z");
@@ -68,6 +76,7 @@ const claimsWith = (): ClaimStore => ({
   findOwner: vi.fn(async () => undefined),
   take: vi.fn(async () => undefined),
   assign: vi.fn(async () => undefined),
+  editDetails: vi.fn(async () => undefined),
 });
 
 const NAMES: Record<number, string> = { 1: "Jordan Made-up", 3: "Avery Made-up", 4: "Morgan Made-up", 7: "Casey Made-up" };
@@ -141,6 +150,30 @@ describe("pickFields", () => {
     expect(pickFields("document.recorded", { fileName: `${name}🌧` })).toEqual({});
     expect(pickFields("document.recorded", { fileName: "x".repeat(200) })).toEqual({ fileName: "x".repeat(200) });
     expect(pickFields("document.recorded", { fileName: "x".repeat(201) })).toEqual({});
+  });
+
+  it("lets out the incident facts of a filing and of a change of them, and nothing else of the change", () => {
+    expect(Object.keys(HISTORY_FIELDS["claim.filed"])).toEqual(["amountCents", "reportedOn", "channel", "incidentOn", "incidentPlace", "cause"]);
+    expect(Object.keys(HISTORY_FIELDS["claim.details_changed"])).toEqual(["incidentOn", "incidentPlace", "cause"]);
+    const facts = { incidentOn: "2026-11-30", incidentPlace: "Rainport ferry terminal", cause: "travel_disruption" };
+    expect(pickFields("claim.filed", { amountCents: 1_200, reportedOn: "2026-12-01", channel: "web", ...facts, filedById: 3 })).toEqual({
+      amountCents: 1_200,
+      reportedOn: "2026-12-01",
+      channel: "web",
+      ...facts,
+    });
+    expect(pickFields("claim.details_changed", { cause: "flood", detailsVersion: 2, assignBy: "2026-12-02" })).toEqual({ cause: "flood" });
+  });
+
+  it("keeps a place of 200 code points and drops 201, keeps null, and keeps a cause of the right form even when it is not known yet", () => {
+    const place = "🌧".repeat(200);
+    expect(pickFields("claim.details_changed", { incidentPlace: place })).toEqual({ incidentPlace: place });
+    expect(pickFields("claim.details_changed", { incidentPlace: `${place}🌧` })).toEqual({});
+    expect(pickFields("claim.details_changed", { incidentPlace: "" })).toEqual({});
+    expect(pickFields("claim.filed", { incidentOn: null, incidentPlace: null, cause: null })).toEqual({ incidentOn: null, incidentPlace: null, cause: null });
+    for (const cause of ["water_leak", "hail_storm"]) expect(pickFields("claim.details_changed", { cause })).toEqual({ cause });
+    for (const cause of ["Hail", "../x", "hail storm", "_hail", "x".repeat(41), 7]) expect(pickFields("claim.details_changed", { cause })).toEqual({});
+    expect(pickFields("claim.details_changed", { incidentOn: "2026-02-30" })).toEqual({});
   });
 });
 

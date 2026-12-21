@@ -27,6 +27,18 @@ export interface Claim {
   /** Who made the latest change of owner, and the day: null when the owner never changed. */
   assignedBy?: string | null;
   assignedOn?: string | null;
+  /** The day, place and cause of the loss: null for a claim filed before they were recorded. Missing from an older API, as are the five below. */
+  incidentOn?: string | null;
+  incidentPlace?: string | null;
+  cause?: string | null;
+  /** The version of the incident facts, which an edit and a decision name. */
+  detailsVersion?: number;
+  /** The cover limit and deductible of the policy, in cents: null for a policy without them. */
+  coverLimitCents?: number | null;
+  deductibleCents?: number | null;
+  /** The days by which the claim should have an owner and a decision: null when none was set. */
+  assignBy?: string | null;
+  decideBy?: string | null;
 }
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
@@ -38,6 +50,8 @@ export interface ClaimPage {
   nextCursor: string | null;
   /** The owner filter the API applied. Missing from an older API, which knows none and lists every claim. */
   owner?: OwnerFilter | null;
+  /** True from an API that files claims with their incident details at their own address. Missing from an older API. */
+  incidentDetails?: boolean;
 }
 
 /**
@@ -78,22 +92,26 @@ function fieldsOf(value: unknown): Map<string, unknown> | undefined {
 
 const isOptionalText = (value: unknown) => value === undefined || value === null || typeof value === "string";
 const isOptionalId = (value: unknown) => value === undefined || value === null || Number.isInteger(value);
+const isOptionalVersion = (value: unknown) => value === undefined || (typeof value === "number" && Number.isInteger(value) && value > 0);
 
 export function isClaim(value: unknown): value is Claim {
   const fields = fieldsOf(value);
   if (fields === undefined) return false;
   const texts = ["policyNumber", "product", "holderName", "description", "status", "reportedOn", "channel"];
   const decidedOn = fields.get("decidedOn");
-  // An older API has no decision, filer or owner fields, so they may be missing, but never of another type.
-  const optional = ["decidedBy", "decisionNote", "filedBy", "owner", "assignedBy", "assignedOn"].every((name) => isOptionalText(fields.get(name)));
-  const ids = ["filedById", "ownerId"].every((name) => isOptionalId(fields.get(name)));
+  // An older API has no decision, filer, owner or incident fields, so they may be missing, but never of another type.
+  const optional = ["decidedBy", "decisionNote", "filedBy", "owner", "assignedBy", "assignedOn", "incidentOn", "incidentPlace", "cause", "assignBy", "decideBy"].every((name) =>
+    isOptionalText(fields.get(name)),
+  );
+  const ids = ["filedById", "ownerId", "coverLimitCents", "deductibleCents"].every((name) => isOptionalId(fields.get(name)));
   return (
     Number.isInteger(fields.get("id")) &&
     Number.isInteger(fields.get("amountCents")) &&
     texts.every((name) => typeof fields.get(name) === "string") &&
     (decidedOn === null || typeof decidedOn === "string") &&
     optional &&
-    ids
+    ids &&
+    isOptionalVersion(fields.get("detailsVersion"))
   );
 }
 
@@ -102,11 +120,13 @@ export function isClaimPage(value: unknown): value is ClaimPage {
   const data = fields?.get("data");
   const nextCursor = fields?.get("nextCursor");
   const owner = fields?.get("owner");
+  const incidentDetails = fields?.get("incidentDetails");
   return (
     Array.isArray(data) &&
     data.every(isClaim) &&
     (nextCursor === null || typeof nextCursor === "string") &&
-    (owner === undefined || owner === null || isOwnerFilter(owner))
+    (owner === undefined || owner === null || isOwnerFilter(owner)) &&
+    (incidentDetails === undefined || typeof incidentDetails === "boolean")
   );
 }
 
@@ -173,10 +193,10 @@ export async function loadClaim(organisationId: number, claimId: number, signal:
 }
 
 /** The inputs of the form that an error can be about. Anything else is shown for the whole form. */
-export type FormField = "policyNumber" | "description" | "amountCents";
+export type FormField = "policyNumber" | "description" | "amountCents" | "incidentOn" | "incidentPlace" | "cause";
 export type FormErrors = Partial<Record<FormField | "form", string>>;
 
-const FORM_FIELDS: readonly string[] = ["policyNumber", "description", "amountCents"] satisfies FormField[];
+const FORM_FIELDS: readonly string[] = ["policyNumber", "description", "amountCents", "incidentOn", "incidentPlace", "cause"] satisfies FormField[];
 const isFormField = (name: string | undefined): name is FormField => name !== undefined && FORM_FIELDS.includes(name);
 
 /** The API's message next to the input it names, or for the whole form when it names none. */
@@ -185,29 +205,41 @@ export function formErrorsFrom(error: ApiError | undefined): FormErrors {
   return isFormField(error.field) ? { [error.field]: error.message } : { form: error.message };
 }
 
-export type NewClaim = { policyNumber: string; description: string; amountCents: number };
+/** The incident facts of a filing. */
+export type Incident = { incidentOn: string; incidentPlace: string; cause: string };
+
+export type NewClaim = { policyNumber: string; description: string; amountCents: number; incident?: Incident };
 
 /**
  * What filing came to. "unconfirmed" is an answer that never came, or one that is not a clear refusal, such as a server
  * error: the claim may be stored, so the person checks the list before filing again. Only "invalid" refused it.
+ * "incident-not-available" is an API that no longer files with incident details, as after a rollback: nothing was
+ * filed, and the form keeps what was typed.
  */
 export type Filing =
   | { kind: "filed"; claim: Claim }
   | { kind: "invalid"; errors: FormErrors }
   | { kind: "unconfirmed" }
   | { kind: "signed-out" }
-  | { kind: "not-available" };
+  | { kind: "not-available" }
+  | { kind: "incident-not-available" };
 
 export const UNCONFIRMED_MESSAGE = "We could not confirm the claim was filed. Check your claims before filing again.";
+export const INCIDENT_NOT_AVAILABLE = "Filing with incident details is not available right now. Reload the page and file again.";
 
-/** Sends a new claim. The API checks every input again and names the first that is wrong. */
+/**
+ * Sends a new claim. With incident facts it goes to the address that files them, which an older API does not have,
+ * so it can never file the claim without them. The facts travel beside the other fields. The API checks every input
+ * again and names the first that is wrong.
+ */
 export async function fileClaim(organisationId: number, claim: NewClaim): Promise<Filing> {
+  const { incident, ...fields } = claim;
   let response: Response;
   try {
-    response = await api(listAddress(organisationId), {
+    response = await api(incident === undefined ? listAddress(organisationId) : `/api/v1/organisations/${organisationId}/claim-filings`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(claim),
+      body: JSON.stringify(incident === undefined ? fields : { ...fields, ...incident }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch {
@@ -217,6 +249,8 @@ export async function fileClaim(organisationId: number, claim: NewClaim): Promis
   if (response.status === 401) return { kind: "signed-out" };
   const body = await bodyOf(response);
   if (response.status === 201) return isClaim(body) ? { kind: "filed", claim: body } : { kind: "unconfirmed" };
+  // The probe said this API files with incident details; a 404 now is one that changed since, which filed nothing.
+  if (response.status === 404 && incident !== undefined) return { kind: "incident-not-available" };
   const error = readApiError(body);
   if (response.status === 404 && error === undefined) return { kind: "not-available" };
   // Only these are clear refusals. Any other answer, such as a server error or a gateway that gave up waiting, says
@@ -357,11 +391,15 @@ export const NOTE_LIMIT = 1_000;
  * What a decision came to. "already-decided" is someone who decided first. "not-permitted" is a decision the person may
  * not make: their role does not allow it, or they filed the claim. "not-available" is any 404: the claim was
  * just loaded, so a 404 is an API without decisions, such as an older one. "unconfirmed" is an answer that never came,
- * or one that is no clear refusal, such as a server error: the decision may have been made.
+ * or one that is no clear refusal, such as a server error: the decision may have been made. "details-changed" is a claim
+ * whose incident details someone changed since the page loaded them: nothing was decided.
  */
 export type DecisionResult =
   | { kind: "decided"; claim: Claim }
   | { kind: "already-decided" }
+  | { kind: "details-changed" }
+  /** The decision named the version of the incident details, and the API refused the body: it is older than this page. */
+  | { kind: "older-api" }
   | { kind: "refused"; message: string }
   | { kind: "not-permitted"; message: string }
   | { kind: "signed-out" }
@@ -371,15 +409,23 @@ export type DecisionResult =
 export const ALREADY_DECIDED = "Someone already decided this claim.";
 export const DECISIONS_NOT_AVAILABLE = "Decisions are not available yet.";
 export const DECISION_UNCONFIRMED = "We could not confirm the decision. Reload the page to see whether it was made.";
+export const DETAILS_CHANGED_BEFORE_DECISION = "The incident details changed since you opened the claim. Check them, then decide again.";
+export const OLDER_API_DECISION = "Nothing was decided: the service runs an older version than this page. Copy your note if you want to keep it, then reload the page and decide again.";
 
-/** Approves or rejects a claim, with a note when there is one. */
-export async function decideClaim(organisationId: number, claimId: number, action: DecisionAction, note: string): Promise<DecisionResult> {
+/**
+ * Approves or rejects a claim, with a note when there is one, and the version of the incident details the person saw
+ * when the claim has one, so nothing is decided on details that changed since.
+ */
+export async function decideClaim(organisationId: number, claimId: number, action: DecisionAction, note: string, detailsVersion?: number): Promise<DecisionResult> {
+  const body: { note?: string; detailsVersion?: number } = {};
+  if (note.trim() !== "") body.note = note;
+  if (typeof detailsVersion === "number") body.detailsVersion = detailsVersion;
   let response: Response;
   try {
     response = await api(`${listAddress(organisationId)}/${claimId}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(note.trim() === "" ? {} : { note }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch {
@@ -387,15 +433,19 @@ export async function decideClaim(organisationId: number, claimId: number, actio
     return { kind: "unconfirmed" };
   }
   if (response.status === 401) return { kind: "signed-out" };
-  const body = await bodyOf(response);
+  const answer = await bodyOf(response);
   // Only the claim that was asked about, with the status that was asked for, confirms the decision.
   const expected = action === "approve" ? "approved" : "rejected";
-  if (response.ok) return isClaim(body) && body.id === claimId && body.status === expected ? { kind: "decided", claim: body } : { kind: "unconfirmed" };
+  if (response.ok) return isClaim(answer) && answer.id === claimId && answer.status === expected ? { kind: "decided", claim: answer } : { kind: "unconfirmed" };
   if (response.status === 404) return { kind: "not-available" };
-  if (response.status === 409) return { kind: "already-decided" };
+  const error = readApiError(answer);
+  if (response.status === 409) return error?.code === "details_changed" ? { kind: "details-changed" } : { kind: "already-decided" };
   // Only these are clear refusals. Any other answer says nothing about whether the decision was made.
   if (![400, 403, 415].includes(response.status)) return { kind: "unconfirmed" };
-  const error = readApiError(body);
   if (response.status === 403 && error !== undefined && (error.code === "not_permitted" || error.code === "own_claim")) return { kind: "not-permitted", message: error.message };
+  // The API of this page refuses a decision with 400 only for a note, which the page checks before sending. Any other
+  // 400 to a body with a version comes from an older API that does not know the field: nothing was decided, and the
+  // decision is never sent again without the version, which would skip the check of the details.
+  if (response.status === 400 && body.detailsVersion !== undefined && error?.field !== "note") return { kind: "older-api" };
   return { kind: "refused", message: error?.message ?? "The decision was not accepted." };
 }

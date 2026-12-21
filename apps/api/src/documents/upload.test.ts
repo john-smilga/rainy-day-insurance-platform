@@ -29,6 +29,7 @@ const parts = (gate = createUploadGate()): DocumentParts => ({
     findOwner: async () => undefined,
     take: async () => undefined,
     assign: async () => undefined,
+    editDetails: async () => undefined,
   },
   documents: { list: async () => [], find: async () => undefined, add: async () => undefined },
   files: { put: async () => undefined, open: async () => undefined, remove: async () => undefined },
