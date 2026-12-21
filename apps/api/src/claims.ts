@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { apiError, type ErrorAnswer } from "./errors.js";
+import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 import { checkOrganisation, type FindOrganisation, LARGEST_ID, readId } from "./organisations.js";
+import { ROLES, type Role } from "./roles.js";
 
 export const CLAIM_STATUSES = ["open", "in review", "approved", "rejected"] as const;
 export type ClaimStatus = (typeof CLAIM_STATUSES)[number];
@@ -25,12 +27,25 @@ export type Claim = {
   filedBy: string | null;
   /** The id of the person who filed it, so the web app can tell a person's own claims. */
   filedById: number | null;
+  /** The name of the person who owns it now, or nothing while unassigned. */
+  owner: string | null;
+  /** The id of the person who owns it now, or nothing while unassigned. */
+  ownerId: number | null;
+  /** The name of the person who made the latest change of owner, or nothing when the owner never changed. */
+  assignedBy: string | null;
+  /** The day of the latest change of owner in UTC, or nothing when the owner never changed. */
+  assignedOn: string | null;
 };
 
-export type ClaimPage = { data: Claim[]; nextCursor: string | null };
+/** Only the claims the signed-in person owns, or only those nobody owns. */
+export const OWNER_FILTERS = ["mine", "unassigned"] as const;
+export type OwnerFilter = (typeof OWNER_FILTERS)[number];
 
-/** Where a page starts: after the claim with this day and id, under the same status filter. */
-export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null };
+/** A page of claims, with the owner filter it applied, so a client can tell an API that knows none. */
+export type ClaimPage = { data: Claim[]; nextCursor: string | null; owner: OwnerFilter | null };
+
+/** Where a page starts: after the claim with this day and id, under the same status and owner filters. */
+export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null; owner: OwnerFilter | null };
 
 export type NewClaim = { policyNumber: string; description: string; amountCents: number };
 
@@ -54,6 +69,7 @@ const FIELD_MESSAGES: Record<string, string> = {
   description: "Describe what happened in 1 to 2,000 characters.",
   amountCents: "Enter an amount from $0.01 to $1,000,000.",
   note: "Keep the note to 1,000 characters.",
+  owner: "Choose mine or unassigned.",
 };
 
 /** PostgreSQL cannot keep a null character in text, so it is refused here instead of failing in the database. */
@@ -77,6 +93,7 @@ function firstField(error: z.ZodError): string | undefined {
 
 const listQuery = z.object({
   status: z.enum(CLAIM_STATUSES).optional(),
+  owner: z.enum(OWNER_FILTERS).optional(),
   cursor: z.string().min(1).max(200).optional(),
   limit: z
     .string()
@@ -107,11 +124,13 @@ const cursorShape = z.object({
   r: z.iso.date(),
   i: z.int().min(1).max(LARGEST_ID),
   s: z.enum(CLAIM_STATUSES).nullable(),
+  // Missing in a cursor of an API that had no owner filter, which counts as none.
+  o: z.enum(OWNER_FILTERS).nullable().optional(),
 });
 
 /** The cursor as opaque text for the address. */
-export function encodeCursor({ reportedOn, id, status }: Cursor): string {
-  return Buffer.from(JSON.stringify({ r: reportedOn, i: id, s: status })).toString("base64url");
+export function encodeCursor({ reportedOn, id, status, owner }: Cursor): string {
+  return Buffer.from(JSON.stringify({ r: reportedOn, i: id, s: status, o: owner })).toString("base64url");
 }
 
 /** The cursor in this text, or nothing when it is not one this API made. */
@@ -124,19 +143,20 @@ export function decodeCursor(text: string): Cursor | undefined {
     return undefined;
   }
   const parsed = cursorShape.safeParse(value);
-  return parsed.success ? { reportedOn: parsed.data.r, id: parsed.data.i, status: parsed.data.s } : undefined;
+  return parsed.success ? { reportedOn: parsed.data.r, id: parsed.data.i, status: parsed.data.s, owner: parsed.data.o ?? null } : undefined;
 }
 
-export type ListRequest = { status: ClaimStatus | null; after: Cursor | undefined; limit: number };
+export type ListRequest = { status: ClaimStatus | null; owner: OwnerFilter | null; after: Cursor | undefined; limit: number };
 
-/** The query string of a list, checked. A cursor made under another status filter is refused. */
+/** The query string of a list, checked. A cursor made under another status or owner filter is refused. */
 export function readListQuery(query: unknown): { ok: true; request: ListRequest } | { ok: false; answer: ErrorAnswer } {
   const parsed = listQuery.safeParse(query);
   if (!parsed.success) return { ok: false, answer: badInput(firstField(parsed.error)) };
   const status = parsed.data.status ?? null;
+  const owner = parsed.data.owner ?? null;
   const after = parsed.data.cursor === undefined ? undefined : decodeCursor(parsed.data.cursor);
-  if (parsed.data.cursor !== undefined && (after === undefined || after.status !== status)) return { ok: false, answer: badInput("cursor") };
-  return { ok: true, request: { status, after, limit: parsed.data.limit ?? DEFAULT_LIMIT } };
+  if (parsed.data.cursor !== undefined && (after === undefined || after.status !== status || after.owner !== owner)) return { ok: false, answer: badInput("cursor") };
+  return { ok: true, request: { status, owner, after, limit: parsed.data.limit ?? DEFAULT_LIMIT } };
 }
 
 /** The body of a new claim, checked. Text is trimmed. */
@@ -155,9 +175,15 @@ export function readDecisionNote(body: unknown): { ok: true; note: string | null
   return { ok: true, note: parsed.data.note || null };
 }
 
+/** A person who may own claims. */
+export type Owner = { id: number; name: string; role: Role };
+
+/** A change of owner: the new owner, or nobody, and the owner the person saw, or nobody. */
+export type Assignment = { ownerId: number | null; currentOwnerId: number | null };
+
 export type ClaimStore = {
-  /** Up to `limit` claims of one organisation, newest first, after the cursor. */
-  list(organisationId: number, request: ListRequest): Promise<Claim[]>;
+  /** Up to `limit` claims of one organisation, newest first, after the cursor. "mine" means owned by `personId`. */
+  list(organisationId: number, request: ListRequest, personId: number): Promise<Claim[]>;
   find(organisationId: number, claimId: number): Promise<Claim | undefined>;
   /**
    * Stores the claim on the organisation's policy with that number, filed by the person of the organisation with this
@@ -169,10 +195,28 @@ export type ClaimStore = {
    * claim changed: it is not there, it was already decided, the person filed it, or there is no such person.
    */
   decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string): Promise<Claim | undefined>;
+  /** The people of the organisation with one of these roles, in id order. */
+  owners(organisationId: number, roles: readonly Role[]): Promise<Owner[]>;
+  /** That one person, only inside the organisation and only with one of these roles. */
+  findOwner(organisationId: number, personId: number, roles: readonly Role[]): Promise<Owner | undefined>;
+  /**
+   * Makes the person of the organisation with this email, when their role is one of these, the owner of a claim nobody
+   * owns, and records the change. Nothing when no claim changed.
+   */
+  take(organisationId: number, claimId: number, takerEmail: string, roles: readonly Role[]): Promise<Claim | undefined>;
+  /**
+   * Gives a claim of the organisation whose owner is still `currentOwnerId` to `ownerId`, a person of the organisation
+   * with one of these roles, or to nobody, by the person with this email, and records the change. Nothing when no claim
+   * changed.
+   */
+  assign(organisationId: number, claimId: number, assignment: Assignment, assignerEmail: string, roles: readonly Role[]): Promise<Claim | undefined>;
 };
 
-/** The columns of a claim, from a claims row under this name joined with its policy. */
-const columns = (claims: string) => `
+/**
+ * The columns of a claim, from a claims row under this name joined with its policy and its people, and the latest
+ * change of its owner under the name `latest`.
+ */
+const columns = (claims: string, latest = "latest") => `
   ${claims}.id,
   policies.policy_number AS "policyNumber",
   policies.product,
@@ -186,14 +230,48 @@ const columns = (claims: string) => `
   deciders.name AS "decidedBy",
   ${claims}.decision_note AS "decisionNote",
   filers.name AS "filedBy",
-  ${claims}.filed_by AS "filedById"
+  ${claims}.filed_by AS "filedById",
+  owners.name AS "owner",
+  ${claims}.owner_id AS "ownerId",
+  ${latest}.assigned_by_name AS "assignedBy",
+  ${latest}.assigned_on AS "assignedOn"
 `;
 
-/** The policy of a claims row under this name, the person who decided it, if anyone did, and the person who filed it. */
-const withPolicy = (claims: string) => `
+/**
+ * The policy of a claims row under this name, the person who decided it, if anyone did, the person who filed it and the
+ * person who owns it, each inside the claim's tenant.
+ */
+const withPeople = (claims: string) => `
   JOIN policies ON policies.tenant_id = ${claims}.tenant_id AND policies.id = ${claims}.policy_id
   LEFT JOIN people AS deciders ON deciders.tenant_id = ${claims}.tenant_id AND deciders.id = ${claims}.decided_by
   LEFT JOIN people AS filers ON filers.tenant_id = ${claims}.tenant_id AND filers.id = ${claims}.filed_by
+  LEFT JOIN people AS owners ON owners.tenant_id = ${claims}.tenant_id AND owners.id = ${claims}.owner_id
+`;
+
+/** What `withPeople` joins, and the latest change of the claim's owner with who made it, as `latest`. */
+const withPolicy = (claims: string) => `
+  ${withPeople(claims)}
+  LEFT JOIN LATERAL (
+    SELECT assigners.name AS assigned_by_name, (claim_assignments.assigned_at AT TIME ZONE 'UTC')::date::text AS assigned_on
+    FROM claim_assignments
+    JOIN people AS assigners ON assigners.tenant_id = claim_assignments.tenant_id AND assigners.id = claim_assignments.assigned_by
+    WHERE claim_assignments.tenant_id = ${claims}.tenant_id AND claim_assignments.claim_id = ${claims}.id
+    ORDER BY claim_assignments.assigned_at DESC NULLS LAST, claim_assignments.id DESC NULLS LAST
+    LIMIT 1
+  ) AS latest ON true
+`;
+
+/**
+ * The change of owner a statement just wrote, from its `inserted` rows, with who made it, as `recorded`. A row inserted
+ * in the same statement is not seen by the lateral join of `withPolicy`, so the answer of a change reads it here.
+ */
+const withRecorded = (claims: string) => `
+  ${withPeople(claims)}
+  JOIN (
+    SELECT inserted.claim_id, assigners.name AS assigned_by_name, (inserted.assigned_at AT TIME ZONE 'UTC')::date::text AS assigned_on
+    FROM inserted
+    JOIN people AS assigners ON assigners.tenant_id = inserted.tenant_id AND assigners.id = inserted.assigned_by
+  ) AS recorded ON recorded.claim_id = ${claims}.id
 `;
 
 const LIST = `
@@ -203,6 +281,7 @@ const LIST = `
   WHERE claims.tenant_id = $1
     AND ($2::text IS NULL OR claims.status = $2::text)
     AND ($3::date IS NULL OR (claims.reported_on, claims.id) < ($3::date, $4::int))
+    AND ($6::text IS NULL OR ($6::text = 'mine' AND claims.owner_id = $7::int) OR ($6::text = 'unassigned' AND claims.owner_id IS NULL))
   ORDER BY claims.reported_on DESC, claims.id DESC
   LIMIT $5
 `;
@@ -248,6 +327,68 @@ const DECIDE = `
   ${withPolicy("decided")}
 `;
 
+const OWNERS = `
+  SELECT id, name, role
+  FROM people
+  WHERE tenant_id = $1 AND role = ANY($2::text[])
+  ORDER BY id
+`;
+
+const FIND_OWNER = `
+  SELECT id, name, role
+  FROM people
+  WHERE tenant_id = $1 AND id = $2 AND role = ANY($3::text[])
+`;
+
+// One statement: the claim, the person who takes it and their role are all looked up inside the organisation, and the
+// change is recorded with it. Only a claim nobody owns changes, so of two people taking it at once only the first
+// does: the second waits for its lock, then finds it owned.
+const TAKE = `
+  WITH taken AS (
+    UPDATE claims
+    SET owner_id = takers.id
+    FROM people AS takers
+    WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.owner_id IS NULL
+      AND takers.tenant_id = $1 AND takers.email = $3 AND takers.role = ANY($4::text[])
+    RETURNING claims.*, takers.id AS changed_by
+  ),
+  inserted AS (
+    INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)
+    SELECT tenant_id, id, NULL, owner_id, changed_by FROM taken
+    RETURNING tenant_id, claim_id, assigned_by, assigned_at
+  )
+  SELECT ${columns("taken", "recorded")}
+  FROM taken
+  ${withRecorded("taken")}
+`;
+
+// One statement: the claim, the person who assigns and the new owner with their role are all looked up inside the
+// organisation, and the change is recorded with it. Only a claim whose owner is still the one the person saw changes,
+// so of two changes at once only the first does, and a change made from a stale page never overwrites another.
+const ASSIGN = `
+  WITH assigned AS (
+    UPDATE claims
+    SET owner_id = $3::int
+    FROM people AS assigners
+    WHERE claims.tenant_id = $1 AND claims.id = $2
+      AND claims.owner_id IS NOT DISTINCT FROM $4::int
+      AND $3::int IS DISTINCT FROM $4::int
+      AND assigners.tenant_id = $1 AND assigners.email = $5
+      AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM people AS owners WHERE owners.tenant_id = $1 AND owners.id = $3::int AND owners.role = ANY($6::text[])))
+    RETURNING claims.*, assigners.id AS changed_by
+  ),
+  inserted AS (
+    INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)
+    SELECT tenant_id, id, $4::int, owner_id, changed_by FROM assigned
+    RETURNING tenant_id, claim_id, assigned_by, assigned_at
+  )
+  SELECT ${columns("assigned", "recorded")}
+  FROM assigned
+  ${withRecorded("assigned")}
+`;
+
+const ownerRow = z.object({ id: z.int(), name: z.string(), role: z.enum(ROLES) });
+
 const claimRow = z.object({
   id: z.int(),
   policyNumber: z.string(),
@@ -263,14 +404,19 @@ const claimRow = z.object({
   decisionNote: z.string().nullable(),
   filedBy: z.string().nullable(),
   filedById: z.int().nullable(),
+  owner: z.string().nullable(),
+  ownerId: z.int().nullable(),
+  assignedBy: z.string().nullable(),
+  assignedOn: z.string().nullable(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
 
-export function createClaimStore(query: Query): ClaimStore {
+/** The claims in the database. A decision and the read of its answer run in `transaction`, together or not at all. */
+export function createClaimStore(query: Query, transaction: Transaction): ClaimStore {
   return {
-    async list(organisationId, { status, after, limit }) {
-      const { rows } = await query(LIST, [organisationId, status, after?.reportedOn ?? null, after?.id ?? null, limit]);
+    async list(organisationId, { status, owner, after, limit }, personId) {
+      const { rows } = await query(LIST, [organisationId, status, after?.reportedOn ?? null, after?.id ?? null, limit, owner, personId]);
       return readRows(rows);
     },
     async find(organisationId, claimId) {
@@ -282,7 +428,31 @@ export function createClaimStore(query: Query): ClaimStore {
       return readRows(rows)[0];
     },
     async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn) {
-      const { rows } = await query(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase()]);
+      // One transaction, so a read that fails also undoes the decision, and the error answered is true. The read is a
+      // statement of its own: a decision that waited for a change of owner made at the same moment would otherwise
+      // answer the new owner with the history as it was before that change, which one statement cannot see.
+      return transaction(async (inside) => {
+        const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase()]);
+        const decided = readRows(rows)[0];
+        if (decided === undefined) return undefined;
+        const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
+        return readRows(fresh)[0] ?? decided;
+      });
+    },
+    async owners(organisationId, roles) {
+      const { rows } = await query(OWNERS, [organisationId, roles]);
+      return rows.map((row) => ownerRow.parse(row));
+    },
+    async findOwner(organisationId, personId, roles) {
+      const { rows } = await query(FIND_OWNER, [organisationId, personId, roles]);
+      return rows.map((row) => ownerRow.parse(row))[0];
+    },
+    async take(organisationId, claimId, takerEmail, roles) {
+      const { rows } = await query(TAKE, [organisationId, claimId, takerEmail.trim().toLowerCase(), roles]);
+      return readRows(rows)[0];
+    },
+    async assign(organisationId, claimId, { ownerId, currentOwnerId }, assignerEmail, roles) {
+      const { rows } = await query(ASSIGN, [organisationId, claimId, ownerId, currentOwnerId, assignerEmail.trim().toLowerCase(), roles]);
       return readRows(rows)[0];
     },
   };
@@ -292,18 +462,22 @@ export type ClaimParts = { find: FindOrganisation; store: ClaimStore };
 
 export type Answer<T> = { status: 200 | 201; body: T } | ErrorAnswer;
 
-/** One page of the organisation's claims. One more row than asked for tells whether another page follows. */
+/**
+ * One page of the organisation's claims. One more row than asked for tells whether another page follows. "mine" is the
+ * claims the signed-in person owns, none for a person who cannot own claims.
+ */
 export async function answerClaimList(email: string, organisationId: unknown, query: unknown, { find, store }: ClaimParts): Promise<Answer<ClaimPage>> {
   const checked = await checkOrganisation(email, organisationId, find, "claims.view");
   if (!checked.ok) return checked.answer;
   const read = readListQuery(query);
   if (!read.ok) return read.answer;
   const { request } = read;
-  const rows = await store.list(checked.id, { ...request, limit: request.limit + 1 });
+  const rows = await store.list(checked.id, { ...request, limit: request.limit + 1 }, checked.personId);
   const data = rows.slice(0, request.limit);
   const last = data.at(-1);
-  const nextCursor = rows.length > request.limit && last ? encodeCursor({ reportedOn: last.reportedOn, id: last.id, status: request.status }) : null;
-  return { status: 200, body: { data, nextCursor } };
+  const nextCursor =
+    rows.length > request.limit && last ? encodeCursor({ reportedOn: last.reportedOn, id: last.id, status: request.status, owner: request.owner }) : null;
+  return { status: 200, body: { data, nextCursor, owner: request.owner } };
 }
 
 /** One claim of the organisation. A claim of another organisation is as unknown as one that does not exist. */

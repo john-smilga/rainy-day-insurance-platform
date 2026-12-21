@@ -1,5 +1,6 @@
 import cookieParser from "cookie-parser";
 import express, { type Express, type RequestHandler, type Response } from "express";
+import { answerAssignment, answerOwnerList, answerTaking } from "./assignments.js";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
 import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, type ClaimStore } from "./claims.js";
 import { type CheckDatabase, logError } from "./database.js";
@@ -160,6 +161,25 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
         ),
       );
     }
+    app.get(
+      "/api/v1/organisations/:organisationId/claim-owners",
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerOwnerList(user.email, req.params.organisationId, parts))),
+    );
+    // A change of owner is an action of its own, never an edit of the claim.
+    app.post(
+      "/api/v1/organisations/:organisationId/claims/:claimId/take",
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "2kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerTaking(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
+    );
+    app.post(
+      "/api/v1/organisations/:organisationId/claims/:claimId/assign",
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "2kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerAssignment(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
+    );
   }
 
   if (auth && organisations && claims && documents) {

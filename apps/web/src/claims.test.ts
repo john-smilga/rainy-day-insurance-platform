@@ -22,6 +22,8 @@ import {
   loadClaim,
   loadClaims,
   readApiError,
+  isClaimPage,
+  ownerFromSearch,
   statusFromSearch,
 } from "./claims";
 
@@ -207,7 +209,7 @@ describe("the pager of the list", () => {
 
   it("adds the next page to the list that asked for it", async () => {
     const { paging, asked, last } = pager();
-    paging.start("2 open", "open");
+    paging.start("2 open", { status: "open", owner: undefined });
     asked[0]?.answer(page([9, 8], "cursor-a"));
     await settle();
     paging.more();
@@ -219,11 +221,11 @@ describe("the pager of the list", () => {
 
   it("cancels a next page when the filter changes, and never adds it to the new list", async () => {
     const { paging, asked, last } = pager();
-    paging.start("2 open", "open");
+    paging.start("2 open", { status: "open", owner: undefined });
     asked[0]?.answer(page([9, 8], "cursor-a"));
     await settle();
     paging.more();
-    paging.start("2 approved", "approved");
+    paging.start("2 approved", { status: "approved", owner: undefined });
     expect(asked[1]?.signal.aborted).toBe(true);
     asked[2]?.answer(page([5], "cursor-b"));
     await settle();
@@ -235,8 +237,8 @@ describe("the pager of the list", () => {
 
   it("ignores a late first page of the filter before", async () => {
     const { paging, asked, last } = pager();
-    paging.start("2 open", "open");
-    paging.start("2 approved", "approved");
+    paging.start("2 open", { status: "open", owner: undefined });
+    paging.start("2 approved", { status: "approved", owner: undefined });
     asked[1]?.answer(page([5], null));
     asked[0]?.answer(page([9], null));
     await settle();
@@ -245,12 +247,108 @@ describe("the pager of the list", () => {
 
   it("asks for one next page at a time", async () => {
     const { paging, asked } = pager();
-    paging.start("2 ", undefined);
+    paging.start("2 ", { status: undefined, owner: undefined });
     asked[0]?.answer(page([9], "cursor-a"));
     await settle();
     paging.more();
     paging.more();
     expect(asked).toHaveLength(2);
+  });
+});
+
+describe("the pager under an owner filter", () => {
+  it("sends both filters with every page, and shows the claims only when the API applied the owner filter", async () => {
+    const asked: { query: ListQuery; answer: (outcome: Outcome<ClaimPage>) => void }[] = [];
+    const states: ListState[] = [];
+    const paging = createClaimPager(
+      (query) => new Promise<Outcome<ClaimPage>>((resolve) => asked.push({ query, answer: resolve })),
+      (state) => states.push(state),
+    );
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    paging.start("2 open mine", { status: "open", owner: "mine" });
+    expect(asked[0]?.query).toEqual({ status: "open", owner: "mine" });
+    asked[0]?.answer({ kind: "loaded", value: { data: [claimOf(9)], nextCursor: "cursor-a", owner: "mine" } });
+    await settle();
+    paging.more();
+    expect(asked[1]?.query).toEqual({ status: "open", owner: "mine", cursor: "cursor-a" });
+    asked[1]?.answer({ kind: "loaded", value: { data: [claimOf(8)], nextCursor: null, owner: "mine" } });
+    await settle();
+    expect(states.at(-1)?.view).toMatchObject({ kind: "shown", claims: [claimOf(9), claimOf(8)] });
+    paging.start("2  unassigned", { status: undefined, owner: "unassigned" });
+    asked[2]?.answer({ kind: "loaded", value: { data: [claimOf(7)], nextCursor: null } });
+    await settle();
+    expect(states.at(-1)?.view).toEqual({ kind: "owner-filter-not-available" });
+  });
+});
+
+describe("the owner filter", () => {
+  it.each([
+    ["", undefined],
+    ["?owner=mine", "mine"],
+    ["?owner=unassigned", "unassigned"],
+    ["?owner=Mine", undefined],
+    ["?owner=someone", undefined],
+  ])("reads %j", (search, owner) => {
+    expect(ownerFromSearch(search)).toBe(owner);
+  });
+
+  it("keeps both filters in the address, and reads them back", () => {
+    expect(claimsAddress(undefined, undefined)).toBe("/claims");
+    expect(claimsAddress(undefined, "mine")).toBe("/claims?owner=mine");
+    const address = claimsAddress("in review", "unassigned");
+    const search = address.slice(address.indexOf("?"));
+    expect([statusFromSearch(search), ownerFromSearch(search)]).toEqual(["in review", "unassigned"]);
+  });
+
+  it("reads a page with or without the filter it applied, but not one it does not know", () => {
+    for (const owner of [undefined, null, "mine", "unassigned"]) {
+      expect(isClaimPage({ data: [claimOf(1)], nextCursor: null, ...(owner === undefined ? {} : { owner }) })).toBe(true);
+    }
+    expect(isClaimPage({ data: [], nextCursor: null, owner: "someone" })).toBe(false);
+  });
+
+  it("shows no claims when the API did not apply the owner filter asked for, as an older API that lists every claim", () => {
+    const older: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } };
+    const other: Outcome<ClaimPage> = { kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, owner: "unassigned" } };
+    expect(firstPage(older, "mine")).toEqual({ kind: "owner-filter-not-available" });
+    expect(firstPage(other, "mine")).toEqual({ kind: "owner-filter-not-available" });
+    expect(firstPage({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: null, owner: "mine" } }, "mine")).toMatchObject({ kind: "shown" });
+    expect(firstPage(older)).toMatchObject({ kind: "shown" });
+    const shown: ListView = { kind: "shown", claims: [claimOf(2)], nextCursor: "c", more: "loading" };
+    expect(appendPage(shown, older, "unassigned")).toEqual({ kind: "owner-filter-not-available" });
+    expect(appendPage(shown, other, "unassigned")).toMatchObject({ kind: "shown", claims: [claimOf(2), claimOf(1)] });
+  });
+
+  it("tells an API that does not know owners apart from a role that may not own, when the address asks for mine", async () => {
+    const asked: { query: ListQuery; answer: (outcome: Outcome<ClaimPage>) => void }[] = [];
+    const states: ListState[] = [];
+    const paging = createClaimPager(
+      (query) => new Promise<Outcome<ClaimPage>>((resolve) => asked.push({ query, answer: resolve })),
+      (state) => states.push(state),
+    );
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    paging.start("2  mine", { status: undefined, owner: undefined, asked: "mine" });
+    expect(asked[0]?.query).toEqual({ status: undefined, owner: undefined });
+    asked[0]?.answer({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: null } });
+    await settle();
+    expect(states.at(-1)?.view).toEqual({ kind: "owner-filter-not-available" });
+    paging.start("3  mine", { status: undefined, owner: undefined, asked: "mine" });
+    asked[1]?.answer({ kind: "loaded", value: { data: [claimOf(1)], nextCursor: "c", owner: null } });
+    await settle();
+    expect(states.at(-1)?.view).toMatchObject({ kind: "shown", claims: [claimOf(1)] });
+    paging.more();
+    expect(asked[2]?.query).toEqual({ status: undefined, owner: undefined, cursor: "c" });
+    asked[2]?.answer({ kind: "loaded", value: { data: [claimOf(2)], nextCursor: null } });
+    await settle();
+    expect(states.at(-1)?.view).toEqual({ kind: "owner-filter-not-available" });
+  });
+
+  it("sends the owner filter to the API", async () => {
+    const fetch = vi.fn(async (_url: string) => Response.json({ data: [], nextCursor: null, owner: "mine" }));
+    vi.stubGlobal("fetch", fetch);
+    await loadClaims(2, { status: "open", owner: "mine" }, new AbortController().signal);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims?status=open&owner=mine");
+    vi.unstubAllGlobals();
   });
 });
 
@@ -382,5 +480,15 @@ describe("a claim from the API", () => {
     expect(isClaim({ ...claimOf(7), filedBy: null })).toBe(true);
     expect(isClaim({ ...claimOf(7), filedBy: "Avery Made-up" })).toBe(true);
     expect(isClaim({ ...claimOf(7), filedBy: 3 })).toBe(false);
+  });
+});
+
+describe("a claim with an owner", () => {
+  it("may carry the owner and the latest change, null or missing, but never of another type", () => {
+    const owned = { ...claimOf(7), owner: "Avery Made-up", ownerId: 3, assignedBy: "Jordan Made-up", assignedOn: "2026-12-20" };
+    expect(isClaim(owned)).toBe(true);
+    expect(isClaim({ ...claimOf(7), owner: null, ownerId: null, assignedBy: null, assignedOn: null })).toBe(true);
+    expect(isClaim(claimOf(7))).toBe(true);
+    for (const wrong of [{ owner: 3 }, { ownerId: "3" }, { ownerId: 1.5 }, { assignedBy: 1 }, { assignedOn: {} }]) expect(isClaim({ ...owned, ...wrong })).toBe(false);
   });
 });

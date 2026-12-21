@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { can, isRole, PERMISSIONS, permissionsOf, type Permission, type Role, ROLES } from "./roles.js";
+import { can, isRole, PERMISSIONS, permissionsOf, type Permission, type Role, ROLES, rolesWith } from "./roles.js";
 
 /** The whole table, written out, so a change of the map shows here. */
 const TABLE: [Role, Permission, boolean][] = [
@@ -7,18 +7,26 @@ const TABLE: [Role, Permission, boolean][] = [
   ["handler", "claims.file", true],
   ["handler", "documents.upload", true],
   ["handler", "claims.decide", false],
+  ["handler", "claims.own", true],
+  ["handler", "claims.assign", false],
   ["adjuster", "claims.view", true],
   ["adjuster", "claims.file", true],
   ["adjuster", "documents.upload", true],
   ["adjuster", "claims.decide", true],
+  ["adjuster", "claims.own", true],
+  ["adjuster", "claims.assign", false],
   ["manager", "claims.view", true],
   ["manager", "claims.file", true],
   ["manager", "documents.upload", true],
   ["manager", "claims.decide", true],
+  ["manager", "claims.own", false],
+  ["manager", "claims.assign", true],
   ["admin", "claims.view", true],
   ["admin", "claims.file", false],
   ["admin", "documents.upload", false],
   ["admin", "claims.decide", false],
+  ["admin", "claims.own", false],
+  ["admin", "claims.assign", false],
 ];
 
 describe("can", () => {
@@ -27,15 +35,16 @@ describe("can", () => {
   });
 
   it("covers every role and permission in the table", () => {
+    expect(TABLE).toHaveLength(24);
     expect(TABLE).toHaveLength(ROLES.length * PERMISSIONS.length);
   });
 });
 
 describe("permissionsOf", () => {
   it.each([
-    ["handler", ["claims.view", "claims.file", "documents.upload"]],
-    ["adjuster", ["claims.view", "claims.file", "documents.upload", "claims.decide"]],
-    ["manager", ["claims.view", "claims.file", "documents.upload", "claims.decide"]],
+    ["handler", ["claims.view", "claims.file", "documents.upload", "claims.own"]],
+    ["adjuster", ["claims.view", "claims.file", "documents.upload", "claims.decide", "claims.own"]],
+    ["manager", ["claims.view", "claims.file", "documents.upload", "claims.decide", "claims.assign"]],
     ["admin", ["claims.view"]],
   ] as const)("gives the %s its permissions in order", (role, permissions) => {
     expect(permissionsOf(role)).toEqual(permissions);
@@ -44,6 +53,14 @@ describe("permissionsOf", () => {
   it("gives every role claims.view, and the admin nothing else", () => {
     for (const role of ROLES) expect(permissionsOf(role)).toContain("claims.view");
     expect(permissionsOf("admin")).toEqual(["claims.view"]);
+  });
+});
+
+describe("rolesWith", () => {
+  it("gives the roles that may own claims, and those that may assign them, in the order of the roles", () => {
+    expect(rolesWith("claims.own")).toEqual(["handler", "adjuster"]);
+    expect(rolesWith("claims.assign")).toEqual(["manager"]);
+    expect(rolesWith("claims.view")).toEqual([...ROLES]);
   });
 });
 

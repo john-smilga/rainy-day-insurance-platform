@@ -3,7 +3,7 @@ import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { PoolConfig } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseConfig } from "./database-config.js";
-import { CHECK_LIFETIME_MS, createDatabaseCheck, createPool, errorCode, poolSettings } from "./database.js";
+import { CHECK_LIFETIME_MS, createDatabaseCheck, createPool, createTransaction, errorCode, poolSettings } from "./database.js";
 import { duringRequest } from "./log.js";
 
 const AWS: DatabaseConfig = {
@@ -145,6 +145,85 @@ describe("createPool", () => {
     expect(logged).toEqual([expect.objectContaining({ level: "error", event: "database_error", code: "ECONNRESET", message: "database error" })]);
     expect(JSON.stringify(logged)).not.toContain("made-up.example.com");
     expect(JSON.stringify(logged)).not.toContain("made-up-request");
+  });
+});
+
+describe("createTransaction", () => {
+  function lending(failOn?: string) {
+    const said: string[] = [];
+    const released: unknown[] = [];
+    const client = Object.assign(new EventEmitter(), {
+      query: async (sql: string) => {
+        said.push(sql);
+        if (sql === failOn) throw new Error(`${sql} failed`);
+        return { rows: [{ said: sql }] };
+      },
+      release: (error?: Error | boolean) => {
+        released.push(error);
+      },
+    });
+    return { transaction: createTransaction({ connect: async () => client }), said, released, client };
+  }
+
+  it("listens for errors of the connection while it is lent, and stops before giving a healthy one back", async () => {
+    const { transaction, client } = lending();
+    await transaction(async () => {
+      expect(client.listenerCount("error")).toBe(1);
+    });
+    expect(client.listenerCount("error")).toBe(0);
+  });
+
+  it("survives an error the connection emits while lent, and has the broken connection closed", async () => {
+    const { transaction, said, released, client } = lending();
+    const broke = new Error("made-up connection reset");
+    await expect(
+      transaction(async (query) => {
+        expect(() => client.emit("error", broke)).not.toThrow();
+        await query("UPDATE made_up");
+        throw broke;
+      }),
+    ).rejects.toThrow(broke);
+    expect(said).not.toContain("ROLLBACK");
+    expect(released).toEqual([broke]);
+  });
+
+  it("closes a connection that broke even when the work itself went through", async () => {
+    const { transaction, released, client } = lending();
+    const broke = new Error("made-up connection reset");
+    await transaction(async () => {
+      client.emit("error", broke);
+    });
+    expect(released).toEqual([broke]);
+  });
+
+  it("keeps the work and gives the connection back", async () => {
+    const { transaction, said, released } = lending();
+    expect(await transaction(async (query) => (await query("UPDATE made_up")).rows)).toEqual([{ said: "UPDATE made_up" }]);
+    expect([said, released]).toEqual([["BEGIN", "UPDATE made_up", "COMMIT"], [undefined]]);
+  });
+
+  it("undoes the work when any of it fails, the commit included, and passes the failure on", async () => {
+    for (const failOn of ["SELECT made_up", "COMMIT"]) {
+      const { transaction, said, released } = lending(failOn);
+      await expect(
+        transaction(async (query) => {
+          await query("UPDATE made_up");
+          await query("SELECT made_up");
+        }),
+      ).rejects.toThrow(`${failOn} failed`);
+      expect(said.at(-1)).toBe("ROLLBACK");
+      expect(released).toEqual([undefined]);
+    }
+  });
+
+  it("closes a connection whose rollback failed instead of lending it again", async () => {
+    const { transaction, released } = lending("ROLLBACK");
+    await expect(
+      transaction(async () => {
+        throw new Error("the work failed");
+      }),
+    ).rejects.toThrow("the work failed");
+    expect(released).toEqual([true]);
   });
 });
 

@@ -188,17 +188,20 @@ jobs:
           test "$(as_main 'SELECT role FROM people WHERE id = 9')" = handler
           test "$(as_main "SELECT $before_columns FROM claims ORDER BY id" | sha256sum)" = "$before"
           test "$(as_main 'SELECT count(*) FROM claims WHERE filed_by IS NOT NULL')" = 0
+          # Nobody owns a claim from before the owners, and nothing was guessed into their history.
+          test "$(as_main 'SELECT count(*) FROM claims WHERE owner_id IS NOT NULL')" = 0
+          test "$(as_main 'SELECT count(*) FROM claim_assignments')" = 0
           docker run --rm -i --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
             --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day_upgrade rainy-day-api:check node --input-type=module - <<'EOF'
           import pg from "pg";
           import { answerClaim, answerClaimList, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
-          import { poolSettings } from "/app/dist/database.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
-          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query, createTransaction(pool)) };
           const failures = [];
           const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
           try {
@@ -208,6 +211,8 @@ jobs:
             ensure(list.status === 200 && list.body.data.map((claim) => claim.id).join() === "4,3", "a new person of the second company sees its claims");
             ensure(list.body.data.every((claim) => claim.filedBy === null && claim.decidedBy === null), "older claims name no filer");
             ensure((await answerClaim("taylor@example.com", "2", "2", parts)).status === 404, "a new person cannot see a claim of the other company");
+            const unowned = (claim) => claim.owner === null && claim.ownerId === null && claim.assignedBy === null && claim.assignedOn === null;
+            ensure(unowned(decided.body) && list.body.data.every(unowned), "older claims are unassigned and were never assigned");
           } finally {
             await pool.end();
           }
@@ -218,16 +223,24 @@ jobs:
           EOF
           id=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel) SELECT tenant_id, id, 'open', 'Made-up claim filed the old way', 100, current_date, 'web' FROM policies WHERE tenant_id = 1 RETURNING id")
           test "$(as_main "SELECT coalesce(filed_by::text, 'none') FROM claims WHERE id = $id")" = none
+          test "$(as_main "SELECT coalesce(owner_id::text, 'none') FROM claims WHERE id = $id")" = none
 
           # 5. Gone again.
           rm -rf "$older"
           as_main 'DROP DATABASE rainy_day_upgrade' rainy_day
       - name: Fill the database twice with the same data
+        id: fill
         run: |
+          # Kept in a file, so a later step compares the database with the same seed in the same way.
+          cat > "$RUNNER_TEMP/seeded-rows.sh" <<'EOF'
           query() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "$1"; }
-          rows() { for table in tenants people policies claims; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          rows() { for table in tenants people policies claims claim_assignments; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
           docker exec api node dist/seed.js
           first=$(rows)
+          echo "seeded=$first" >> "$GITHUB_OUTPUT"
           docker exec api node dist/seed.js
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
@@ -249,6 +262,48 @@ jobs:
           taken=$(claim_by 1)
           test "$(query "SELECT filed_by FROM claims WHERE id = $taken")" = 1
           query "DELETE FROM claims WHERE id = $taken"
+          test "$(rows)" = "$first"
+
+          # Every owned claim is owned by a handler or adjuster of its own company, with one change of owner: from nobody,
+          # to that owner, by a manager of the same company. Both first companies keep open claims nobody owns, and no
+          # decided one; the others have no owners and no history.
+          test "$(query "SELECT count(*) FROM claims LEFT JOIN people ON people.tenant_id = claims.tenant_id AND people.id = claims.owner_id AND people.role IN ('handler', 'adjuster') WHERE claims.owner_id IS NOT NULL AND people.id IS NULL")" = 0
+          test "$(query "SELECT count(*) FROM claims WHERE owner_id IS NOT NULL AND (SELECT count(*) FROM claim_assignments AS changes JOIN people AS assigners ON assigners.tenant_id = changes.tenant_id AND assigners.id = changes.assigned_by AND assigners.role = 'manager' WHERE changes.tenant_id = claims.tenant_id AND changes.claim_id = claims.id AND changes.owner_id = claims.owner_id AND changes.previous_owner_id IS NULL) <> 1")" = 0
+          test "$(query 'SELECT count(*) FROM claim_assignments')" = "$(query 'SELECT count(*) FROM claims WHERE owner_id IS NOT NULL')"
+          test "$(query "SELECT string_agg(tenant_id::text, ',' ORDER BY tenant_id) FROM (SELECT DISTINCT tenant_id FROM claims WHERE owner_id IS NULL AND status = 'open' AND tenant_id IN (1, 2)) AS queued")" = '1,2'
+          test "$(query "SELECT count(*) FROM claims WHERE owner_id IS NULL AND status <> 'open' AND tenant_id IN (1, 2)")" = 0
+          test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND owner_id IS NOT NULL')" = 0
+          test "$(query 'SELECT count(*) FROM claim_assignments WHERE tenant_id NOT IN (1, 2)')" = 0
+
+          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused with this error code on this constraint.
+          refuses() {
+            local answer
+            if answer=$(as_main_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+            printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $3\$"
+          }
+          # The database refuses an owner of another company, and takes one of the same.
+          owned=$(query 'SELECT min(id) FROM claims WHERE tenant_id = 1')
+          refuses "UPDATE claims SET owner_id = (SELECT min(id) FROM people WHERE tenant_id = 2) WHERE id = $owned" 23503 claims_owner
+          before_owner=$(query "SELECT coalesce(owner_id::text, 'none') FROM claims WHERE id = $owned")
+          as_main_verbose "UPDATE claims SET owner_id = 4 WHERE id = $owned" > /dev/null
+          test "$(query "SELECT owner_id FROM claims WHERE id = $owned")" = 4
+          as_main_verbose "UPDATE claims SET owner_id = NULLIF('$before_owner', 'none')::int WHERE id = $owned" > /dev/null
+          # A change of owner is always a real change, and each of its four people and its claim must be of its own company.
+          temporary=$(as_main_verbose "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the history', 100, current_date FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id")
+          other_claim=$(query 'SELECT min(id) FROM claims WHERE tenant_id = 2')
+          change_row() { echo "INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) VALUES (1, $1, $2, $3, $4)"; }
+          refuses "$(change_row "$temporary" 3 3 1)" 23514 claim_assignments_change
+          refuses "$(change_row "$other_claim" 3 4 1)" 23503 claim_assignments_claim
+          refuses "$(change_row "$temporary" 6 4 1)" 23503 claim_assignments_previous_owner
+          refuses "$(change_row "$temporary" 3 6 1)" 23503 claim_assignments_owner
+          refuses "$(change_row "$temporary" 3 4 2)" 23503 claim_assignments_assigned_by
+          as_main_verbose "$(change_row "$temporary" 3 4 1)" > /dev/null
+          test "$(query "SELECT count(*) FROM claim_assignments WHERE claim_id = $temporary")" = 1
+          # Deleted the way an older seed does, as the API's user, without naming the history, which goes with its claim.
+          docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -qtAc "DELETE FROM claims WHERE id = $temporary"
+          test "$(query "SELECT count(*) FROM claim_assignments WHERE claim_id = $temporary")" = 0
           test "$(rows)" = "$first"
           # The public overview counts policies only, and shows no claims.
           docker exec api node -e '
@@ -332,14 +387,14 @@ jobs:
           import pg from "pg";
           import { answerClaim, answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
-          import { poolSettings } from "/app/dist/database.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { filersOf, makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
           import { createOverview } from "/app/dist/overview.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
-          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query, createTransaction(pool)) };
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
           const failures = [];
@@ -414,7 +469,7 @@ jobs:
           import sharp from "sharp";
           import { createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
-          import { poolSettings } from "/app/dist/database.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
           import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
@@ -423,7 +478,7 @@ jobs:
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
           const choice = chooseFileStore(process.env);
-          const parts = { find: createOrganisationLookup(query), claims: createClaimStore(query), documents: createDocumentStore(query), files: fileStoreFor(choice), gate: createUploadGate() };
+          const parts = { find: createOrganisationLookup(query), claims: createClaimStore(query, createTransaction(pool)), documents: createDocumentStore(query), files: fileStoreFor(choice), gate: createUploadGate() };
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
           const failures = [];
@@ -480,13 +535,14 @@ jobs:
           import pg from "pg";
           import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
-          import { poolSettings } from "/app/dist/database.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { filersOf, makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
-          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query, createTransaction(pool)) };
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
           const failures = [];
@@ -507,6 +563,8 @@ jobs:
             const approved = await answerDecision(riley.email, own, String(first.id), "approved", { note }, parts);
             ensure(approved.status === 200 && approved.body.status === "approved" && approved.body.decidedOn === today, "an open claim is approved today");
             ensure(approved.body.decidedBy === riley.name && approved.body.decisionNote === note, "the answer names who decided and the note");
+            const afterDecision = await answerClaim(riley.email, own, String(first.id), parts);
+            ensure(["owner", "ownerId", "assignedBy", "assignedOn"].every((field) => approved.body[field] === afterDecision.body[field]), "a decision answers the owner as a fresh read gives it");
             const { rows } = await query("SELECT tenant_id, decided_by FROM claims WHERE id = $1", [first.id]);
             ensure(rows[0]?.tenant_id === riley.tenantId && rows[0]?.decided_by === riley.id, "the row names the person who decided");
             const again = await answerDecision(riley.email, own, String(first.id), "rejected", {}, parts);
@@ -545,6 +603,35 @@ jobs:
               const { rows: stored } = await query("SELECT status FROM claims WHERE id = $1", [claim.id]);
               ensure(statuses.join() === "200,409" && stored[0]?.status === winner?.body.status, `of two decisions at once on claim ${claim.id}, only one wins`);
             }
+
+            // A decision that waits for a change of owner held open on another connection answers the owner and the
+            // history as they are once that change is kept, not as they were when the decision began.
+            const target = rest[6];
+            const casey = people.find((person) => person.email === "casey@example.com");
+            const before = await answerClaim(riley.email, own, String(target.id), parts);
+            const newOwner = before.body.ownerId === casey.id ? taylor : casey;
+            const held = await pool.connect();
+            try {
+              await held.query("BEGIN");
+              const heldStore = createClaimStore((sql, values) => held.query(sql, values), createTransaction(pool));
+              const changed = await heldStore.assign(riley.tenantId, target.id, { ownerId: newOwner.id, currentOwnerId: before.body.ownerId }, riley.email, rolesWith("claims.own"));
+              ensure(changed?.ownerId === newOwner.id, "the owner change is made, not yet kept");
+              const deciding = answerDecision(riley.email, own, String(target.id), "approved", {}, parts);
+              let waiting = false;
+              for (let tries = 0; tries < 20 && !waiting; tries += 1) {
+                const { rows: locked } = await query("SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%WITH decided AS%'");
+                waiting = locked[0].waiting > 0;
+                if (!waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+              ensure(waiting, "the decision waits for the owner change held open");
+              await held.query("COMMIT");
+              const answer = await deciding;
+              ensure(answer.status === 200 && answer.body.status === "approved", "the decision that waited goes through");
+              ensure(answer.body.ownerId === newOwner.id && answer.body.owner === newOwner.name, "the decision answers the owner kept meanwhile");
+              ensure(answer.body.assignedBy === riley.name && answer.body.assignedOn === today, "the decision answers the history with the change kept meanwhile");
+            } finally {
+              held.release();
+            }
           } finally {
             await pool.end();
           }
@@ -564,7 +651,7 @@ jobs:
           import pg from "pg";
           import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
-          import { poolSettings } from "/app/dist/database.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
           import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
@@ -574,7 +661,7 @@ jobs:
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
           const find = createOrganisationLookup(query);
-          const store = createClaimStore(query);
+          const store = createClaimStore(query, createTransaction(pool));
           const parts = { find, store };
           const documentParts = { find, claims: store, documents: createDocumentStore(query), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const loadOverview = createOrganisationOverview(query);
@@ -695,6 +782,154 @@ jobs:
           # A new seed removes the decisions with the claims, before the people they name.
           docker exec api node dist/seed.js
           test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM claims WHERE decided_by IS NOT NULL')" = 0
+      - name: Take and assign claims, where of two changes at once only one wins, then fill the database again
+        run: |
+          # The owner functions of the built API, as the API's own user, against the database the seed filled.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { answerAssignment, answerOwnerList, answerTaking } from "/app/dist/assignments.js";
+          import { answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const store = createClaimStore(query, createTransaction(pool));
+          const parts = { find: createOrganisationLookup(query), store };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const ownerOf = async (id) => (await query("SELECT owner_id FROM claims WHERE id = $1", [id])).rows[0]?.owner_id ?? null;
+          const changesOf = async (id) =>
+            (await query("SELECT previous_owner_id AS previous, owner_id AS owner, assigned_by AS by FROM claim_assignments WHERE claim_id = $1 ORDER BY assigned_at, id", [id])).rows;
+          const allChanges = async () => Number((await query("SELECT count(*) AS n FROM claim_assignments")).rows[0].n);
+          const snapshot = async () => JSON.stringify((await query("SELECT id, owner_id FROM claims ORDER BY id")).rows) + (await allChanges());
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, taylor, riley } = person;
+            const today = new Date().toISOString().slice(0, 10);
+
+            // 1. Jordan's list of possible owners is Avery and Morgan.
+            const listed = await answerOwnerList(jordan.email, "1", parts);
+            ensure(
+              listed.status === 200 && JSON.stringify(listed.body.data) === JSON.stringify([{ id: avery.id, name: avery.name, role: "handler" }, { id: morgan.id, name: morgan.name, role: "adjuster" }]),
+              "the possible owners of the first company are its handler and adjuster",
+            );
+
+            // 1a. Four fresh claims, filed by Avery, nobody owns, so the races never depend on the seed.
+            const policies = makePolicies(tenants[0], size).policies;
+            const fresh = [];
+            for (const [index, policy] of policies.slice(10, 14).entries()) {
+              const filed = await answerFiling(avery.email, "1", { policyNumber: policy.policyNumber, description: `Made-up claim to own number ${index + 1}`, amountCents: 2_500 }, parts);
+              ensure(filed.status === 201 && filed.body.ownerId === null && filed.body.assignedBy === null, "a filed claim starts unassigned");
+              fresh.push(filed.body.id);
+            }
+            for (const id of fresh) ensure((await ownerOf(id)) === null && (await changesOf(id)).length === 0, `fresh claim ${id} is unassigned with no history`);
+            const [first, ...others] = fresh;
+
+            // 2. Avery takes the first.
+            const taken = await answerTaking(avery.email, "1", String(first), undefined, parts);
+            ensure(taken.status === 200 && taken.body.owner === avery.name && taken.body.ownerId === avery.id, "avery takes the claim");
+            ensure(taken.body.assignedBy === avery.name && taken.body.assignedOn === today, "the answer names avery as who changed it, today");
+            ensure(JSON.stringify(await changesOf(first)) === JSON.stringify([{ previous: null, owner: avery.id, by: avery.id }]), "one change is recorded for the take");
+
+            // 3. Morgan cannot take it any more.
+            const late = await answerTaking(morgan.email, "1", String(first), {}, parts);
+            ensure(late.status === 409 && codeOf(late) === "owner_changed", "a claim someone owns cannot be taken");
+            ensure((await ownerOf(first)) === avery.id && (await changesOf(first)).length === 1, "the claim stays avery's with one change");
+
+            // 4. Two takes at once on each of the other claims: exactly one wins every time.
+            for (const id of others) {
+              const answers = await Promise.all([avery, morgan].map((item) => answerTaking(item.email, "1", String(id), {}, parts)));
+              const statuses = answers.map((answer) => answer.status).sort();
+              const winner = answers.find((answer) => answer.status === 200);
+              ensure(statuses.join() === "200,409" && (await ownerOf(id)) === winner?.body.ownerId, `of two takes at once on claim ${id}, only one wins`);
+              ensure((await changesOf(id)).length === 1, `one change is recorded for claim ${id}`);
+            }
+
+            // 5. Jordan gives Avery's claim to Morgan, then cannot do it again from the stale page.
+            const moved = await answerAssignment(jordan.email, "1", String(first), { ownerId: morgan.id, currentOwnerId: avery.id }, parts);
+            ensure(moved.status === 200 && moved.body.owner === morgan.name && moved.body.assignedBy === jordan.name, "jordan reassigns the claim to morgan");
+            ensure(JSON.stringify((await changesOf(first)).at(-1)) === JSON.stringify({ previous: avery.id, owner: morgan.id, by: jordan.id }), "the reassignment is recorded");
+            const stale = await answerAssignment(jordan.email, "1", String(first), { ownerId: morgan.id, currentOwnerId: avery.id }, parts);
+            ensure(stale.status === 409 && codeOf(stale) === "owner_changed" && (await changesOf(first)).length === 2, "a reassignment from a stale page is refused");
+
+            // 6. Nobody but a handler or adjuster of the company can own it.
+            for (const item of [quinn, jordan, taylor]) {
+              const wrong = await answerAssignment(jordan.email, "1", String(first), { ownerId: item.id, currentOwnerId: morgan.id }, parts);
+              ensure(wrong.status === 422 && codeOf(wrong) === "unknown_owner", `${item.email} cannot be made the owner`);
+            }
+            ensure((await ownerOf(first)) === morgan.id && (await changesOf(first)).length === 2, "the refused owners changed nothing");
+
+            // 7. Jordan unassigns it.
+            const freed = await answerAssignment(jordan.email, "1", String(first), { ownerId: null, currentOwnerId: morgan.id }, parts);
+            ensure(freed.status === 200 && freed.body.owner === null && freed.body.ownerId === null && freed.body.assignedBy === jordan.name, "jordan unassigns the claim");
+            ensure(JSON.stringify((await changesOf(first)).at(-1)) === JSON.stringify({ previous: morgan.id, owner: null, by: jordan.id }), "the unassignment is recorded");
+
+            // 8. Roles.
+            const before = await snapshot();
+            const notPermitted = (answer) => answer.status === 403 && codeOf(answer) === "not_permitted";
+            for (const item of [avery, quinn]) {
+              ensure(notPermitted(await answerAssignment(item.email, "1", String(first), { ownerId: avery.id, currentOwnerId: null }, parts)), `${item.email} cannot assign`);
+              ensure(notPermitted(await answerOwnerList(item.email, "1", parts)), `${item.email} cannot list the owners`);
+            }
+            for (const item of [jordan, quinn]) ensure(notPermitted(await answerTaking(item.email, "1", String(first), {}, parts)), `${item.email} cannot take`);
+
+            // 9. The other company, with roles that pass the role check, so the organisation or the claim answers.
+            const notFound = (answer) => answer.status === 404 && codeOf(answer) === "not_found";
+            ensure(notFound(await answerTaking(taylor.email, "1", String(first), {}, parts)), "taylor cannot take in the first company");
+            ensure(notFound(await answerAssignment(riley.email, "1", String(first), { ownerId: avery.id, currentOwnerId: null }, parts)), "riley cannot assign in the first company");
+            ensure(notFound(await answerOwnerList(riley.email, "1", parts)), "riley cannot list the first company's owners");
+            ensure(notFound(await answerTaking(taylor.email, "2", String(first), {}, parts)), "taylor cannot take a claim of the first company under the second");
+            ensure(notFound(await answerAssignment(riley.email, "2", String(first), { ownerId: taylor.id, currentOwnerId: null }, parts)), "riley cannot assign a claim of the first company under the second");
+
+            // 10. The statements themselves refuse.
+            ensure((await store.assign(1, first, { ownerId: quinn.id, currentOwnerId: null }, jordan.email, ["handler", "adjuster"])) === undefined, "the statement refuses an admin as owner");
+            ensure((await store.take(1, first, taylor.email, ["handler", "adjuster"])) === undefined, "the statement refuses a taker of another company");
+            ensure((await snapshot()) === before, "nothing was changed by refused requests");
+
+            // 11. The filters.
+            const walk = async (email, filter) => {
+              const ids = [];
+              let cursor;
+              for (let page = 0; page < 50; page += 1) {
+                const answer = await answerClaimList(email, "1", { ...filter, limit: "9", ...(cursor ? { cursor } : {}) }, parts);
+                ensure(answer.status === 200 && answer.body.owner === (filter.owner ?? null), "the list echoes the owner filter");
+                ids.push(...answer.body.data.map((claim) => claim.id));
+                cursor = answer.body.nextCursor;
+                if (cursor === null) break;
+              }
+              return ids;
+            };
+            const expected = async (where, values) =>
+              (await query(`SELECT id FROM claims WHERE tenant_id = 1 AND ${where} ORDER BY reported_on DESC, id DESC`, values)).rows.map((row) => row.id);
+            ensure(JSON.stringify(await walk(avery.email, { owner: "mine" })) === JSON.stringify(await expected("owner_id = $1", [avery.id])), "avery's mine holds exactly avery's claims");
+            ensure(JSON.stringify(await walk(avery.email, { owner: "unassigned" })) === JSON.stringify(await expected("owner_id IS NULL")), "unassigned holds exactly the claims nobody owns");
+            ensure(
+              JSON.stringify(await walk(avery.email, { owner: "mine", status: "approved" })) === JSON.stringify(await expected("owner_id = $1 AND status = 'approved'", [avery.id])),
+              "both filters together give their intersection",
+            );
+            const mine = await answerClaimList(avery.email, "1", { owner: "mine", limit: "1" }, parts);
+            const crossed = await answerClaimList(avery.email, "1", { owner: "unassigned", cursor: mine.body.nextCursor }, parts);
+            ensure(crossed.status === 400 && crossed.body.error.field === "cursor", "a cursor of mine is refused under unassigned");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # 12. A new seed leaves nothing of the above.
+          docker exec api node dist/seed.js
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
       - name: The user of the API cannot change tables
         run: |
           as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }

@@ -5,7 +5,7 @@ import { createAttemptLimiter } from "./auth/attempts.js";
 import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
-import type { Claim, ClaimStore } from "./claims.js";
+import type { Assignment, Claim, ClaimStore, Owner } from "./claims.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
 const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
@@ -34,20 +34,42 @@ const CLAIM: Claim = {
   decisionNote: null,
   filedBy: "Avery Made-up",
   filedById: 3,
+  owner: null,
+  ownerId: null,
+  assignedBy: null,
+  assignedOn: null,
 };
 
-/** Claim 6 of organisation 1, approved by Jordan. */
-const DECIDED: Claim = { ...CLAIM, id: 6, status: "approved", decidedOn: "2026-07-20", decidedBy: "Jordan Made-up", decisionNote: "The made-up vet bill checks out." };
+/** Claim 6 of organisation 1, approved by Jordan, and owned by Morgan since Jordan gave it to Morgan. */
+const DECIDED: Claim = {
+  ...CLAIM,
+  id: 6,
+  status: "approved",
+  decidedOn: "2026-07-20",
+  decidedBy: "Jordan Made-up",
+  decisionNote: "The made-up vet bill checks out.",
+  owner: "Morgan Made-up",
+  ownerId: 4,
+  assignedBy: "Jordan Made-up",
+  assignedOn: "2026-07-21",
+};
+
+/** The people of organisation 1 who may own claims. */
+const OWNERS: Owner[] = [
+  { id: 3, name: "Avery Made-up", role: "handler" },
+  { id: 4, name: "Morgan Made-up", role: "adjuster" },
+];
 
 /** Claim 7 of organisation 1, open, filed by Jordan. */
 const JORDANS: Claim = { ...CLAIM, id: 7, filedBy: "Jordan Made-up", filedById: 1 };
 
 /** The names of the people the fake store knows, by email. */
-const NAMES: Record<string, string> = { "jordan@example.com": "Jordan Made-up", "riley@example.com": "Riley Made-up" };
+const NAMES: Record<string, string> = { "jordan@example.com": "Jordan Made-up", "riley@example.com": "Riley Made-up", "avery@example.com": "Avery Made-up" };
 
 /**
  * Two open claims and one decided claim in organisation 1, and filing works on its policy only, filed by the given
- * person. Only claim 4 can be decided: claim 7 is Jordan's own, which the statement refuses.
+ * person. Only claim 4 can be decided: claim 7 is Jordan's own, which the statement refuses. Only claim 4 can be taken
+ * or assigned, as nobody owns it; claim 6 is Morgan's.
  */
 function oneClaim(): ClaimStore {
   const claims = [CLAIM, DECIDED, JORDANS];
@@ -60,6 +82,19 @@ function oneClaim(): ClaimStore {
     decide: vi.fn(async (tenant: number, id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }, _email: string, decidedOn: string) =>
       tenant === 1 && id === CLAIM.id ? { ...CLAIM, status, decidedOn, decidedBy: "Jordan Made-up", decisionNote: note } : undefined,
     ),
+    owners: vi.fn(async (tenant: number) => (tenant === 1 ? OWNERS : [])),
+    findOwner: vi.fn(async (tenant: number, id: number) => (tenant === 1 ? OWNERS.find((owner) => owner.id === id) : undefined)),
+    take: vi.fn(async (tenant: number, id: number, email: string) => {
+      const personId = MEMBERS[email]?.personId;
+      if (tenant !== 1 || id !== CLAIM.id || personId === undefined) return undefined;
+      return { ...CLAIM, owner: NAMES[email] ?? null, ownerId: personId, assignedBy: NAMES[email] ?? null, assignedOn: "2026-12-20" };
+    }),
+    assign: vi.fn(async (tenant: number, id: number, { ownerId, currentOwnerId }: Assignment, email: string) => {
+      if (tenant !== 1 || id !== CLAIM.id || currentOwnerId !== null) return undefined;
+      if (ownerId !== null && !OWNERS.some((owner) => owner.id === ownerId)) return undefined;
+      const owner = OWNERS.find((item) => item.id === ownerId);
+      return { ...CLAIM, owner: owner?.name ?? null, ownerId, assignedBy: NAMES[email] ?? null, assignedOn: "2026-12-20" };
+    }),
   };
 }
 
@@ -86,6 +121,7 @@ async function signIn(app: ReturnType<typeof appWith>, email = "jordan@example.c
 }
 
 const LIST = "/api/v1/organisations/1/claims";
+const OWNER_LIST = "/api/v1/organisations/1/claim-owners";
 const NEW = { policyNumber: "RD-00000004", description: "The cat slipped on wet tiles", amountCents: 9_900 };
 
 /** Every /api/v1 error is one object with a code and a message, and a field only where it says which input. */
@@ -113,7 +149,7 @@ describe("the claim routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app);
     const res = await request(app).get(LIST).set("Cookie", cookie);
-    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null }]);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null, owner: null }]);
   });
 
   it("names who decided a claim and their note, in the list and the detail", async () => {
@@ -329,7 +365,7 @@ describe("the claim routes", () => {
 
   it("answers 503 when the database is out", async () => {
     const fail = () => Promise.reject(new Error("made up"));
-    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail };
+    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail, owners: fail, findOwner: fail, take: fail, assign: fail };
     const app = appWith(out);
     const { cookie, csrf } = await signIn(app);
     for (const res of [
@@ -337,6 +373,8 @@ describe("the claim routes", () => {
       await request(app).get(`${LIST}/4`).set("Cookie", cookie),
       await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(NEW),
       await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
+      await request(app).get(OWNER_LIST).set("Cookie", cookie),
+      await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 3, currentOwnerId: null }),
     ]) {
       expect(res.status).toBe(503);
       expectErrorShape(res.body, "unavailable");
@@ -401,6 +439,106 @@ describe("the roles on the claim routes", () => {
       expectErrorShape(res.body, "bad_request");
     }
     for (const method of [claims.list, claims.find, claims.file, claims.decide]) expect(method).not.toHaveBeenCalled();
+  });
+});
+
+describe("the owner routes", () => {
+  it("lists who may own claims for a manager, without emails, never kept", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app);
+    const res = await request(app).get(OWNER_LIST).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: OWNERS }]);
+  });
+
+  it("lets a handler take a claim nobody owns, as the signed-in person, never kept", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(`${LIST}/4/take`).set("Cookie", cookie).set("X-CSRF-Token", csrf);
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toMatchObject({ id: 4, owner: "Avery Made-up", ownerId: 3, assignedBy: "Avery Made-up" });
+    expect(claims.take).toHaveBeenCalledWith(1, 4, "avery@example.com", ["handler", "adjuster"]);
+  });
+
+  it("lets a manager assign and unassign a claim", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 4, currentOwnerId: null });
+    expect([res.status, res.body.owner, res.body.ownerId, res.body.assignedBy]).toEqual([200, "Morgan Made-up", 4, "Jordan Made-up"]);
+    expect(claims.assign).toHaveBeenCalledWith(1, 4, { ownerId: 4, currentOwnerId: null }, "jordan@example.com", ["handler", "adjuster"]);
+  });
+
+  it.each([
+    ["take", undefined],
+    ["assign", { ownerId: 3, currentOwnerId: null }],
+  ])("refuses to %s without the CSRF token, and changes nothing", async (action, body) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie } = await signIn(app, action === "take" ? "avery@example.com" : "jordan@example.com");
+    const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).send(body);
+    expect(res.status).toBe(403);
+    expectErrorShape(res.body, "csrf_failed");
+    expect(claims.take).not.toHaveBeenCalled();
+    expect(claims.assign).not.toHaveBeenCalled();
+  });
+
+  it.each(["take", "assign"])("answers broken JSON at %s with 400, and changes nothing", async (action) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, action === "take" ? "avery@example.com" : "jordan@example.com");
+    const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", "application/json").send('{"ownerId": made-up');
+    expect(res.status).toBe(400);
+    expectErrorShape(res.body, "bad_request");
+    expect(claims.take).not.toHaveBeenCalled();
+    expect(claims.assign).not.toHaveBeenCalled();
+  });
+
+  it.each(["take", "assign"])("answers a form at %s with 415, and changes nothing", async (action) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, action === "take" ? "avery@example.com" : "jordan@example.com");
+    const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("ownerId=3&currentOwnerId=");
+    expect(res.status).toBe(415);
+    expectErrorShape(res.body, "unsupported_body");
+    expect(claims.take).not.toHaveBeenCalled();
+    expect(claims.assign).not.toHaveBeenCalled();
+  });
+
+  it("refuses an owner named by a field it does not know with 400, and assigns nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 3, currentOwnerId: null, ownerEmail: "riley@example.com" });
+    expect(res.status).toBe(400);
+    expectErrorShape(res.body, "bad_request");
+    expect(claims.assign).not.toHaveBeenCalled();
+  });
+
+  it("answers a take of a claim someone owns with 409 owner_changed, in exactly the error shape", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(`${LIST}/6/take`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+    expect([res.status, res.body]).toEqual([409, { error: { code: "owner_changed", message: "Someone changed the owner of this claim. Reload it to see who owns it now." } }]);
+  });
+
+  it("answers an assignment to someone who cannot own claims with 422 unknown_owner, naming the owner", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 5, currentOwnerId: null });
+    expect([res.status, res.body]).toEqual([422, { error: { code: "unknown_owner", message: "Choose a claims handler or adjuster of your organisation.", field: "ownerId" } }]);
+  });
+
+  it("answers 404 at every owner route of another organisation", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app, "riley@example.com");
+    for (const res of [
+      await request(app).get(OWNER_LIST).set("Cookie", cookie),
+      await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 3, currentOwnerId: null }),
+    ]) {
+      expect(res.status).toBe(404);
+      expectErrorShape(res.body, "not_found");
+    }
   });
 });
 
