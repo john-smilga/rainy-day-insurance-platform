@@ -5,9 +5,27 @@ import { api } from "./api";
  * preview, or Cognito is out. No sign-in is offered then.
  */
 export type Session =
-  | { kind: "signed-in"; name: string; email?: string; organisation?: SessionOrganisation }
+  | {
+      kind: "signed-in";
+      name: string;
+      email?: string;
+      organisation?: SessionOrganisation;
+      /** The person's role in their organisation, null without one. Missing with an older API, which has no roles. */
+      role?: Role | null;
+      /** What the person may do, as the API says. Missing with an older API, which lets everyone do everything. */
+      permissions?: readonly Permission[];
+      /** The person's id, to tell their own claims. Missing with an older API. */
+      personId?: number | null;
+    }
   | { kind: "signed-out" }
   | { kind: "unavailable" };
+
+/** The names of the roles and permissions. The API alone decides which role may do what. */
+export const ROLES = ["handler", "adjuster", "manager", "admin"] as const;
+export type Role = (typeof ROLES)[number];
+
+export const PERMISSIONS = ["claims.view", "claims.file", "documents.upload", "claims.decide"] as const;
+export type Permission = (typeof PERMISSIONS)[number];
 
 export type Organisation = { id: number; name: string };
 
@@ -41,6 +59,23 @@ function organisationOf(body: unknown): SessionOrganisation | undefined {
   return typeof id === "number" && Number.isInteger(id) && id > 0 && typeof name === "string" ? { id, name } : "unavailable";
 }
 
+const isRole = (value: unknown): value is Role => ROLES.some((role) => role === value);
+const isPermission = (value: unknown): value is Permission => PERMISSIONS.some((permission) => permission === value);
+
+/** The role, permissions and person id of the answer, each only when the API sent it. */
+function accessOf(body: unknown): { role?: Role | null; permissions?: readonly Permission[]; personId?: number | null } {
+  if (typeof body !== "object" || body === null) return {};
+  const access: { role?: Role | null; permissions?: readonly Permission[]; personId?: number | null } = {};
+  if ("role" in body) access.role = isRole(body.role) ? body.role : null;
+  // A newer API may name permissions this app does not know; they are left out.
+  if ("permissions" in body) access.permissions = Array.isArray(body.permissions) ? body.permissions.filter(isPermission) : [];
+  if ("personId" in body) {
+    const { personId } = body;
+    access.personId = typeof personId === "number" && Number.isInteger(personId) && personId > 0 ? personId : null;
+  }
+  return access;
+}
+
 /** Asks the API who is signed in. The tokens stay in cookies that this code cannot read. */
 export async function loadSession(signal: AbortSignal): Promise<Session> {
   try {
@@ -52,7 +87,13 @@ export async function loadSession(signal: AbortSignal): Promise<Session> {
     if (name === undefined) return UNAVAILABLE;
     const organisation = organisationOf(body);
     const email = emailOf(body);
-    return { kind: "signed-in", name, ...(email === undefined ? {} : { email }), ...(organisation === undefined ? {} : { organisation }) };
+    return {
+      kind: "signed-in",
+      name,
+      ...(email === undefined ? {} : { email }),
+      ...(organisation === undefined ? {} : { organisation }),
+      ...accessOf(body),
+    };
   } catch {
     return UNAVAILABLE;
   }

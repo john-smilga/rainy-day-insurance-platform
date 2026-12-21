@@ -334,6 +334,16 @@ describe("a decision on a claim", () => {
     ["the session ended", async () => new Response(null, { status: 401 }), { kind: "signed-out" }],
     ["a note that is too long", async () => Response.json(errorOf("bad_request", "Keep the note short.", "note"), { status: 400 }), { kind: "refused", message: "Keep the note short." }],
     ["a missing token", async () => Response.json(errorOf("csrf_failed", "No token."), { status: 403 }), { kind: "refused", message: "No token." }],
+    [
+      "the role may not decide",
+      async () => Response.json(errorOf("not_permitted", "Your role does not allow this."), { status: 403 }),
+      { kind: "not-permitted", message: "Your role does not allow this." },
+    ],
+    [
+      "the person filed the claim",
+      async () => Response.json(errorOf("own_claim", "You filed this claim, so someone else must decide it."), { status: 403 }),
+      { kind: "not-permitted", message: "You filed this claim, so someone else must decide it." },
+    ],
     ["a body that is not JSON", async () => Response.json(errorOf("unsupported_body", "Send the body as JSON."), { status: 415 }), { kind: "refused", message: "Send the body as JSON." }],
     ["the database is out", async () => Response.json(errorOf("unavailable", "Not now."), { status: 503 }), { kind: "unconfirmed" }],
     ["a gateway gives up waiting", async () => new Response("<html>made up</html>", { status: 504 }), { kind: "unconfirmed" }],
@@ -356,6 +366,14 @@ describe("a claim from the API", () => {
     expect(isClaim({ ...claimOf(7), decidedBy: "Riley Made-up", decisionNote: "Checks out." })).toBe(true);
     expect(isClaim({ ...claimOf(7), decidedBy: 4 })).toBe(false);
     expect(isClaim({ ...claimOf(7), decisionNote: {} })).toBe(false);
+  });
+
+  it("may carry the filer's id, null or missing, but never as text", () => {
+    expect(isClaim({ ...claimOf(7), filedById: 6 })).toBe(true);
+    expect(isClaim({ ...claimOf(7), filedById: null })).toBe(true);
+    expect(isClaim(claimOf(7))).toBe(true);
+    expect(isClaim({ ...claimOf(7), filedById: "6" })).toBe(false);
+    expect(isClaim({ ...claimOf(7), filedById: 1.5 })).toBe(false);
   });
 
   it("may name who filed it, or nobody, or come from an older API without the filer, but never as a number", () => {

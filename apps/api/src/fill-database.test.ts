@@ -54,9 +54,10 @@ test("seeded claims name the person who filed them", async () => {
   };
   await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 });
   expect(claimInserts).toHaveLength(2);
+  // Only people who may file: the admins, Quinn (5) and Drew (8), never do.
   const people = [
-    [1, 3, 4, 5],
-    [2, 6, 7, 8],
+    [1, 3, 4],
+    [2, 6, 7],
   ];
   claimInserts.forEach(({ sql, rows }, index) => {
     expect(sql).toMatch(/INSERT INTO claims \([^)]*filed_by[^)]*\)/);
@@ -64,4 +65,17 @@ test("seeded claims name the person who filed them", async () => {
     expect(Array.isArray(rows)).toBe(true);
     for (const row of rows as { filed_by: unknown }[]) expect(people[index]).toContain(row.filed_by);
   });
+});
+
+test("seeded people carry their roles", async () => {
+  const peopleInserts: { sql: string; rows: unknown }[] = [];
+  const query: Query = async (sql, values) => {
+    if (sql.startsWith("INSERT INTO people")) peopleInserts.push({ sql, rows: JSON.parse(String(values?.[0])) });
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 2, policiesPerTenant: 3 });
+  expect(peopleInserts).toHaveLength(1);
+  expect(peopleInserts[0]?.sql).toMatch(/INSERT INTO people \([^)]*role[^)]*\)/);
+  expect(peopleInserts[0]?.sql).toContain("role text");
+  expect((peopleInserts[0]?.rows as { role: unknown }[]).map(({ role }) => role)).toEqual(["manager", "manager", "handler", "adjuster", "admin", "handler", "adjuster", "admin"]);
 });

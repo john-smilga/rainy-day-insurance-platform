@@ -6,11 +6,18 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Claim, ClaimStore } from "./claims.js";
-import type { FindOrganisation } from "./organisations.js";
+import type { FindOrganisation, Membership } from "./organisations.js";
 
-/** Jordan is in organisation 1, Riley in organisation 2. */
-const findOrganisation: FindOrganisation = async (email) =>
-  ({ "jordan@example.com": { id: 1, name: "Umbrella & Sons" }, "riley@example.com": { id: 2, name: "Puddle Mutual" } })[email];
+const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
+
+/** Jordan (manager), Avery (handler) and Quinn (admin) are in organisation 1, Riley (manager) in organisation 2. */
+const MEMBERS: Record<string, Membership> = {
+  "jordan@example.com": { ...UMBRELLA, role: "manager", personId: 1 },
+  "avery@example.com": { ...UMBRELLA, role: "handler", personId: 3 },
+  "quinn@example.com": { ...UMBRELLA, role: "admin", personId: 5 },
+  "riley@example.com": { id: 2, name: "Puddle Mutual", role: "manager", personId: 2 },
+};
+const findOrganisation: FindOrganisation = async (email) => MEMBERS[email];
 
 const CLAIM: Claim = {
   id: 4,
@@ -25,23 +32,30 @@ const CLAIM: Claim = {
   decidedOn: null,
   decidedBy: null,
   decisionNote: null,
-  filedBy: "Jordan Made-up",
+  filedBy: "Avery Made-up",
+  filedById: 3,
 };
 
 /** Claim 6 of organisation 1, approved by Jordan. */
 const DECIDED: Claim = { ...CLAIM, id: 6, status: "approved", decidedOn: "2026-07-20", decidedBy: "Jordan Made-up", decisionNote: "The made-up vet bill checks out." };
 
+/** Claim 7 of organisation 1, open, filed by Jordan. */
+const JORDANS: Claim = { ...CLAIM, id: 7, filedBy: "Jordan Made-up", filedById: 1 };
+
 /** The names of the people the fake store knows, by email. */
 const NAMES: Record<string, string> = { "jordan@example.com": "Jordan Made-up", "riley@example.com": "Riley Made-up" };
 
-/** One open and one decided claim in organisation 1, and filing works on its policy only, filed by the given person. */
+/**
+ * Two open claims and one decided claim in organisation 1, and filing works on its policy only, filed by the given
+ * person. Only claim 4 can be decided: claim 7 is Jordan's own, which the statement refuses.
+ */
 function oneClaim(): ClaimStore {
-  const claims = [CLAIM, DECIDED];
+  const claims = [CLAIM, DECIDED, JORDANS];
   return {
     list: vi.fn(async (tenant: number) => (tenant === 1 ? claims : [])),
     find: vi.fn(async (tenant: number, id: number) => (tenant === 1 ? claims.find((claim) => claim.id === id) : undefined)),
     file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string, email: string) =>
-      tenant === 1 && input.policyNumber === CLAIM.policyNumber ? { ...CLAIM, ...input, id: 501, reportedOn, channel: "web", filedBy: NAMES[email] ?? null } : undefined,
+      tenant === 1 && input.policyNumber === CLAIM.policyNumber ? { ...CLAIM, ...input, id: 501, reportedOn, channel: "web", filedBy: NAMES[email] ?? null, filedById: MEMBERS[email]?.personId ?? null } : undefined,
     ),
     decide: vi.fn(async (tenant: number, id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }, _email: string, decidedOn: string) =>
       tenant === 1 && id === CLAIM.id ? { ...CLAIM, status, decidedOn, decidedBy: "Jordan Made-up", decisionNote: note } : undefined,
@@ -99,7 +113,7 @@ describe("the claim routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app);
     const res = await request(app).get(LIST).set("Cookie", cookie);
-    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED], nextCursor: null }]);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED, JORDANS], nextCursor: null }]);
   });
 
   it("names who decided a claim and their note, in the list and the detail", async () => {
@@ -118,7 +132,8 @@ describe("the claim routes", () => {
     const { cookie } = await signIn(app);
     const list = await request(app).get(LIST).set("Cookie", cookie);
     const detail = await request(app).get(`${LIST}/4`).set("Cookie", cookie);
-    expect([list.body.data[0].filedBy, detail.body.filedBy]).toEqual(["Jordan Made-up", "Jordan Made-up"]);
+    expect([list.body.data[0].filedBy, detail.body.filedBy]).toEqual(["Avery Made-up", "Avery Made-up"]);
+    expect([list.body.data[0].filedById, detail.body.filedById]).toEqual([3, 3]);
   });
 
   it("names the wrong input of a list", async () => {
@@ -326,6 +341,66 @@ describe("the claim routes", () => {
       expect(res.status).toBe(503);
       expectErrorShape(res.body, "unavailable");
     }
+  });
+});
+
+describe("the roles on the claim routes", () => {
+  const exactly = (code: string, message: string) => ({ error: { code, message } });
+
+  it("refuses a filing by an admin with 403 not_permitted, in exactly the error shape, even with a body that is not valid", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "quinn@example.com");
+    for (const body of [NEW, { ...NEW, description: "" }]) {
+      const res = await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(body);
+      expect([res.status, res.body]).toEqual([403, exactly("not_permitted", "Your role does not allow this.")]);
+    }
+    expect(claims.file).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a handler", "avery@example.com"],
+    ["an admin", "quinn@example.com"],
+  ])("refuses a decision by %s with 403 not_permitted, and decides nothing", async (_name, email) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, email);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+    expect([res.status, res.body]).toEqual([403, exactly("not_permitted", "Your role does not allow this.")]);
+    expect(claims.decide).not.toHaveBeenCalled();
+    expect(claims.find).not.toHaveBeenCalled();
+  });
+
+  it("refuses a decision on the person's own claim with 403 own_claim, in exactly the error shape", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/7/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+    expect([res.status, res.body]).toEqual([403, exactly("own_claim", "You filed this claim, so someone else must decide it.")]);
+  });
+
+  it("answers an admin without the CSRF token with 403 csrf_failed, as anyone", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie } = await signIn(app, "quinn@example.com");
+    for (const path of [LIST, `${LIST}/4/approve`]) {
+      const res = await request(app).post(path).set("Cookie", cookie).send(NEW);
+      expect(res.status).toBe(403);
+      expectErrorShape(res.body, "csrf_failed");
+    }
+    expect(claims.file).not.toHaveBeenCalled();
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
+  it("answers an admin's broken JSON with 400 from the body parser, as anyone, and calls no store", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app, "quinn@example.com");
+    for (const path of [LIST, `${LIST}/4/approve`]) {
+      const res = await request(app).post(path).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", "application/json").send('{"note": made-up');
+      expect(res.status).toBe(400);
+      expectErrorShape(res.body, "bad_request");
+    }
+    for (const method of [claims.list, claims.find, claims.file, claims.decide]) expect(method).not.toHaveBeenCalled();
   });
 });
 

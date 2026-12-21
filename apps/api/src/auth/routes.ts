@@ -3,7 +3,8 @@ import type { Request, RequestHandler, Response } from "express";
 import { logError } from "../database.js";
 import { sendError } from "../errors.js";
 import { log } from "../log.js";
-import type { FindOrganisation, Organisation } from "../organisations.js";
+import type { FindOrganisation, Membership } from "../organisations.js";
+import { permissionsOf } from "../roles.js";
 import { type AttemptLimiter, createAttemptLimiter } from "./attempts.js";
 import { createCognitoProvider } from "./cognito.js";
 import { type CookieKind, cookieSetup, REFRESH_SECONDS } from "./cookies.js";
@@ -147,7 +148,7 @@ export function createAuthRoutes({
    * The organisation, null for a person without one, or "unavailable" when the database cannot say. Who is signed in
    * is still answered then.
    */
-  const organisationOf = async (find: FindOrganisation, email: string): Promise<Organisation | null | "unavailable"> => {
+  const organisationOf = async (find: FindOrganisation, email: string): Promise<Membership | null | "unavailable"> => {
     try {
       return (await find(email)) ?? null;
     } catch (error) {
@@ -188,9 +189,11 @@ export function createAuthRoutes({
     me: withPerson(async (_req, res, user) => {
       const person = { name: user.name, email: user.email };
       if (findOrganisation === undefined) return void res.json(person);
-      const organisation = await organisationOf(findOrganisation, user.email);
-      const named = organisation === null || organisation === "unavailable" ? organisation : { id: organisation.id, name: organisation.name };
-      res.json({ ...person, organisation: named });
+      const membership = await organisationOf(findOrganisation, user.email);
+      // The person's permissions come with who is signed in, so the web app never needs to know what each role may do.
+      if (membership === null || membership === "unavailable") return void res.json({ ...person, organisation: membership, role: null, permissions: [], personId: null });
+      const { id, name, role, personId } = membership;
+      res.json({ ...person, organisation: { id, name }, role, permissions: permissionsOf(role), personId });
     }),
 
     refresh: async (req, res) => {

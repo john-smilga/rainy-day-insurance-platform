@@ -1,6 +1,7 @@
 /** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
 
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
+import { can, isRole, type Role } from "./roles.js";
 
 export interface Tenant {
   id: number;
@@ -37,6 +38,8 @@ export interface Person {
   tenantId: number;
   email: string;
   name: string;
+  /** What the person may do in their organisation. */
+  role: Role;
 }
 
 export interface Size {
@@ -120,9 +123,20 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size, filers
   return { policies, claims };
 }
 
-/** The made-up people who sign in, numbered in the order of their file, each where its organisation exists. */
+/**
+ * The made-up people who sign in, numbered in the order of their file, each where its organisation exists. An unknown
+ * role in the file throws, so a typo fails the tests and the seed.
+ */
 export function makePeople(tenants: readonly Tenant[]): Person[] {
   return madeUpPeople
-    .map((person, index) => ({ id: index + 1, tenantId: person.organisationId, email: person.email.toLowerCase(), name: person.name }))
+    .map((person, index) => {
+      if (!isRole(person.role)) throw new Error(`The made-up person ${person.key} has an unknown role.`);
+      return { id: index + 1, tenantId: person.organisationId, email: person.email.toLowerCase(), name: person.name, role: person.role };
+    })
     .filter((person) => tenants.some((tenant) => tenant.id === person.tenantId));
+}
+
+/** The people who may file claims, in id order. */
+export function filersOf(people: readonly Person[]): Person[] {
+  return people.filter((person) => can(person.role, "claims.file")).toSorted((first, second) => first.id - second.id);
 }

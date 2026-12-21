@@ -19,6 +19,8 @@ export interface Claim {
   decisionNote?: string | null;
   /** Who filed it: null for a claim filed before filers were recorded. Missing from an older API. */
   filedBy?: string | null;
+  /** The id of who filed it, to tell the person's own claims. Missing from an older API. */
+  filedById?: number | null;
 }
 
 export interface ClaimPage {
@@ -60,12 +62,14 @@ export function isClaim(value: unknown): value is Claim {
   const decidedOn = fields.get("decidedOn");
   // An older API has no decision or filer fields, so they may be missing, but never of another type.
   const optional = ["decidedBy", "decisionNote", "filedBy"].every((name) => isOptionalText(fields.get(name)));
+  const filedById = fields.get("filedById");
   return (
     Number.isInteger(fields.get("id")) &&
     Number.isInteger(fields.get("amountCents")) &&
     texts.every((name) => typeof fields.get(name) === "string") &&
     (decidedOn === null || typeof decidedOn === "string") &&
-    optional
+    optional &&
+    (filedById === undefined || filedById === null || Number.isInteger(filedById))
   );
 }
 
@@ -297,7 +301,8 @@ export type DecisionAction = "approve" | "reject";
 export const NOTE_LIMIT = 1_000;
 
 /**
- * What a decision came to. "already-decided" is someone who decided first. "not-available" is any 404: the claim was
+ * What a decision came to. "already-decided" is someone who decided first. "not-permitted" is a decision the person may
+ * not make: their role does not allow it, or they filed the claim. "not-available" is any 404: the claim was
  * just loaded, so a 404 is an API without decisions, such as an older one. "unconfirmed" is an answer that never came,
  * or one that is no clear refusal, such as a server error: the decision may have been made.
  */
@@ -305,6 +310,7 @@ export type DecisionResult =
   | { kind: "decided"; claim: Claim }
   | { kind: "already-decided" }
   | { kind: "refused"; message: string }
+  | { kind: "not-permitted"; message: string }
   | { kind: "signed-out" }
   | { kind: "not-available" }
   | { kind: "unconfirmed" };
@@ -336,5 +342,7 @@ export async function decideClaim(organisationId: number, claimId: number, actio
   if (response.status === 409) return { kind: "already-decided" };
   // Only these are clear refusals. Any other answer says nothing about whether the decision was made.
   if (![400, 403, 415].includes(response.status)) return { kind: "unconfirmed" };
-  return { kind: "refused", message: readApiError(body)?.message ?? "The decision was not accepted." };
+  const error = readApiError(body);
+  if (response.status === 403 && error !== undefined && (error.code === "not_permitted" || error.code === "own_claim")) return { kind: "not-permitted", message: error.message };
+  return { kind: "refused", message: error?.message ?? "The decision was not accepted." };
 }

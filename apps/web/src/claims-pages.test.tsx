@@ -22,8 +22,11 @@ import {
   decisionMessage,
   filingAccess,
   goToFiledClaim,
+  CANNOT_FILE,
   HeldContent,
   holdThroughRecheck,
+  NewClaim,
+  OWN_CLAIM,
   readForm,
 } from "./claims-pages";
 import {
@@ -40,6 +43,7 @@ import {
 } from "./claims";
 import { centsFromDollars } from "./money";
 import { pageFor } from "./pages";
+import { allows, isOwnClaim } from "./permissions";
 import type { Session } from "./session";
 
 const CLAIM: Claim = {
@@ -56,6 +60,9 @@ const CLAIM: Claim = {
 };
 
 const PUDDLE = { id: 2, name: "Puddle Mutual" };
+
+/** A person whose role decides, on a claim someone else filed. */
+const DECIDER = { canDecide: true, ownClaim: false };
 
 describe("the page picker", () => {
   it.each([
@@ -274,7 +281,7 @@ describe("an API that names the organisation but has no claims yet", () => {
   it("offers no filing on the list, and no form at /claims/new", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("Cannot GET", { status: 404 })));
     const outcome = await loadClaims(PUDDLE.id, { limit: 1 }, new AbortController().signal);
-    const tools = renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} onStatus={() => undefined} />);
+    const tools = renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} canFile onStatus={() => undefined} />);
     expect(tools).not.toContain("File a claim");
     expect(filingAccess(outcome)).toEqual({ kind: "message", text: "Claims are not available yet." });
   });
@@ -282,7 +289,7 @@ describe("an API that names the organisation but has no claims yet", () => {
   it("offers both once the list has answered", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [], nextCursor: null })));
     const outcome = await loadClaims(PUDDLE.id, { limit: 1 }, new AbortController().signal);
-    expect(renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} onStatus={() => undefined} />)).toContain("File a claim");
+    expect(renderToStaticMarkup(<ClaimListTools status={undefined} view={firstPage(outcome)} canFile onStatus={() => undefined} />)).toContain("File a claim");
     expect(filingAccess(outcome)).toEqual({ kind: "form" });
   });
 
@@ -359,7 +366,7 @@ describe("the key of a latest claim", () => {
 describe("the decision on a claim", () => {
   const OPEN: Claim = { ...CLAIM, status: "open", decidedOn: null, decidedBy: null, decisionNote: null };
   const area = (claim: Claim, result?: DecisionResult, sending?: "approve" | "reject") =>
-    renderToStaticMarkup(<DecisionArea claim={claim} result={result} note="" sending={sending} error={undefined} onNote={() => undefined} onDecide={() => undefined} />);
+    renderToStaticMarkup(<DecisionArea canDecide ownClaim={false} claim={claim} result={result} note="" sending={sending} error={undefined} onNote={() => undefined} onDecide={() => undefined} />);
 
   it("offers a note and both buttons only on an undecided claim", () => {
     for (const status of ["open", "in review"]) {
@@ -383,9 +390,9 @@ describe("the decision on a claim", () => {
   });
 
   it("offers no buttons once someone else decided first, even before their decision has loaded", () => {
-    expect(offersDecision(OPEN, { kind: "already-decided" })).toBe(false);
-    expect(offersDecision(OPEN, { kind: "unconfirmed" })).toBe(true);
-    expect(offersDecision(OPEN, undefined)).toBe(true);
+    expect(offersDecision(OPEN, { kind: "already-decided" }, DECIDER)).toBe(false);
+    expect(offersDecision(OPEN, { kind: "unconfirmed" }, DECIDER)).toBe(true);
+    expect(offersDecision(OPEN, undefined, DECIDER)).toBe(true);
     const html = area(OPEN, { kind: "already-decided" });
     expect([html.includes(ALREADY_DECIDED), html.includes("Approve")]).toEqual([true, false]);
   });
@@ -404,12 +411,12 @@ describe("the decision on a claim", () => {
     ["a decision was not confirmed", { kind: "unconfirmed" }],
     ["a decision was refused", { kind: "refused", message: "Made-up message." }],
   ] as [string, DecisionResult][])("brings the buttons back after %s once a fresh load shows the claim undecided, with the draft note", (_name, result) => {
-    expect(offersDecision(OPEN, result)).toBe(result.kind === "unconfirmed" || result.kind === "refused");
+    expect(offersDecision(OPEN, result, DECIDER)).toBe(result.kind === "unconfirmed" || result.kind === "refused");
     // Attempt at generation 1, then a load that started after it.
     const fresh = resultAfterLoad(result, { ...OPEN }, 1, 1);
     expect(fresh).toBeUndefined();
     const html = renderToStaticMarkup(
-      <DecisionArea claim={OPEN} result={fresh} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+      <DecisionArea canDecide ownClaim={false} claim={OPEN} result={fresh} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
     );
     expect([html.includes("Approve"), html.includes("Made-up draft"), html.includes('role="alert"')]).toEqual([true, true, false]);
   });
@@ -456,9 +463,9 @@ describe("the decision on a claim", () => {
 
   it("offers no form and no message on a claim of an older API, which has no decision fields", () => {
     const { decidedBy: _by, decisionNote: _note, ...older } = OPEN;
-    expect(offersDecision(older, undefined)).toBe(false);
+    expect(offersDecision(older, undefined, DECIDER)).toBe(false);
     expect(area(older)).toBe("");
-    expect(offersDecision({ ...OPEN, decidedBy: null }, undefined)).toBe(true);
+    expect(offersDecision({ ...OPEN, decidedBy: null }, undefined, DECIDER)).toBe(true);
   });
 
   it("still says calmly that decisions are not available after a rollback to an older API once the page was loaded", () => {
@@ -480,7 +487,18 @@ describe("the decision on a claim", () => {
   });
 
   it("draws the decision and the documents as two sections without keys of their own, so they never share one", () => {
-    const props = { organisationId: 2, claim: OPEN, loadedAt: 0, pending: false, onAttempt: () => 1, onDecided: () => undefined, onReload: () => undefined };
+    const props = {
+      organisationId: 2,
+      claim: OPEN,
+      loadedAt: 0,
+      pending: false,
+      canDecide: true,
+      ownClaim: false,
+      canUpload: true,
+      onAttempt: () => 1,
+      onDecided: () => undefined,
+      onReload: () => undefined,
+    };
     const sections = ClaimSections(props);
     const children: unknown = sections.props.children;
     expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null]);
@@ -514,7 +532,7 @@ describe("the decision on a claim", () => {
       const reloaded = afterLoad(shownOpen, key, { kind: "loaded", value: { ...OPEN } }, true);
       expect(reloaded.outcome.kind === "loaded" && sectionsKey(2, reloaded.outcome.value.id)).toBe(sectionsKey(2, OPEN.id));
       const html = renderToStaticMarkup(
-        <DecisionArea claim={OPEN} result={undefined} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+        <DecisionArea canDecide ownClaim={false} claim={OPEN} result={undefined} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
       );
       expect([html.includes("Made-up draft"), html.includes("Approve")]).toEqual([true, true]);
     });
@@ -620,5 +638,100 @@ describe("the decision on a claim", () => {
     expect([older.includes("Decided by"), older.includes("2026-07-09")]).toEqual([false, true]);
     const undecided = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: OPEN }} />);
     expect([undecided.includes("Decided by"), undecided.includes("Not yet")]).toEqual([false, true]);
+  });
+});
+
+describe("what the role allows on the claim pages", () => {
+  const OPEN: Claim = { ...CLAIM, status: "open", decidedOn: null, decidedBy: null, decisionNote: null, filedBy: "Taylor Example", filedById: 6 };
+  const base: Session = { kind: "signed-in", name: "Riley Example", email: "riley@example.com", organisation: PUDDLE };
+  const manager: Session = { ...base, role: "manager", permissions: ["claims.view", "claims.file", "documents.upload", "claims.decide"], personId: 2 };
+  const adjuster: Session = { ...base, name: "Casey Example", email: "casey@example.com", role: "adjuster", permissions: ["claims.view", "claims.file", "documents.upload", "claims.decide"], personId: 7 };
+  const handler: Session = { ...base, name: "Taylor Example", email: "taylor@example.com", role: "handler", permissions: ["claims.view", "claims.file", "documents.upload"], personId: 6 };
+  const admin: Session = { ...base, name: "Drew Example", email: "drew@example.com", role: "admin", permissions: ["claims.view"], personId: 8 };
+  const shown = firstPage({ kind: "loaded", value: { data: [], nextCursor: null } });
+  const tools = (session: Session) =>
+    renderToStaticMarkup(<ClaimListTools status={undefined} view={shown} canFile={allows(session, "claims.file")} onStatus={() => undefined} />);
+  const decision = (session: Session, claim: Claim = OPEN, result?: DecisionResult) =>
+    renderToStaticMarkup(
+      <DecisionArea
+        claim={claim}
+        result={result}
+        canDecide={allows(session, "claims.decide")}
+        ownClaim={isOwnClaim(session, claim)}
+        note=""
+        sending={undefined}
+        error={undefined}
+        onNote={() => undefined}
+        onDecide={() => undefined}
+      />,
+    );
+
+  it("shows File a claim with claims.file and with an older API, and hides it without", () => {
+    expect(tools(handler)).toContain("File a claim");
+    expect(tools(base)).toContain("File a claim");
+    expect(tools(admin)).not.toContain("File a claim");
+  });
+
+  it("says the role cannot file on the filing page, instead of the form", () => {
+    expect(renderToStaticMarkup(<NewClaim organisation={PUDDLE} confirmedBy={admin} />)).toContain(CANNOT_FILE);
+    for (const session of [handler, base]) expect(renderToStaticMarkup(<NewClaim organisation={PUDDLE} confirmedBy={session} />)).not.toContain(CANNOT_FILE);
+  });
+
+  it("offers the decision to an adjuster on someone else's claim", () => {
+    expect(decision(adjuster)).toContain("Approve");
+  });
+
+  it("offers no decision to a handler or an admin", () => {
+    expect(decision(handler, { ...OPEN, filedById: 3 })).toBe("");
+    expect(decision(admin)).toBe("");
+  });
+
+  it("says someone else decides the person's own undecided claim, with no form", () => {
+    const own = { ...OPEN, filedById: 2 };
+    const html = decision(manager, own);
+    expect([html.includes(OWN_CLAIM), html.includes("Approve")]).toEqual([true, false]);
+    expect(decision(manager, { ...own, status: "approved", decidedBy: "Casey Example" })).toBe("");
+  });
+
+  it("hides the form after a not-permitted answer and shows the API's message", () => {
+    const html = decision(adjuster, OPEN, { kind: "not-permitted", message: "Your role does not allow this." });
+    expect([html.includes("Your role does not allow this."), html.includes("Approve")]).toEqual([true, false]);
+    expect(offersDecision(OPEN, { kind: "not-permitted", message: "Made up." }, DECIDER)).toBe(false);
+  });
+
+  it("offers the decision with an older API, which sends no permissions and no filer id", () => {
+    const { filedById: _id, ...older } = OPEN;
+    expect(decision(base, older)).toContain("Approve");
+  });
+
+  it("keeps the held content when an older API's session is followed by one with a role that still allows it", () => {
+    const held = holdThroughRecheck(undefined, base);
+    const next = holdThroughRecheck(held, manager);
+    expect(next?.owner).toBe(held?.owner);
+    expect(next?.confirmedBy).toBe(manager);
+    expect(allows(manager, "claims.decide")).toBe(true);
+  });
+
+  it("keeps the held content when a session with a role is followed by an older API's", () => {
+    const held = holdThroughRecheck(undefined, manager);
+    const next = holdThroughRecheck(held, base);
+    expect(next?.owner).toBe(held?.owner);
+    expect(next?.confirmedBy).toBe(base);
+  });
+
+  it("hides the form when a later session loses the permission", () => {
+    const held = holdThroughRecheck(undefined, manager);
+    const demoted: Session = { ...manager, role: "admin", permissions: ["claims.view"] };
+    const next = holdThroughRecheck(held, demoted);
+    expect(next?.owner).toBe(held?.owner);
+    if (next === undefined) throw new Error("Nothing held.");
+    expect(decision(next.confirmedBy)).toBe("");
+    expect(renderToStaticMarkup(<NewClaim organisation={PUDDLE} confirmedBy={next.confirmedBy} />)).toContain(CANNOT_FILE);
+  });
+
+  it("still starts afresh for another person or organisation", () => {
+    const held = holdThroughRecheck(undefined, manager);
+    expect(holdThroughRecheck(held, adjuster)?.owner).not.toBe(held?.owner);
+    expect(holdThroughRecheck(held, { ...manager, organisation: { id: 1, name: "Umbrella & Sons" } })?.owner).not.toBe(held?.owner);
   });
 });

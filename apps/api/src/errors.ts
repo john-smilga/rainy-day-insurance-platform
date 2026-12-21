@@ -10,6 +10,8 @@ const ERRORS = {
   wrong_email_or_password: { status: 401, message: "The email or the password is not right." },
   csrf_failed: { status: 403, message: "The request did not carry the token of this session." },
   no_organisation: { status: 403, message: "Your account has no organisation." },
+  not_permitted: { status: 403, message: "Your role does not allow this." },
+  own_claim: { status: 403, message: "You filed this claim, so someone else must decide it." },
   not_found: { status: 404, message: "Not found." },
   already_decided: { status: 409, message: "Someone already decided this claim." },
   file_too_large: { status: 413, message: "Choose a file of up to 10 MB." },

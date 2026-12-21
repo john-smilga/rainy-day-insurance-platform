@@ -38,11 +38,14 @@ export const people = pgTable(
       .references(() => tenants.id),
     email: text().notNull().unique(),
     name: text().notNull(),
+    // The person's role in their organisation. What each role may do is in roles.ts.
+    role: text().notNull().default("handler"),
   },
   (table) => [
     check("people_email", sql`${table.email} = lower(${table.email})`),
     // Lets a claim name the person who filed it together with its tenant, which the database then checks.
     unique("people_tenant_id_id").on(table.tenantId, table.id),
+    check("people_role", sql`${table.role} IN ('handler', 'adjuster', 'manager', 'admin')`),
   ],
 );
 

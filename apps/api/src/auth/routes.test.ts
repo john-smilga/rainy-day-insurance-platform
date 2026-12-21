@@ -22,7 +22,8 @@ const ORGANISATIONS = [
   { id: 2, name: "Puddle Mutual" },
 ];
 /** Jordan is in the first organisation; Riley is in no organisation here. */
-const findOrganisation: FindOrganisation = async (email) => (email === "jordan@example.com" ? ORGANISATIONS[0] : undefined);
+const findOrganisation: FindOrganisation = async (email) =>
+  email === "jordan@example.com" ? { id: 1, name: "Umbrella & Sons", role: "manager", personId: 1 } : undefined;
 const organisationOverview: LoadOrganisationOverview = async (id) => {
   const name = ORGANISATIONS.find((item) => item.id === id)?.name ?? "";
   return {
@@ -339,21 +340,35 @@ describe("organisations", () => {
     const { app } = appWith({ findOrganisation });
     const { cookies } = await signIn(app);
     const me = await request(app).get("/api/v1/auth/me").set("Cookie", cookies.header());
-    expect(me.body).toEqual({ name: "Jordan Example", email: "jordan@example.com", organisation: { id: 1, name: "Umbrella & Sons" } });
+    expect(me.body).toEqual({
+      name: "Jordan Example",
+      email: "jordan@example.com",
+      organisation: { id: 1, name: "Umbrella & Sons" },
+      role: "manager",
+      permissions: ["claims.view", "claims.file", "documents.upload", "claims.decide"],
+      personId: 1,
+    });
+  });
+
+  it("names the role and permissions of an admin in me", async () => {
+    const { app } = appWith({ findOrganisation: async () => ({ id: 1, name: "Umbrella & Sons", role: "admin", personId: 5 }) });
+    const { cookies } = await signIn(app);
+    const me = await request(app).get("/api/v1/auth/me").set("Cookie", cookies.header());
+    expect(me.body).toMatchObject({ organisation: { id: 1, name: "Umbrella & Sons" }, role: "admin", permissions: ["claims.view"], personId: 5 });
   });
 
   it("names null as the organisation of someone without one", async () => {
     const { app } = appWith({ findOrganisation });
     const riley = await signIn(app, { email: "riley@example.com", password: LOCAL_PASSWORD });
     const me = await request(app).get("/api/v1/auth/me").set("Cookie", riley.cookies.header());
-    expect([me.status, me.body]).toEqual([200, { name: "Riley Example", email: "riley@example.com", organisation: null }]);
+    expect([me.status, me.body]).toEqual([200, { name: "Riley Example", email: "riley@example.com", organisation: null, role: null, permissions: [], personId: null }]);
   });
 
   it("says the organisation is unavailable while the database is out, logs it, and still names the person", async () => {
     const out = appWith({ findOrganisation: () => Promise.reject(Object.assign(new Error("made up"), { code: "ECONNREFUSED" })) }).app;
     const jordan = await signIn(out);
     const me = await request(out).get("/api/v1/auth/me").set("Cookie", jordan.cookies.header());
-    expect([me.status, me.body]).toEqual([200, { name: "Jordan Example", email: "jordan@example.com", organisation: "unavailable" }]);
+    expect([me.status, me.body]).toEqual([200, { name: "Jordan Example", email: "jordan@example.com", organisation: "unavailable", role: null, permissions: [], personId: null }]);
     await vi.waitFor(() => expect(output.join("")).toContain('"code":"ECONNREFUSED"'));
   });
 

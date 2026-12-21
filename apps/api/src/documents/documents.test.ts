@@ -5,7 +5,8 @@ import { DatabaseError } from "pg";
 import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Claim, ClaimStore } from "../claims.js";
-import type { FindOrganisation } from "../organisations.js";
+import type { FindOrganisation, Membership } from "../organisations.js";
+import { ROLES } from "../roles.js";
 import {
   answerDocumentList,
   answerUpload,
@@ -28,8 +29,13 @@ import { type FileStore, StorageFailed } from "./file-store.js";
 const ID = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
 const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");
 
-/** Jordan is in organisation 1, which has claim 4. Riley is in organisation 2, which has none. */
-const find: FindOrganisation = async (email) => ({ "jordan@example.com": { id: 1, name: "Umbrella & Sons" }, "riley@example.com": { id: 2, name: "Puddle Mutual" } })[email];
+/** Jordan (manager) and Quinn (admin) are in organisation 1, which has claim 4. Riley is in organisation 2, which has none. */
+const MEMBERS: Record<string, Membership> = {
+  "jordan@example.com": { id: 1, name: "Umbrella & Sons", role: "manager", personId: 1 },
+  "quinn@example.com": { id: 1, name: "Umbrella & Sons", role: "admin", personId: 5 },
+  "riley@example.com": { id: 2, name: "Puddle Mutual", role: "manager", personId: 2 },
+};
+const find: FindOrganisation = async (email) => MEMBERS[email];
 const claims: ClaimStore = {
   list: async () => [],
   find: async (tenant, id) => (tenant === 1 && id === 4 ? ({ id: 4 } as Claim) : undefined),
@@ -152,6 +158,18 @@ describe("an upload", () => {
     }
   });
 
+  it("is 403 not_permitted for an admin, never reads the file, and leaves the way free", async () => {
+    const { parts, kept } = setup();
+    const read = reading({ name: "made-up.pdf", bytes: PDF });
+    expect(await answerUpload("quinn@example.com", "1", "4", read, parts)).toEqual({
+      status: 403,
+      body: { error: { code: "not_permitted", message: "Your role does not allow this." } },
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(kept.size).toBe(0);
+    expect((await upload(parts, { name: "made-up.pdf", bytes: PDF })).status).toBe(201);
+  });
+
   it("takes one at a time, and the next once the first is done", async () => {
     const { parts } = setup();
     let finish: ((upload: Upload) => void) | undefined;
@@ -255,6 +273,13 @@ describe("the list and the files", () => {
     ] as const) {
       expect((await openDocument(email, organisation, claim, id, false, parts)).status).toBe(404);
     }
+  });
+
+  it.each(ROLES)("lists and opens for a %s", async (role) => {
+    const { parts } = await withOneDocument();
+    const asRole = { ...parts, find: async () => ({ id: 1, name: "Umbrella & Sons", role, personId: 9 }) };
+    expect((await answerDocumentList("made-up@example.com", "1", "4", asRole)).status).toBe(200);
+    expect((await openDocument("made-up@example.com", "1", "4", ID, false, asRole)).status).toBe(200);
   });
 
   it("is 503 without a store", async () => {

@@ -23,6 +23,8 @@ export type Claim = {
   decisionNote: string | null;
   /** The name of the person who filed it, or nothing for claims filed before the filer was recorded. */
   filedBy: string | null;
+  /** The id of the person who filed it, so the web app can tell a person's own claims. */
+  filedById: number | null;
 };
 
 export type ClaimPage = { data: Claim[]; nextCursor: string | null };
@@ -164,7 +166,7 @@ export type ClaimStore = {
   file(organisationId: number, claim: NewClaim, reportedOn: string, filerEmail: string): Promise<Claim | undefined>;
   /**
    * Decides an undecided claim of the organisation, by the person of the organisation with this email. Nothing when no
-   * claim changed: it is not there, it was already decided, or there is no such person.
+   * claim changed: it is not there, it was already decided, the person filed it, or there is no such person.
    */
   decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string): Promise<Claim | undefined>;
 };
@@ -183,7 +185,8 @@ const columns = (claims: string) => `
   ${claims}.decided_on::text AS "decidedOn",
   deciders.name AS "decidedBy",
   ${claims}.decision_note AS "decisionNote",
-  filers.name AS "filedBy"
+  filers.name AS "filedBy",
+  ${claims}.filed_by AS "filedById"
 `;
 
 /** The policy of a claims row under this name, the person who decided it, if anyone did, and the person who filed it. */
@@ -228,7 +231,8 @@ const FILE = `
 `;
 
 // One statement, so of two people deciding at once only the first changes the row: the second waits for its lock, then
-// finds the claim decided. The person is looked up inside the organisation, so only someone of its own can decide.
+// finds the claim decided. The person is looked up inside the organisation, so only someone of its own can decide, and
+// the statement itself keeps a person from deciding a claim they filed. A claim with no known filer can be decided.
 const DECIDE = `
   WITH decided AS (
     UPDATE claims
@@ -236,6 +240,7 @@ const DECIDE = `
     FROM people
     WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')
       AND people.tenant_id = $1 AND people.email = $6
+      AND claims.filed_by IS DISTINCT FROM people.id
     RETURNING claims.*
   )
   SELECT ${columns("decided")}
@@ -257,6 +262,7 @@ const claimRow = z.object({
   decidedBy: z.string().nullable(),
   decisionNote: z.string().nullable(),
   filedBy: z.string().nullable(),
+  filedById: z.int().nullable(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
@@ -288,7 +294,7 @@ export type Answer<T> = { status: 200 | 201; body: T } | ErrorAnswer;
 
 /** One page of the organisation's claims. One more row than asked for tells whether another page follows. */
 export async function answerClaimList(email: string, organisationId: unknown, query: unknown, { find, store }: ClaimParts): Promise<Answer<ClaimPage>> {
-  const checked = await checkOrganisation(email, organisationId, find);
+  const checked = await checkOrganisation(email, organisationId, find, "claims.view");
   if (!checked.ok) return checked.answer;
   const read = readListQuery(query);
   if (!read.ok) return read.answer;
@@ -302,7 +308,7 @@ export async function answerClaimList(email: string, organisationId: unknown, qu
 
 /** One claim of the organisation. A claim of another organisation is as unknown as one that does not exist. */
 export async function answerClaim(email: string, organisationId: unknown, claimId: unknown, { find, store }: ClaimParts): Promise<Answer<Claim>> {
-  const checked = await checkOrganisation(email, organisationId, find);
+  const checked = await checkOrganisation(email, organisationId, find, "claims.view");
   if (!checked.ok) return checked.answer;
   const id = readId(claimId);
   const claim = id === undefined ? undefined : await store.find(checked.id, id);
@@ -317,7 +323,7 @@ export async function answerFiling(
   { find, store }: ClaimParts,
   now: () => Date = () => new Date(),
 ): Promise<Answer<Claim>> {
-  const checked = await checkOrganisation(email, organisationId, find);
+  const checked = await checkOrganisation(email, organisationId, find, "claims.file");
   if (!checked.ok) return checked.answer;
   const read = readNewClaim(body);
   if (!read.ok) return read.answer;
@@ -341,7 +347,7 @@ export async function answerDecision(
   { find, store }: ClaimParts,
   now: () => Date = () => new Date(),
 ): Promise<Answer<Claim>> {
-  const checked = await checkOrganisation(email, organisationId, find);
+  const checked = await checkOrganisation(email, organisationId, find, "claims.decide");
   if (!checked.ok) return checked.answer;
   const id = readId(claimId);
   if (id === undefined) return apiError("not_found");
@@ -350,9 +356,11 @@ export async function answerDecision(
   const today = now().toISOString().slice(0, 10);
   const decided = await store.decide(checked.id, id, { status, note: read.note }, email, today);
   if (decided !== undefined) return { status: 200, body: decided };
-  // Nothing changed: tell a claim that is not there from one that was decided already.
+  // Nothing changed: tell a claim that is not there from one that was decided already or one the person filed.
   const claim = await store.find(checked.id, id);
   if (claim === undefined) return apiError("not_found");
+  if (!UNDECIDED.includes(claim.status)) return apiError("already_decided");
+  if (claim.filedById === checked.personId) return apiError("own_claim");
   // Still undecided, so the person was not found in the organisation, as when they were removed a moment ago.
-  return UNDECIDED.includes(claim.status) ? apiError("no_organisation") : apiError("already_decided");
+  return apiError("no_organisation");
 }
