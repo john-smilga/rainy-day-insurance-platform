@@ -3,7 +3,8 @@
 import { AUDIT_FIELDS, type AuditAction } from "./audit.js";
 import type { Cause } from "./claims.js";
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
-import { can, isRole, type Role } from "./roles.js";
+import type { ConditionStatus } from "./conditions.js";
+import { can, isRole, type Permission, type Role } from "./roles.js";
 import type { Stage } from "./stages.js";
 
 export interface Tenant {
@@ -128,6 +129,9 @@ export function stageFor(status: Claim["status"], round: number): Stage {
 
 const day = (number: number): string => new Date(FIRST_DAY + number * DAY_MS).toISOString().slice(0, 10);
 
+/** The number of a day made by `day`. */
+const dayNumber = (text: string): number => Math.round((Date.parse(`${text}T00:00:00.000Z`) - FIRST_DAY) / DAY_MS);
+
 export function makeTenants({ tenants }: Size): Tenant[] {
   return Array.from({ length: tenants }, (_, index) => {
     const round = Math.floor(index / COMPANIES.length);
@@ -247,13 +251,101 @@ export function assignersOf(people: readonly Person[]): Person[] {
   return people.filter((person) => can(person.role, "claims.assign")).toSorted((first, second) => first.id - second.id);
 }
 
+/** A condition of a claim, as the seed adds it and, for one that moved, as it was moved once. */
+export interface Condition {
+  id: number;
+  tenantId: number;
+  claimId: number;
+  title: string;
+  reason: string;
+  blocking: boolean;
+  ownerId: number | null;
+  dueOn: string;
+  status: ConditionStatus;
+  statusNote: string | null;
+  createdBy: number;
+  createdAt: string;
+  /** 1 while it never moved, 2 after its one move. */
+  version: number;
+  /** Who moved it, and when, or nothing for one that is still open as added. */
+  movedBy: number | null;
+  movedAt: string | null;
+}
+
+/** The blocking condition of each cause, with why it is needed. */
+const NEEDED: Record<Cause, { title: string; reason: string }> = {
+  storm: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
+  flood: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
+  water_leak: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
+  fire: { title: "Fire service report", reason: "Shows the cause and the extent of the fire." },
+  theft: { title: "Police report", reason: "A theft is paid only with the report of the police." },
+  collision: { title: "Repair estimate", reason: "Shows what the repair will cost." },
+  accidental_damage: { title: "Repair estimate", reason: "Shows what the repair will cost." },
+  illness_or_injury: { title: "Vet or doctor's invoice", reason: "Shows the treatment and what it cost." },
+  travel_disruption: { title: "Carrier's confirmation", reason: "Confirms the delay, the cancellation or the lost luggage." },
+  lost_luggage: { title: "Carrier's confirmation", reason: "Confirms the delay, the cancellation or the lost luggage." },
+  other: { title: "Proof of the loss", reason: "Shows what was lost and what it was worth." },
+};
+
+const BANK_DETAILS = { title: "Bank details for the payment", reason: "Needed to pay the claim; does not hold up the decision." };
+
+const WAIVER_NOTE = "Made-up note: the photos from the earlier inspection are enough.";
+
+/** The permission each status a seeded condition moves to needs, and so who moves it. */
+const MOVED_WITH: Partial<Record<ConditionStatus, Permission>> = { received: "conditions.manage", cleared: "conditions.clear", waived: "conditions.waive" };
+
+/** The statuses of a claim's two conditions, blocking first, which fit the claim's status, taking turns by round. */
+function conditionStatuses(status: Claim["status"], round: number): [ConditionStatus, ConditionStatus] {
+  if (status === "approved") return [pick(["cleared", "waived"], round), pick(["cleared", "open"], round)];
+  return [pick(["open", "received", "cleared"], round), "open"];
+}
+
+/**
+ * The conditions of one tenant's claims, for a tenant with people: two for every claim in every other block of four,
+ * so each claim status shows with and without them. The first holds up the approval and is named by the claim's
+ * cause, the second does not. Their statuses fit the claim: on an approved claim the blocking one is cleared or
+ * waived. Each is owned by the claim's owner, due a week after the report, and added by its owner or else the first
+ * person who may manage conditions, at 13:00 UTC of the report day, after the owner was assigned at noon. One that
+ * moved did so once, at 13:00 UTC the next day, by its adder, or the first person who may clear or waive.
+ */
+export function makeConditions(claims: readonly Claim[], people: readonly Person[]): Condition[] {
+  const first = (permission: Permission) => people.filter((person) => can(person.role, permission)).toSorted((one, other) => one.id - other.id)[0];
+  const manager = first("conditions.manage");
+  return claims.flatMap((claim, position): Condition[] => {
+    const creator = claim.ownerId ?? manager?.id;
+    if (Math.floor(position / STATUSES.length) % 2 !== 0 || creator === undefined) return [];
+    const statuses = conditionStatuses(claim.status, Math.floor(position / (2 * STATUSES.length)));
+    return [NEEDED[claim.cause], BANK_DETAILS].map((needed, index) => {
+      const status = statuses[index] ?? "open";
+      const permission = MOVED_WITH[status];
+      const mover = permission === undefined ? undefined : permission === "conditions.manage" ? creator : first(permission)?.id;
+      return {
+        id: claim.id * 2 - 1 + index,
+        tenantId: claim.tenantId,
+        claimId: claim.id,
+        ...needed,
+        blocking: index === 0,
+        ownerId: claim.ownerId,
+        dueOn: day(dayNumber(claim.reportedOn) + 7),
+        status,
+        statusNote: status === "waived" ? WAIVER_NOTE : null,
+        createdBy: creator,
+        createdAt: `${claim.reportedOn}T13:00:00.000Z`,
+        version: mover === undefined ? 1 : 2,
+        movedBy: mover ?? null,
+        movedAt: mover === undefined ? null : `${day(dayNumber(claim.reportedOn) + 1)}T13:00:00.000Z`,
+      };
+    });
+  });
+}
+
 /** A row of the history the seed writes itself, since it fills the tables with the triggers off. */
 export interface AuditEntry {
   tenantId: number;
   actorType: "person" | "system";
   actorId: number | null;
   action: AuditAction;
-  entityType: "claim";
+  entityType: "claim" | "condition";
   entityId: string;
   claimId: number;
   oldValues: Record<string, unknown> | null;
@@ -270,10 +362,10 @@ function valuesOf(action: AuditAction, values: Record<string, unknown>): Record<
 /**
  * The history of one tenant's seeded claims, in a fixed order, so filling twice gives the same rows: each filing by its
  * filer at 9:00 UTC of the day it was reported, then each change of owner by the person who made it, at its moment,
- * then the state of every claim, by the system, at the moment of the seed. Seeded decisions name nobody, so they have
- * no row of their own.
+ * then each condition as it was added and, for one that moved, its move, then the state of every claim, by the system,
+ * at the moment of the seed. Seeded decisions name nobody, so they have no row of their own.
  */
-export function makeAuditEntries(claims: readonly Claim[], assignments: readonly Assignment[]): AuditEntry[] {
+export function makeAuditEntries(claims: readonly Claim[], assignments: readonly Assignment[], conditions: readonly Condition[] = []): AuditEntry[] {
   const byId = (first: { id: number }, second: { id: number }) => first.id - second.id;
   const ordered = claims.toSorted(byId);
   const about = (claim: { tenantId: number; id: number }) => ({ tenantId: claim.tenantId, entityType: "claim" as const, entityId: String(claim.id), claimId: claim.id });
@@ -314,6 +406,38 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
       occurredAt: assignment.assignedAt,
     }),
   );
+  const conditionSteps = conditions.flatMap((condition): { entry: AuditEntry; conditionId: number; step: number }[] => {
+    const subject = { tenantId: condition.tenantId, entityType: "condition" as const, entityId: String(condition.id), claimId: condition.claimId };
+    const { title } = condition;
+    const added: AuditEntry = {
+      ...subject,
+      actorType: "person",
+      actorId: condition.createdBy,
+      action: "condition.added",
+      oldValues: null,
+      newValues: valuesOf("condition.added", { title, reason: condition.reason, blocking: condition.blocking, status: "open", ownerId: condition.ownerId, dueOn: condition.dueOn }),
+      occurredAt: condition.createdAt,
+    };
+    if (condition.movedBy === null || condition.movedAt === null) return [{ entry: added, conditionId: condition.id, step: 0 }];
+    const moved: AuditEntry = {
+      ...subject,
+      actorType: "person",
+      actorId: condition.movedBy,
+      action: "condition.status_changed",
+      oldValues: valuesOf("condition.status_changed", { title, status: "open", statusNote: null }),
+      newValues: valuesOf("condition.status_changed", { title, status: condition.status, statusNote: condition.statusNote }),
+      occurredAt: condition.movedAt,
+    };
+    return [
+      { entry: added, conditionId: condition.id, step: 0 },
+      { entry: moved, conditionId: condition.id, step: 1 },
+    ];
+  });
+  // In the order they happened, so the history of a claim with several conditions reads as it went. Those of the same
+  // moment by the id of their condition, and of one condition the add before its move.
+  const conditionRows = conditionSteps
+    .toSorted((first, second) => Date.parse(first.entry.occurredAt ?? "") - Date.parse(second.entry.occurredAt ?? "") || first.conditionId - second.conditionId || first.step - second.step)
+    .map(({ entry }) => entry);
   const states = ordered.map(
     (claim): AuditEntry => ({
       ...about(claim),
@@ -325,5 +449,5 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
       occurredAt: null,
     }),
   );
-  return [...filings, ...changes, ...states];
+  return [...filings, ...changes, ...conditionRows, ...states];
 }

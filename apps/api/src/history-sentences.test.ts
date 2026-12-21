@@ -166,10 +166,54 @@ describe("describeEntry", () => {
 
   it("never shows a key or raw JSON", () => {
     const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
-    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "made.up"]) {
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "condition.added", "condition.status_changed", "condition.details_changed", "made.up"]) {
       const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 }, stage: { x: 1 } }, after: { ...strange, incidentPlace: ["x"], stage: ["x"] } });
       expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote|incidentPlace|cause:/);
     }
+  });
+});
+
+describe("the sentences of conditions, as the web app's", () => {
+  const added = { title: "Police report", reason: "Needed for a theft.", blocking: true, status: "open", ownerId: 4, dueOn: "2026-12-28" };
+
+  it("tell an add, blocking and not, with and without an owner and a due date", () => {
+    expect(say({ action: "condition.added", actor: { kind: "person", id: 3 }, before: null, after: added })).toEqual({
+      text: 'Avery Made-up added the condition "Police report".',
+      detail: "Blocking. Owner: Morgan Made-up. Due: 2026-12-28. Reason: Needed for a theft.",
+    });
+    expect(say({ action: "condition.added", before: null, after: { ...added, blocking: false, ownerId: null, dueOn: null } })).toEqual({
+      text: 'Jordan Made-up added the condition "Police report".',
+      detail: "Not blocking. Owner: Unassigned. Due: no due date. Reason: Needed for a theft.",
+    });
+  });
+
+  it("tell each move of the status, both kinds of reopening, and a waiver with its note", () => {
+    const moved = (from: string, to: string, statusNote: string | null = null) =>
+      say({ action: "condition.status_changed", actor: { kind: "person", id: 4 }, before: { title: "Police report", status: from, statusNote: null }, after: { title: "Police report", status: to, statusNote } });
+    expect(moved("open", "received")).toEqual({ text: 'Morgan Made-up marked the condition "Police report" as received.' });
+    expect(moved("received", "cleared")).toEqual({ text: 'Morgan Made-up cleared the condition "Police report".' });
+    expect(moved("received", "open")).toEqual({ text: 'Morgan Made-up sent the condition "Police report" back to open.' });
+    expect(moved("cleared", "open")).toEqual({ text: 'Morgan Made-up reopened the condition "Police report".' });
+    expect(moved("waived", "open")).toEqual({ text: 'Morgan Made-up reopened the condition "Police report".' });
+    expect(moved("open", "waived", "Made-up photos are enough.")).toEqual({ text: 'Morgan Made-up waived the condition "Police report".', detail: "Note: Made-up photos are enough." });
+    expect(moved("open", "on_hold")).toEqual({ text: 'Morgan Made-up changed the condition "Police report".' });
+  });
+
+  it("tell a change of the owner and the due date, each only when it changed", () => {
+    const changed = (before: Record<string, unknown>, after: Record<string, unknown>) =>
+      say({ action: "condition.details_changed", actor: { kind: "person", id: 3 }, before: { title: "Police report", ...before }, after: { title: "Police report", ...after } });
+    expect(changed({ ownerId: null, dueOn: "2026-12-28" }, { ownerId: 4, dueOn: null })).toEqual({
+      text: 'Avery Made-up changed the condition "Police report".',
+      detail: "Owner: Unassigned to Morgan Made-up. Due: 2026-12-28 to no due date.",
+    });
+    expect(changed({ dueOn: null }, { dueOn: "2027-01-04" })).toEqual({ text: 'Avery Made-up changed the condition "Police report".', detail: "Due: no due date to 2027-01-04." });
+    expect(changed({}, {})).toEqual({ text: 'Avery Made-up changed the condition "Police report".' });
+  });
+
+  it("say a condition when the title is missing", () => {
+    expect(say({ action: "condition.added", before: null, after: { blocking: true } }).text).toBe("Jordan Made-up added a condition.");
+    expect(say({ action: "condition.status_changed", before: null, after: { status: "cleared" } }).text).toBe("Jordan Made-up cleared a condition.");
+    expect(say({ action: "condition.details_changed", before: null, after: null }).text).toBe("Jordan Made-up changed a condition.");
   });
 });
 

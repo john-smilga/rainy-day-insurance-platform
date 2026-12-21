@@ -446,6 +446,11 @@ describe("a decision on a claim", () => {
       async () => Response.json(errorOf("own_claim", "You filed this claim, so someone else must decide it."), { status: 403 }),
       { kind: "not-permitted", message: "You filed this claim, so someone else must decide it." },
     ],
+    [
+      "a blocking condition is open",
+      async () => Response.json(errorOf("conditions_open", "Clear or waive every blocking condition before approving this claim."), { status: 403 }),
+      { kind: "conditions-open", message: "Clear or waive every blocking condition before approving this claim." },
+    ],
     ["a body that is not JSON", async () => Response.json(errorOf("unsupported_body", "Send the body as JSON."), { status: 415 }), { kind: "refused", message: "Send the body as JSON." }],
     ["the database is out", async () => Response.json(errorOf("unavailable", "Not now."), { status: 503 }), { kind: "unconfirmed" }],
     ["a gateway gives up waiting", async () => new Response("<html>made up</html>", { status: 504 }), { kind: "unconfirmed" }],
@@ -458,6 +463,18 @@ describe("a decision on a claim", () => {
 
   it("is offered only on an open claim or one in review", () => {
     expect(["open", "in review", "approved", "rejected"].map((status) => isUndecided({ status }))).toEqual([true, true, false, false]);
+  });
+});
+
+describe("the open blocking conditions of a claim", () => {
+  it("may be a whole number from 0, or missing from an older API", () => {
+    expect(isClaim({ ...claimOf(7), openBlockingConditions: 0 })).toBe(true);
+    expect(isClaim({ ...claimOf(7), openBlockingConditions: 3 })).toBe(true);
+    expect(isClaim(claimOf(7))).toBe(true);
+  });
+
+  it.each([-1, 1.5, "2", null])("are refused as %j", (openBlockingConditions) => {
+    expect(isClaim({ ...claimOf(7), openBlockingConditions })).toBe(false);
   });
 });
 

@@ -12,8 +12,8 @@ const client = new pg.Client({ ...poolSettings(readSeedConfig(process.env)), que
 try {
   const size = readSize(process.env);
   await client.connect();
-  const { tenants, people, policies, claims, assignments, auditEntries } = await fillDatabase((sql, values) => client.query(sql, values), size);
-  log.info({ event: "seed", tenants, people, policies, claims, assignments, auditEntries }, "filled the database");
+  const { tenants, people, policies, claims, assignments, conditions, auditEntries } = await fillDatabase((sql, values) => client.query(sql, values), size);
+  log.info({ event: "seed", tenants, people, policies, claims, assignments, conditions, auditEntries }, "filled the database");
 } catch (error) {
   log.error({ event: "seed", code: errorCode(error) }, "the database was not filled");
   process.exitCode = 1;

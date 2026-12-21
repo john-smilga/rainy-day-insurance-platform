@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import { AUDIT_ACTIONS, AUDIT_FIELDS, auditedWrite, ENTITY_TYPES } from "./audit.js";
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
+import { CONDITION_MOVES } from "./conditions.js";
 import { COVER } from "./made-up-data.js";
 import { STAGE_MOVES } from "./stages.js";
 
 const MIGRATION = readFileSync(new URL("../migrations/0010_audit_log.sql", import.meta.url), "utf8");
 const CLAIM_FILE = readFileSync(new URL("../migrations/0011_claim_file.sql", import.meta.url), "utf8");
 const CLAIM_STAGES = readFileSync(new URL("../migrations/0012_claim_stages.sql", import.meta.url), "utf8");
+const CLAIM_CONDITIONS = readFileSync(new URL("../migrations/0013_claim_conditions.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
@@ -55,6 +57,9 @@ describe("the fields of the history", () => {
       "document.recorded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
       "claim.details_changed": ["incidentOn", "incidentPlace", "cause"],
       "claim.stage_changed": ["stage"],
+      "condition.added": ["title", "reason", "blocking", "status", "ownerId", "dueOn"],
+      "condition.status_changed": ["title", "status", "statusNote"],
+      "condition.details_changed": ["title", "ownerId", "dueOn"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
     expect(AUDIT_ACTIONS).toEqual([
@@ -66,8 +71,11 @@ describe("the fields of the history", () => {
       "document.recorded",
       "claim.details_changed",
       "claim.stage_changed",
+      "condition.added",
+      "condition.status_changed",
+      "condition.details_changed",
     ]);
-    expect(ENTITY_TYPES).toEqual(["claim", "document"]);
+    expect(ENTITY_TYPES).toEqual(["claim", "document", "condition"]);
   });
 
   it("name no email, no name of a person and no key of a file", () => {
@@ -275,6 +283,98 @@ describe("the claim stages migration", () => {
   it("writes no history itself and never builds a whole row", () => {
     expect(CLAIM_STAGES).not.toMatch(/INSERT INTO "?audit_log/);
     expect(CLAIM_STAGES).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
+  });
+});
+
+describe("the claim conditions migration", () => {
+  const made = functionsOf(CLAIM_CONDITIONS);
+  const guard = made.claim_condition_guard ?? "";
+  const approval = made.claim_approval_guard ?? "";
+  const tablesOf = (text: string) => [...text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN)\s+([\w.]+)/g)].map(([, table]) => table);
+
+  it("makes the two guards and the two functions of the history, and replaces none", () => {
+    expect(Object.keys(made).toSorted()).toEqual(["audit_condition_insert", "audit_condition_update", "claim_approval_guard", "claim_condition_guard"]);
+    expect(CLAIM_CONDITIONS).not.toContain("CREATE OR REPLACE");
+  });
+
+  it.each(["audit_condition_insert", "audit_condition_update", "claim_approval_guard"])(
+    "runs %s as its owner with a fixed search path, schema names and no caller",
+    (name) => {
+      const text = made[name] ?? "";
+      expect(text).toContain("SECURITY DEFINER");
+      expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+      for (const table of tablesOf(text)) expect(table).toMatch(/^public\./);
+      expect(CLAIM_CONDITIONS).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+    },
+  );
+
+  it("runs the guard of the conditions as the caller, with a fixed search path, schema names and no caller", () => {
+    expect(guard).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(guard).not.toContain("SECURITY DEFINER");
+    for (const table of tablesOf(guard)) expect(table).toMatch(/^(public\.|claim_status$)/);
+    expect(CLAIM_CONDITIONS).toMatch(/REVOKE EXECUTE ON FUNCTION public\.claim_condition_guard\(\) FROM PUBLIC;/);
+  });
+
+  it("adds a condition with the keys of its history, and a move or a change of owner and due day with theirs", () => {
+    const added = callsOf("jsonb_build_object", made.audit_condition_insert ?? "").map((call) => keysOf(call));
+    expect(added).toEqual([[...AUDIT_FIELDS["condition.added"]]]);
+    const updated = callsOf("jsonb_build_object", made.audit_condition_update ?? "").map((call) => keysOf(call));
+    expect(updated.slice(0, 2)).toEqual([[...AUDIT_FIELDS["condition.status_changed"]], [...AUDIT_FIELDS["condition.status_changed"]]]);
+    const details = updated.slice(2);
+    expect(details.slice(0, 2)).toEqual([["title"], ["title"]]);
+    expect(new Set(details.flat())).toEqual(new Set(AUDIT_FIELDS["condition.details_changed"]));
+    expect(made.audit_condition_insert).toContain("'condition.added', 'condition'");
+    expect(made.audit_condition_update).toContain("'condition.status_changed', 'condition'");
+    expect(made.audit_condition_update).toContain("'condition.details_changed', 'condition'");
+  });
+
+  it("holds the moves of CONDITION_MOVES, in order", () => {
+    const list = guard.slice(guard.indexOf("FROM (VALUES"), guard.indexOf(") AS moves"));
+    const moves = [...list.matchAll(/\('(\w+)', '(\w+)'\)/g)].map(([, from, to]) => ({ from, to }));
+    expect(moves).toEqual(CONDITION_MOVES.map(({ from, to }) => ({ from, to })));
+  });
+
+  it("locks the claim for share before any other rule, and refuses a decided claim", () => {
+    const at = (text: string) => guard.indexOf(text);
+    expect(at("FOR SHARE")).toBeGreaterThan(0);
+    for (const rule of ["claim_conditions_starts_open", "claim_conditions_fixed", "claim_conditions_one_change", "claim_conditions_move", "claim_conditions_note"]) {
+      expect(at("FOR SHARE")).toBeLessThan(at(rule));
+    }
+    expect(at("FOR SHARE")).toBeLessThan(at("claim_conditions_claim_undecided"));
+    expect(guard).toContain("claim_status IN ('approved', 'rejected')");
+  });
+
+  it("names the id among the fixed columns, and refuses a move together with a change of the owner or due day", () => {
+    const fixed = guard.slice(guard.indexOf("IF (NEW.id"), guard.indexOf("claim_conditions_fixed"));
+    for (const column of ["id", "tenant_id", "claim_id", "title", "reason", "blocking", "created_by", "created_at"]) {
+      expect(fixed).toContain(`NEW.${column}`);
+      expect(fixed).toContain(`OLD.${column}`);
+    }
+    expect(guard).toMatch(/NEW\.status IS DISTINCT FROM OLD\.status AND \(NEW\.owner_id, NEW\.due_on\) IS DISTINCT FROM \(OLD\.owner_id, OLD\.due_on\) THEN\s+RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'claim_conditions_one_change'/);
+    expect(guard).toContain("NEW.version := OLD.version + 1;");
+    expect(guard).toContain("NEW.version := 1;");
+  });
+
+  it("refuses an approval from an undecided claim while a blocking condition is open or received", () => {
+    expect(approval).toContain("OLD.status IN ('open', 'in review') AND NEW.status = 'approved'");
+    expect(approval).toContain("claim_conditions.blocking AND claim_conditions.status IN ('open', 'received')");
+    expect(approval).toContain("CONSTRAINT = 'claims_conditions_cleared'");
+    expect(CLAIM_CONDITIONS).toContain('CREATE TRIGGER "claims_approval_guard" BEFORE UPDATE ON "claims" FOR EACH ROW EXECUTE FUNCTION public.claim_approval_guard();');
+  });
+
+  it("guards every write of a condition and writes the history after each, one row per changed row", () => {
+    expect(CLAIM_CONDITIONS).toContain('CREATE TRIGGER "claim_conditions_guard" BEFORE INSERT OR UPDATE ON "claim_conditions" FOR EACH ROW EXECUTE FUNCTION public.claim_condition_guard();');
+    expect(CLAIM_CONDITIONS).toContain(
+      'CREATE TRIGGER "audit_claim_conditions_insert" AFTER INSERT ON "claim_conditions" FOR EACH ROW EXECUTE FUNCTION public.audit_condition_insert();',
+    );
+    expect(CLAIM_CONDITIONS).toContain(
+      'CREATE TRIGGER "audit_claim_conditions_update" AFTER UPDATE ON "claim_conditions" FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION public.audit_condition_update();',
+    );
+  });
+
+  it("writes no history itself and never builds a whole row", () => {
+    expect(CLAIM_CONDITIONS).not.toMatch(/INSERT INTO "?audit_log/);
+    expect(CLAIM_CONDITIONS).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
   });
 });
 

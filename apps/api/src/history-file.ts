@@ -79,6 +79,7 @@ export function headRows(claim: Claim, downloadedBy: string, now: Date): string 
     claimRow("Owner", claim.owner ?? "Unassigned"),
     claimRow("Status", STATUS_LABELS[claim.status]),
     claimRow("Stage", stageLabel(claim.stage)),
+    claimRow("Open blocking conditions", String(claim.openBlockingConditions)),
   ];
   if (claim.status === "approved" || claim.status === "rejected") {
     rows.push(claimRow("Decided by", claim.decidedBy ?? UNKNOWN), claimRow("Decided on", claim.decidedOn ?? "Not recorded"));

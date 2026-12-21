@@ -2,6 +2,7 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { escapeIdentifier, escapeLiteral } from "pg";
 import { z } from "zod";
 import type { DatabaseConfig } from "./database-config.js";
+import { errorCode } from "./database.js";
 import type { Query } from "./fill-database.js";
 
 /** What PostgreSQL stores instead of a password (SCRAM, RFC 5803), so the password itself is never in SQL or in its log. */
@@ -22,7 +23,8 @@ type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly 
  * of the history record. Ids come from their identity columns, and times from their defaults. The version of the
  * incident facts and the deadlines are set by triggers, and the policies and organisations by the seed and the
  * migrations, so none of them is here. A claim starts at the stage of the column's default; a trigger allows only the
- * listed moves of the stage.
+ * listed moves of the stage. The status and version of a new condition are the database's: it starts open at version 1,
+ * at the moment of the database, and only its status, note, owner and due day change.
  */
 export const API_WRITES: readonly Write[] = [
   {
@@ -37,10 +39,12 @@ export const API_WRITES: readonly Write[] = [
   },
   { privilege: "INSERT", table: "documents", columns: ["id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by"] },
   { privilege: "INSERT", table: "claim_assignments", columns: ["tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by"] },
+  { privilege: "INSERT", table: "claim_conditions", columns: ["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by"] },
+  { privilege: "UPDATE", table: "claim_conditions", columns: ["status", "status_note", "owner_id", "due_on"] },
 ];
 
 /** The sequences of the identity columns the API's user fills: enough to number a new row, not to move the numbers. */
-export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq"] as const;
+export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq"] as const;
 
 const AUDIT_FUNCTIONS = [
   "public.audit_write(integer, text, text, text, integer, jsonb, jsonb)",
@@ -55,7 +59,45 @@ const AUDIT_TRIGGERS = [
   ["documents", "audit_documents_insert"],
 ] as const;
 
+/**
+ * The functions and triggers of the conditions' history and of the approval guard, held to the same rules as those of
+ * the history, once the table of the conditions is there.
+ */
+const CONDITION_FUNCTIONS = ["public.audit_condition_insert()", "public.audit_condition_update()", "public.claim_approval_guard()"] as const;
+
+const CONDITION_TRIGGERS = [
+  ["claim_conditions", "audit_claim_conditions_insert"],
+  ["claim_conditions", "audit_claim_conditions_update"],
+  ["claims", "claims_approval_guard"],
+] as const;
+
+/**
+ * The guard of the conditions runs as the caller, so it is only checked to be on: without it the version, the lock of
+ * the claim that orders an approval and a condition written at once, and the rules of the moves would be gone.
+ */
+const CONDITION_GUARD = [["claim_conditions", "claim_conditions_guard"]] as const;
+
 const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
+
+/** Whether the API's user may call any of these functions. */
+const callsAny = (functions: readonly string[]) => functions.map((signature) => `has_function_privilege($1, '${signature}', 'EXECUTE')`).join(" OR ");
+
+/** Whether every one of these functions runs as its owner, the main user, with the fixed search path. */
+const allSafe = (functions: readonly string[]) => `(
+      SELECT count(*) FROM pg_proc
+      WHERE oid IN (${functions.map((signature) => `'${signature}'::regprocedure`).join(", ")})
+        AND prosecdef AND proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND proconfig @> ARRAY['${SEARCH_PATH}']
+    ) = ${functions.length}`;
+
+/** Whether every one of these triggers is there and on. */
+const allOn = (triggers: readonly (readonly [string, string])[]) => `(
+      SELECT count(*) FROM pg_trigger JOIN pg_class ON pg_class.oid = pg_trigger.tgrelid JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+      WHERE pg_namespace.nspname = 'public' AND pg_trigger.tgenabled = 'O'
+        AND (pg_class.relname, pg_trigger.tgname) IN (${triggers.map(([table, trigger]) => `('${table}', '${trigger}')`).join(", ")})
+    ) = ${triggers.length}`;
+
+/** Whether every one of these functions is there. */
+const allThere = (functions: readonly string[]) => functions.map((signature) => `to_regprocedure('${signature}') IS NOT NULL`).join(" AND ");
 
 const columnRow = z.object({ table: z.string(), column: z.string() });
 const sequenceRow = z.object({ name: z.string() });
@@ -158,29 +200,42 @@ const AUDIT_SETUP = `
       WHERE has_column_privilege($1, tables.oid, pg_attribute.attnum, privilege)
       ORDER BY 1
     ) AS "columnGrants",
-    ${AUDIT_FUNCTIONS.map((signature) => `has_function_privilege($1, '${signature}', 'EXECUTE')`).join(" OR ")} AS "callsFunction",
-    (
-      SELECT count(*) FROM pg_proc
-      WHERE oid IN (${AUDIT_FUNCTIONS.map((signature) => `'${signature}'::regprocedure`).join(", ")})
-        AND prosecdef AND proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND proconfig @> ARRAY['${SEARCH_PATH}']
-    ) = ${AUDIT_FUNCTIONS.length} AS "functionsSafe",
-    (
-      SELECT count(*) FROM pg_trigger JOIN pg_class ON pg_class.oid = pg_trigger.tgrelid JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
-      WHERE pg_namespace.nspname = 'public' AND pg_trigger.tgenabled = 'O'
-        AND (pg_class.relname, pg_trigger.tgname) IN (${AUDIT_TRIGGERS.map(([table, trigger]) => `('${table}', '${trigger}')`).join(", ")})
-    ) = ${AUDIT_TRIGGERS.length} AS "triggersOn"
+    ${callsAny(AUDIT_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(AUDIT_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(AUDIT_TRIGGERS)} AS "triggersOn"
+`;
+
+const conditionPresence = z.object({ conditionTable: z.boolean(), functions: z.boolean(), conditionsRan: z.boolean() });
+
+// Whether the conditions' migration ran comes from its moment in the journal ($1), nothing when the journal lacks it.
+const CONDITION_PRESENCE = `
+  SELECT
+    to_regclass('public.claim_conditions') IS NOT NULL AS "conditionTable",
+    ${allThere(CONDITION_FUNCTIONS)} AS functions,
+    $1::bigint IS NOT NULL AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS "conditionsRan"
+`;
+
+const conditionAnswers = z.object({ callsFunction: z.boolean(), functionsSafe: z.boolean(), triggersOn: z.boolean(), guardOn: z.boolean() });
+
+const CONDITION_SETUP = `
+  SELECT
+    ${callsAny(CONDITION_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(CONDITION_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(CONDITION_TRIGGERS)} AS "triggersOn",
+    ${allOn(CONDITION_GUARD)} AS "guardOn"
 `;
 
 const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
 
 /**
  * Checks, as the main user, that the API's user can only read the history and write exactly the columns of
- * `API_WRITES`, and that the tables, triggers and functions of the history are in place. Whether the history must be
- * there comes from the migrations the database ran: once the one that makes it has run (`auditMigration`, its moment
- * in the journal), anything missing is refused. Before that, nothing more is asked. Throws naming the first rule that
- * fails, never a value.
+ * `API_WRITES`, and that the tables, triggers and functions of the history are in place, with those of the conditions.
+ * Whether each must be there comes from the migrations the database ran: once the one that makes the history has run
+ * (`auditMigration`, its moment in the journal), anything of the history missing is refused, and once the one of the
+ * conditions has run (`conditionMigration`), anything of the conditions too. Before that, nothing more is asked of
+ * them. Throws naming the first rule that fails, never a value.
  */
-export async function checkAuditSetup(query: Query, user: string, auditMigration: number | undefined): Promise<void> {
+export async function checkAuditSetup(query: Query, user: string, auditMigration: number | undefined, conditionMigration: number | undefined): Promise<void> {
   if (auditMigration === undefined) return;
   const { rows } = await query(
     `SELECT
@@ -188,7 +243,7 @@ export async function checkAuditSetup(query: Query, user: string, auditMigration
         AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS ran,
       to_regclass('public.audit_log') IS NOT NULL AS log,
       to_regclass('public.audit_log_start') IS NOT NULL AS start,
-      ${AUDIT_FUNCTIONS.map((signature) => `to_regprocedure('${signature}') IS NOT NULL`).join(" AND ")} AS functions`,
+      ${allThere(AUDIT_FUNCTIONS)} AS functions`,
     [auditMigration],
   );
   const found = presence.parse(rows[0]);
@@ -212,19 +267,40 @@ export async function checkAuditSetup(query: Query, user: string, auditMigration
   if (answers.callsFunction) fail("the API's user can call a function of the history");
   if (!answers.functionsSafe) fail("a function of the history is not owned by the main user with a fixed search path");
   if (!answers.triggersOn) fail("a trigger of the history is missing or off");
+  // A database migrated up to a migration before the conditions has none of these yet.
+  const conditions = conditionPresence.parse((await query(CONDITION_PRESENCE, [conditionMigration ?? null])).rows[0]);
+  if (!conditions.conditionTable) {
+    if (conditions.conditionsRan) fail("the table of the conditions is missing");
+    return;
+  }
+  if (!conditions.functions) fail("a function of the conditions is missing");
+  const guarded = conditionAnswers.parse((await query(CONDITION_SETUP, [user])).rows[0]);
+  if (guarded.callsFunction) fail("the API's user can call a function of the conditions");
+  if (!guarded.functionsSafe) fail("a function of the conditions is not owned by the main user with a fixed search path");
+  if (!guarded.triggersOn) fail("a trigger of the conditions is missing or off");
+  if (!guarded.guardOn) fail("the guard of the conditions is missing or off");
 }
 
 const auditEntry = z.object({ tag: z.string(), when: z.int().min(0) });
 
-/** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
-export function auditMigrationMoment(contents: unknown): number | undefined {
+/** The moment of the migration with this tag, from Drizzle's journal, or nothing when the journal lacks it. */
+function migrationMoment(contents: unknown, tag: string): number | undefined {
   const parsed = z.object({ entries: z.array(auditEntry) }).safeParse(contents);
   if (!parsed.success) throw new MigrationRefused("The journal of the migrations is not valid.");
-  return parsed.data.entries.find((entry) => entry.tag === AUDIT_MIGRATION)?.when;
+  return parsed.data.entries.find((entry) => entry.tag === tag)?.when;
 }
 
 /** The migration that makes the history. */
 export const AUDIT_MIGRATION = "0010_audit_log";
+
+/** The migration that makes the conditions. */
+export const CONDITION_MIGRATION = "0013_claim_conditions";
+
+/** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
+export const auditMigrationMoment = (contents: unknown) => migrationMoment(contents, AUDIT_MIGRATION);
+
+/** The moment of the migration that makes the conditions, from Drizzle's journal, or nothing when the journal lacks it. */
+export const conditionMigrationMoment = (contents: unknown) => migrationMoment(contents, CONDITION_MIGRATION);
 
 const sameList = (first: readonly string[], second: readonly string[]) => JSON.stringify(first.toSorted()) === JSON.stringify(second.toSorted());
 
@@ -259,4 +335,41 @@ export function checkSameDatabase(main: DatabaseConfig, api: DatabaseConfig): vo
 /** Drizzle wraps the error of the database in one of its own, whose text holds the SQL. */
 export function originalError(error: unknown): unknown {
   return error instanceof Error && error.cause !== undefined ? error.cause : error;
+}
+
+/** The errors of a migration run that only met a lock of someone else: a deadlock, or a lock not taken in time. */
+export const LOCK_ERRORS = ["40P01", "55P03"] as const;
+
+/** The most runs of a migration, the first included. */
+export const MIGRATION_ATTEMPTS = 5;
+
+/** The wait before run `attempt` + 1: about 0.5, 1, 2 and 4 seconds, each a quarter shorter or longer at random. */
+export const retryWaitMs = (attempt: number, random: number) => Math.round(500 * 2 ** (attempt - 1) * (0.75 + random * 0.5));
+
+export type RetrySettings = {
+  /** Waits this many milliseconds. */
+  wait: (ms: number) => Promise<void>;
+  /** A number from 0 up to 1. */
+  random: () => number;
+  /** A run that met a lock is about to run again. */
+  onRetry: (attempt: number, code: string, waitMs: number) => void;
+};
+
+/**
+ * Runs `run` again when it failed only because of a lock, up to the most runs, after a growing wait. Every run of the
+ * migration changes the tables in one transaction and the rights in another, so a failed run leaves nothing behind.
+ * Any other error, and a lock error of the last run, is given back as it was.
+ */
+export async function retryOnLock<T>(run: () => Promise<T>, { wait, random, onRetry }: RetrySettings): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      const code = errorCode(originalError(error));
+      if (attempt >= MIGRATION_ATTEMPTS || !LOCK_ERRORS.some((lockError) => lockError === code)) throw error;
+      const waitMs = retryWaitMs(attempt, random());
+      onRetry(attempt, code, waitMs);
+      await wait(waitMs);
+    }
+  }
 }

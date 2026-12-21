@@ -8,6 +8,8 @@ import {
   createClaimLoads,
   ClaimSections,
   SectionStack,
+  blockedApproval,
+  DecisionForm,
   ownerFilterFor,
   OWNER_FILTER_NOT_AVAILABLE,
   UNASSIGNED,
@@ -18,6 +20,7 @@ import {
   detailsToReview,
   DETAILS_TO_REVIEW,
   heldAfterChange,
+  waitAfterConditionChange,
   searchOf,
   SHOW_EVERY_OWNER,
   SHOW_EVERY_STAGE,
@@ -587,6 +590,9 @@ describe("the decision on a claim", () => {
     expect(decisionMessage({ kind: "signed-out" })).toContain("Sign in again");
     expect(decisionMessage({ kind: "decided", claim: CLAIM })).toBeUndefined();
     expect(decisionMessage(undefined)).toBeUndefined();
+    expect(decisionMessage({ kind: "conditions-open", message: "Clear or waive every blocking condition before approving this claim." })).toBe(
+      "Clear or waive every blocking condition before approving this claim.",
+    );
   });
 
   it("draws the incident details, the stage, the owner, the decision, the documents and the history as sections without keys of their own, so they never share one", () => {
@@ -613,7 +619,7 @@ describe("the decision on a claim", () => {
     };
     const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
     for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "History"]) expect(html).toContain(text);
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
@@ -629,6 +635,84 @@ describe("the decision on a claim", () => {
     const checking = SectionStack({ ...props, pending: true, busy: false, onBusy: () => undefined });
     const held: unknown = checking.props.children;
     expect(Array.isArray(held) && [held.at(-2)?.props.pending, held.at(-1)?.props.pending]).toEqual([true, true]);
+  });
+
+  it("turns Approve off while blocking conditions are open, with the reason, and keeps Reject on", () => {
+    const form = (openBlocking?: number) =>
+      renderToStaticMarkup(<DecisionForm note="" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} openBlocking={openBlocking} />);
+    const approve = (html: string) => html.match(/<button([^>]*)>(?:(?!<\/button>).)*Approve</)?.[1] ?? "";
+    const reject = (html: string) => html.match(/<button([^>]*)>(?:(?!<\/button>).)*Reject</)?.[1] ?? "";
+    const one = form(1);
+    expect(one).toContain("Approve is off while 1 blocking condition is open. Clear or waive it first.");
+    expect([/ disabled=""/.test(approve(one)), / disabled=""/.test(reject(one))]).toEqual([true, false]);
+    expect(form(2)).toContain("Approve is off while 2 blocking conditions are open. Clear or waive them first.");
+    for (const html of [form(0), form()]) {
+      expect(html).not.toContain("Approve is off");
+      expect(/ disabled=""/.test(approve(html))).toBe(false);
+    }
+    expect([blockedApproval(undefined), blockedApproval(0)]).toEqual([undefined, undefined]);
+  });
+
+  it("passes the claim's count of open blocking conditions to the form", () => {
+    const html = renderToStaticMarkup(
+      <DecisionArea canDecide ownClaim={false} claim={{ ...OPEN, openBlockingConditions: 1 }} result={undefined} note="" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+    );
+    expect(html).toContain("Approve is off while 1 blocking condition is open.");
+  });
+
+  it("keeps the message of an approval refused for open conditions until a claim loaded after the answer", () => {
+    const refused = { kind: "conditions-open" as const, message: "Clear or waive every blocking condition before approving this claim." };
+    expect(resultAfterLoad(refused, OPEN, 2, 3)).toEqual(refused);
+    expect(resultAfterLoad(refused, OPEN, 3, 3)).toBeUndefined();
+  });
+
+  it("draws the conditions after the owner and before the decision, with the permissions of the person", () => {
+    const props = {
+      organisationId: 2,
+      claim: { ...OPEN, ownerId: null, owner: null, openBlockingConditions: 0 },
+      loadedAt: 0,
+      pending: false,
+      canDecide: true,
+      ownClaim: false,
+      canUpload: true,
+      canOwn: true,
+      canAssign: false,
+      canEdit: false,
+      canStage: false,
+      canClose: false,
+      canManage: true,
+      canClear: false,
+      canWaive: false,
+      personId: 6,
+      onAttempt: () => 1,
+      onAnswered: () => ({ at: 2, current: true }),
+      onChanged: () => undefined,
+      onReload: () => undefined,
+      note: "",
+      onNote: () => undefined,
+    };
+    const children: unknown = SectionStack({ ...props, busy: false, onBusy: () => undefined }).props.children;
+    const conditions = Array.isArray(children) ? children[3] : undefined;
+    expect(conditions?.props).toMatchObject({ canManage: true, canClear: false, canWaive: false, claim: props.claim, loadedAt: 0 });
+    const html = renderToStaticMarkup(<ClaimSections {...props} />);
+    expect(html.indexOf(">Owner<")).toBeLessThan(html.indexOf(">Conditions<"));
+    expect(html.indexOf(">Conditions<")).toBeLessThan(html.indexOf(">Decision<"));
+  });
+
+  it("holds every change after a confirmed change of a condition until the claim loaded again arrives, and shows a failed load", () => {
+    const loads = createClaimLoads();
+    const shownAt = loads.begin().started;
+    const answered = loads.answered(loads.attempt());
+    const waiting = waitAfterConditionChange(answered);
+    expect(waiting.reloading).toBe("after-change");
+    expect(sectionsReloading(waiting.at, shownAt)).toBe(true);
+    // The page's own reload path: the claim loaded again must not keep the old one when it fails.
+    loads.conflict();
+    const reload = loads.begin();
+    expect(reload.keepOnFailure).toBe(false);
+    const shown = { key: "2 7", outcome: { kind: "loaded" as const, value: OPEN }, startedAt: shownAt };
+    expect(afterLoad(shown, "2 7", { kind: "failed" }, reload.keepOnFailure, reload.started).outcome).toEqual({ kind: "failed" });
+    expect(sectionsReloading(waiting.at, reload.started)).toBe(false);
   });
 
   it("draws the incident details first, with Edit only for a role that may correct them", () => {

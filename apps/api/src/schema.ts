@@ -1,7 +1,7 @@
 // The tables. After a change here, "pnpm db:generate" writes the next file in migrations.
 
 import { sql } from "drizzle-orm";
-import { bigint, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 export const tenants = pgTable(
   "tenants",
@@ -166,6 +166,54 @@ export const claimAssignments = pgTable(
     check("claim_assignments_change", sql`${table.previousOwnerId} IS DISTINCT FROM ${table.ownerId}`),
     // The latest change of a claim.
     index("claim_assignments_tenant_id_claim_id_assigned_at").on(table.tenantId, table.claimId, table.assignedAt.desc(), table.id.desc()),
+  ],
+);
+
+/**
+ * The conditions of a claim: what must be satisfied before it can be approved, who chases it and by when. Who may move
+ * them is in roles.ts; the moves themselves, and the rules every writer keeps, are in 0013_claim_conditions.sql.
+ */
+export const claimConditions = pgTable(
+  "claim_conditions",
+  {
+    // By default, so the seed can still give its own ids. It then moves the sequence past them.
+    id: integer().primaryKey().generatedByDefaultAsIdentity({ name: "claim_conditions_id_seq" }),
+    tenantId: integer("tenant_id").notNull(),
+    claimId: integer("claim_id").notNull(),
+    // What is needed, such as a police report, and why.
+    title: text().notNull(),
+    reason: text().notNull(),
+    // Whether it holds up the approval while it is open or received.
+    blocking: boolean().notNull().default(true),
+    // The person who chases it, or nobody.
+    ownerId: integer("owner_id"),
+    dueOn: date("due_on"),
+    status: text().notNull().default("open"),
+    // The note of the latest move of the status, if it had one.
+    statusNote: text("status_note"),
+    createdBy: integer("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // Counts the changes. Only the database moves it, so every change names the version the person saw.
+    version: integer().notNull().default(1),
+  },
+  (table) => [
+    // Each row names its tenant, and the database checks it against the claim and every person. A seed of an older API
+    // deletes claims without knowing this table, so the rows go with their claim.
+    foreignKey({ name: "claim_conditions_claim", columns: [table.tenantId, table.claimId], foreignColumns: [claims.tenantId, claims.id] }).onDelete("cascade"),
+    foreignKey({ name: "claim_conditions_owner", columns: [table.tenantId, table.ownerId], foreignColumns: [people.tenantId, people.id] }),
+    foreignKey({ name: "claim_conditions_created_by", columns: [table.tenantId, table.createdBy], foreignColumns: [people.tenantId, people.id] }),
+    // The conditions of one claim, and the count of its open blocking ones.
+    index("claim_conditions_tenant_id_claim_id_id").on(table.tenantId, table.claimId, table.id),
+    // Counted in code points, as the API counts them.
+    check("claim_conditions_title", sql`char_length(${table.title}) BETWEEN 1 AND 120`),
+    check("claim_conditions_reason", sql`char_length(${table.reason}) BETWEEN 1 AND 1000`),
+    check("claim_conditions_status", sql`${table.status} IN ('open', 'received', 'cleared', 'waived')`),
+    check("claim_conditions_status_note", sql`char_length(${table.statusNote}) BETWEEN 1 AND 1000`),
+    // A waiver always says why, with more than spaces, tabs or newlines. A missing note counts as empty, as a check
+    // that comes out unknown would pass.
+    check("claim_conditions_waive_note", sql`${table.status} <> 'waived' OR coalesce(${table.statusNote}, '') ~ '[^[:space:]]'`),
+    check("claim_conditions_due_on", sql`${table.dueOn} >= '2000-01-01'`),
+    check("claim_conditions_version", sql`${table.version} >= 1`),
   ],
 );
 

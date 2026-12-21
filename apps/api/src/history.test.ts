@@ -52,6 +52,7 @@ const CLAIM: Claim = {
   assignBy: null,
   decideBy: null,
   stage: "filed",
+  openBlockingConditions: 0,
 };
 
 const AT = new Date("2026-12-21T14:05:00.000Z");
@@ -190,6 +191,31 @@ describe("pickFields", () => {
     for (const cause of ["water_leak", "hail_storm"]) expect(pickFields("claim.details_changed", { cause })).toEqual({ cause });
     for (const cause of ["Hail", "../x", "hail storm", "_hail", "x".repeat(41), 7]) expect(pickFields("claim.details_changed", { cause })).toEqual({});
     expect(pickFields("claim.details_changed", { incidentOn: "2026-02-30" })).toEqual({});
+  });
+
+  it("reads the keys of the three actions of conditions, and only those", () => {
+    expect(Object.keys(HISTORY_FIELDS["condition.added"])).toEqual(["title", "reason", "blocking", "status", "ownerId", "dueOn"]);
+    expect(Object.keys(HISTORY_FIELDS["condition.status_changed"])).toEqual(["title", "status", "statusNote"]);
+    expect(Object.keys(HISTORY_FIELDS["condition.details_changed"])).toEqual(["title", "ownerId", "dueOn"]);
+    const added = { title: "Police report", reason: "Made up", blocking: true, status: "open", ownerId: null, dueOn: "2026-12-28" };
+    expect(pickFields("condition.added", { ...added, version: 1, createdBy: 3 })).toEqual(added);
+    expect(pickFields("condition.status_changed", { title: "Police report", status: "waived", statusNote: "Made up", ownerId: 3 })).toEqual({
+      title: "Police report",
+      status: "waived",
+      statusNote: "Made up",
+    });
+  });
+
+  it("keeps a status of a condition of the right form even when it is not known yet, and drops any other, and a title past 120", () => {
+    for (const status of ["cleared", "on_hold"]) expect(pickFields("condition.status_changed", { status })).toEqual({ status });
+    for (const status of ["Cleared", "on hold", "_x", "x".repeat(41), null, 7]) expect(pickFields("condition.status_changed", { status })).toEqual({});
+    const title = "🌧".repeat(120);
+    expect(pickFields("condition.details_changed", { title })).toEqual({ title });
+    expect(pickFields("condition.details_changed", { title: `${title}🌧` })).toEqual({});
+    expect(pickFields("condition.details_changed", { title: "" })).toEqual({});
+    expect(pickFields("condition.status_changed", { statusNote: null })).toEqual({ statusNote: null });
+    expect(pickFields("condition.status_changed", { statusNote: "x".repeat(1_001) })).toEqual({});
+    expect(pickFields("condition.added", { blocking: "yes", dueOn: "2026-02-30", reason: "" })).toEqual({});
   });
 });
 

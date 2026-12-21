@@ -7,6 +7,8 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Claim, ClaimStore } from "./claims.js";
+import type { ConditionStore } from "./condition-store.js";
+import type { Condition } from "./conditions.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
 import type { HistoryStore } from "./history.js";
@@ -66,6 +68,24 @@ const CLAIM: Claim = {
   assignBy: null,
   decideBy: null,
   stage: "filed",
+  openBlockingConditions: 0,
+};
+
+/** Condition 9 of claim 4, open. */
+const CONDITION: Condition = {
+  id: 9,
+  claimId: 4,
+  title: "Vet or doctor's invoice",
+  reason: "Shows the treatment and what it cost.",
+  blocking: true,
+  status: "open",
+  statusNote: null,
+  ownerId: null,
+  owner: null,
+  dueOn: null,
+  createdBy: "Avery Example",
+  createdOn: "2026-12-01",
+  version: 1,
 };
 
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
@@ -105,6 +125,14 @@ function fakes() {
       { id: 3, name: "Avery Example" },
     ]),
   };
+  const conditions: ConditionStore = {
+    list: vi.fn(async () => [CONDITION]),
+    find: vi.fn(async () => CONDITION),
+    owners: vi.fn(async () => [{ id: 3, name: "Avery Example", role: "handler" as const }]),
+    add: vi.fn(async () => CONDITION),
+    change: vi.fn(async () => ({ ...CONDITION, ownerId: 3, owner: "Avery Example", version: 2 })),
+    move: vi.fn(async () => ({ ...CONDITION, status: "received", version: 2 })),
+  };
   const files: FileStore = {
     put: vi.fn(async () => undefined),
     open: vi.fn(async () => Readable.from([PDF])),
@@ -126,8 +154,9 @@ function fakes() {
     claims,
     documents: { store: documents, files, gate: createUploadGate() },
     history,
+    conditions,
   });
-  return { app, loadOverview, claims, documents, files, history };
+  return { app, loadOverview, claims, documents, files, history, conditions };
 }
 
 type App = ReturnType<typeof fakes>["app"];
@@ -142,6 +171,7 @@ async function signIn(app: App, email: string) {
 
 const BASE = "/api/v1/organisations/:organisationId";
 const DOCUMENTS = `${BASE}/claims/:claimId/documents`;
+const CONDITIONS = `${BASE}/claims/:claimId/conditions`;
 
 /** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
 const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
@@ -214,6 +244,32 @@ const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App,
     path: `${BASE}/claims/:claimId/history/download`,
     call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/history/download").set("Cookie", cookie),
   },
+  { method: "get", path: CONDITIONS, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/conditions").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: CONDITIONS,
+    call: (app, { cookie, csrf }) =>
+      request(app)
+        .post("/api/v1/organisations/1/claims/4/conditions")
+        .set("Cookie", cookie)
+        .set("X-CSRF-Token", csrf)
+        .send({ title: "Vet or doctor's invoice", reason: "Shows the treatment and what it cost.", blocking: true }),
+  },
+  {
+    method: "patch",
+    path: `${CONDITIONS}/:conditionId`,
+    call: (app, { cookie, csrf }) => request(app).patch("/api/v1/organisations/1/claims/4/conditions/9").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 1, ownerId: 3 }),
+  },
+  {
+    method: "post",
+    path: `${CONDITIONS}/:conditionId/status`,
+    call: (app, { cookie, csrf }) =>
+      request(app)
+        .post("/api/v1/organisations/1/claims/4/conditions/9/status")
+        .set("Cookie", cookie)
+        .set("X-CSRF-Token", csrf)
+        .send({ status: "received", currentStatus: "open", version: 1 }),
+  },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -237,6 +293,10 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`GET ${BASE}/claims/:claimId/history`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`GET ${BASE}/claims/:claimId/history/download`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${CONDITIONS}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`POST ${CONDITIONS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`PATCH ${CONDITIONS}/:conditionId`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
+  [`POST ${CONDITIONS}/:conditionId/status`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -279,7 +339,7 @@ describe("every role on every organisation route", () => {
 describe("the edit of the incident details", () => {
   it("changes nothing for an admin", async () => {
     const { app, claims } = fakes();
-    const route = ROUTES.find((item) => item.method === "patch");
+    const route = ROUTES.find((item) => item.method === "patch" && item.path === `${BASE}/claims/:claimId`);
     const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
     expect(res?.status).toBe(403);
     expect(claims.editDetails).not.toHaveBeenCalled();
@@ -298,23 +358,45 @@ describe("the move of a stage", () => {
   });
 });
 
+describe("the conditions", () => {
+  it.each(["post", "patch", "status"])("change nothing for an admin, by %s", async (kind) => {
+    const { app, conditions, claims } = fakes();
+    const route = ROUTES.find((item) =>
+      kind === "status" ? item.path.endsWith("/status") : item.method === kind && item.path.startsWith(CONDITIONS) && !item.path.endsWith("/status"),
+    );
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.status).toBe(403);
+    for (const method of [conditions.add, conditions.change, conditions.move, conditions.find, conditions.list, claims.find]) expect(method).not.toHaveBeenCalled();
+  });
+
+  it("give the list of possible owners only to a role that may change conditions", async () => {
+    const { app, conditions } = fakes();
+    const route = ROUTES.find((item) => item.method === "get" && item.path === CONDITIONS);
+    const admin = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(admin?.body.owners).toEqual([]);
+    expect(conditions.owners).not.toHaveBeenCalled();
+    const handler = await route?.call(app, await signIn(app, PEOPLE.handler.email));
+    expect(handler?.body.owners).toEqual([{ id: 3, name: "Avery Example", role: "handler" }]);
+  });
+});
+
 describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the seven read routes", () => {
-    expect(READS).toHaveLength(7);
+  it("covers the eight read routes", () => {
+    expect(READS).toHaveLength(8);
   });
 
   for (const route of READS) {
     it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
-      const { app, loadOverview, claims, documents, files, history } = fakes();
+      const { app, loadOverview, claims, documents, files, history, conditions } = fakes();
       const session = await signIn(app, PEOPLE.manager.email);
       refuseView.on = true;
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners]) {
         expect(method).not.toHaveBeenCalled();
       }
     });

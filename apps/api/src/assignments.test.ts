@@ -48,6 +48,7 @@ const claimOf = (ownerId: number | null): Claim => ({
   assignBy: null,
   decideBy: null,
   stage: "filed",
+  openBlockingConditions: 0,
 });
 
 /** A store whose change gives `changed`, and whose claim 4 of organisation 2 is `shown` when asked again. */

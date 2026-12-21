@@ -7,7 +7,11 @@ export type Role = (typeof ROLES)[number];
  * `claims.edit`: may correct the incident facts of a claim that is not decided yet. `claims.own`: may be a claim's
  * owner, and may take a claim nobody owns. `claims.assign`: may give any claim of the organisation to anyone who may
  * own claims, take it away again, and list those people. `claims.stage`: may move a claim's stage before its decision.
- * `claims.close`: may move a decided claim on, to paying or to closed.
+ * `claims.close`: may move a decided claim on, to paying or to closed. `conditions.manage`: may add a condition to an
+ * undecided claim, change its owner or due day, mark it received and send a received one back to open.
+ * `conditions.clear`: may clear an open or received condition and reopen a cleared one. `conditions.waive`: may waive
+ * an open or received condition, with a note, and reopen a waived one. A role with `conditions.waive` has
+ * `conditions.clear`, and one with `conditions.clear` has `conditions.manage`.
  */
 export const PERMISSIONS = [
   "claims.view",
@@ -19,6 +23,9 @@ export const PERMISSIONS = [
   "claims.assign",
   "claims.stage",
   "claims.close",
+  "conditions.manage",
+  "conditions.clear",
+  "conditions.waive",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -27,9 +34,21 @@ export type Permission = (typeof PERMISSIONS)[number];
  * apart from the people who decide claims.
  */
 const GRANTS: Record<Role, readonly Permission[]> = {
-  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage"],
-  adjuster: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage"],
-  manager: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign", "claims.stage", "claims.close"],
+  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage"],
+  adjuster: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage", "conditions.manage", "conditions.clear"],
+  manager: [
+    "claims.view",
+    "claims.file",
+    "claims.edit",
+    "documents.upload",
+    "claims.decide",
+    "claims.assign",
+    "claims.stage",
+    "claims.close",
+    "conditions.manage",
+    "conditions.clear",
+    "conditions.waive",
+  ],
   admin: ["claims.view"],
 };
 

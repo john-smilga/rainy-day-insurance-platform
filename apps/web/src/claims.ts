@@ -42,6 +42,8 @@ export interface Claim {
   decideBy?: string | null;
   /** Where the claim is in its handling, apart from its status. Missing from an older API. */
   stage?: string;
+  /** Its blocking conditions that are open or received, which hold up an approval. Missing from an older API. */
+  openBlockingConditions?: number;
 }
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
@@ -105,6 +107,7 @@ function fieldsOf(value: unknown): Map<string, unknown> | undefined {
 const isOptionalText = (value: unknown) => value === undefined || value === null || typeof value === "string";
 const isOptionalId = (value: unknown) => value === undefined || value === null || Number.isInteger(value);
 const isOptionalVersion = (value: unknown) => value === undefined || (typeof value === "number" && Number.isInteger(value) && value > 0);
+const isOptionalCount = (value: unknown) => value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= 0);
 
 export function isClaim(value: unknown): value is Claim {
   const fields = fieldsOf(value);
@@ -126,6 +129,7 @@ export function isClaim(value: unknown): value is Claim {
     optional &&
     ids &&
     isOptionalVersion(fields.get("detailsVersion")) &&
+    isOptionalCount(fields.get("openBlockingConditions")) &&
     (stage === undefined || typeof stage === "string")
   );
 }
@@ -427,7 +431,8 @@ export const NOTE_LIMIT = 1_000;
  * not make: their role does not allow it, or they filed the claim. "not-available" is any 404: the claim was
  * just loaded, so a 404 is an API without decisions, such as an older one. "unconfirmed" is an answer that never came,
  * or one that is no clear refusal, such as a server error: the decision may have been made. "details-changed" is a claim
- * whose incident details someone changed since the page loaded them: nothing was decided.
+ * whose incident details someone changed since the page loaded them: nothing was decided. "conditions-open" is an
+ * approval refused because a blocking condition is open, as one someone added or reopened meanwhile: nothing was decided.
  */
 export type DecisionResult =
   | { kind: "decided"; claim: Claim }
@@ -437,6 +442,7 @@ export type DecisionResult =
   | { kind: "older-api" }
   | { kind: "refused"; message: string }
   | { kind: "not-permitted"; message: string }
+  | { kind: "conditions-open"; message: string }
   | { kind: "signed-out" }
   | { kind: "not-available" }
   | { kind: "unconfirmed" };
@@ -477,6 +483,7 @@ export async function decideClaim(organisationId: number, claimId: number, actio
   if (response.status === 409) return error?.code === "details_changed" ? { kind: "details-changed" } : { kind: "already-decided" };
   // Only these are clear refusals. Any other answer says nothing about whether the decision was made.
   if (![400, 403, 415].includes(response.status)) return { kind: "unconfirmed" };
+  if (response.status === 403 && error?.code === "conditions_open") return { kind: "conditions-open", message: error.message };
   if (response.status === 403 && error !== undefined && (error.code === "not_permitted" || error.code === "own_claim")) return { kind: "not-permitted", message: error.message };
   // The API of this page refuses a decision with 400 only for a note, which the page checks before sending. Any other
   // 400 to a body with a version comes from an older API that does not know the field: nothing was decided, and the

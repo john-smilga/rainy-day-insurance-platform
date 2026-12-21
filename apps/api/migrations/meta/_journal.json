@@ -92,6 +92,13 @@
       "when": 1797871921701,
       "tag": "0012_claim_stages",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797874417163,
+      "tag": "0013_claim_conditions",
+      "breakpoints": true
     }
   ]
 }

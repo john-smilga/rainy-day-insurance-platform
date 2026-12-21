@@ -4,6 +4,7 @@ import { apiError, type ErrorAnswer } from "./errors.js";
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 import { currentRequestId } from "./log.js";
+import { originalError } from "./migrations.js";
 import { checkOrganisation, type FindOrganisation, LARGEST_ID, readId } from "./organisations.js";
 import { ROLES, type Role } from "./roles.js";
 import { type Stage, type StageMove, STAGES } from "./stages.js";
@@ -81,6 +82,11 @@ export type Claim = {
   decideBy: string | null;
   /** Where the claim is in its handling, one of `STAGES` when this API wrote it, apart from its decision status. */
   stage: string;
+  /**
+   * How many of its blocking conditions are open or received. While there are any, the claim cannot be approved. It also
+   * tells a client that this API has conditions.
+   */
+  openBlockingConditions: number;
 };
 
 /** Only the claims the signed-in person owns, or only those nobody owns. */
@@ -133,8 +139,8 @@ const FIELD_MESSAGES: Record<string, string> = {
 };
 
 /** PostgreSQL cannot keep a null character in text, so it is refused here instead of failing in the database. */
-const NULL_CHARACTER = "Remove the null character from this text.";
-const withoutNull = (text: string) => !text.includes("\u0000");
+export const NULL_CHARACTER = "Remove the null character from this text.";
+export const withoutNull = (text: string) => !text.includes("\u0000");
 
 export const badInput = (field: string | undefined, message?: string): ErrorAnswer =>
   apiError("bad_request", field === undefined ? {} : { field, message: message ?? FIELD_MESSAGES[field] ?? "This value is not valid." });
@@ -295,7 +301,8 @@ export type ClaimStore = {
   file(organisationId: number, claim: NewClaim, reportedOn: string, filerEmail: string, actor: AuditActor): Promise<Claim | undefined>;
   /**
    * Decides an undecided claim of the organisation, by the person of the organisation with this email. Nothing when no
-   * claim changed: it is not there, it was already decided, the person filed it, or there is no such person.
+   * claim changed: it is not there, it was already decided, the person filed it, it is an approval while a blocking
+   * condition is open or received, or there is no such person.
    */
   decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string, actor: AuditActor): Promise<Claim | undefined>;
   /**
@@ -374,7 +381,11 @@ const columns = (claims: string, latest = "latest") => `
   policies.deductible_cents AS "deductibleCents",
   ${claims}.assign_by::text AS "assignBy",
   ${claims}.decide_by::text AS "decideBy",
-  ${claims}.stage
+  ${claims}.stage,
+  (
+    SELECT count(*)::int FROM claim_conditions AS blocking
+    WHERE blocking.tenant_id = ${claims}.tenant_id AND blocking.claim_id = ${claims}.id AND blocking.blocking AND blocking.status IN ('open', 'received')
+  ) AS "openBlockingConditions"
 `;
 
 /**
@@ -457,7 +468,9 @@ const FILE = `
 // One statement, so of two people deciding at once only the first changes the row: the second waits for its lock, then
 // finds the claim decided. The person is looked up inside the organisation, so only someone of its own can decide, and
 // the statement itself keeps a person from deciding a claim they filed. A claim with no known filer can be decided. With
-// a version, only while the incident facts are still the ones the person saw.
+// a version, only while the incident facts are still the ones the person saw. No approval while a blocking condition of
+// the claim is open or received; the trigger of 0013_claim_conditions.sql holds that for every writer, and also refuses
+// an approval when such a condition was committed while this statement waited for the claim's lock.
 const DECIDE = `
   WITH decided AS (
     UPDATE claims
@@ -467,6 +480,10 @@ const DECIDE = `
       AND ($7::int IS NULL OR claims.details_version = $7::int)
       AND people.tenant_id = $1 AND people.email = $6
       AND claims.filed_by IS DISTINCT FROM people.id
+      AND ($3::text <> 'approved' OR NOT EXISTS (
+        SELECT 1 FROM claim_conditions AS blocking
+        WHERE blocking.tenant_id = $1 AND blocking.claim_id = $2 AND blocking.blocking AND blocking.status IN ('open', 'received')
+      ))
     RETURNING claims.*
   )
   SELECT ${columns("decided")}
@@ -594,9 +611,17 @@ const claimRow = z.object({
   decideBy: z.string().nullable(),
   // Any text, so a stage written by a newer API never fails a read.
   stage: z.string(),
+  openBlockingConditions: z.int().min(0),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
+
+/** Whether the error is the database refusing a write on this one rule, such as a guard of the conditions. */
+export function isRefusal(error: unknown, constraint: string): boolean {
+  const cause = originalError(error);
+  if (typeof cause !== "object" || cause === null || !("code" in cause) || !("constraint" in cause)) return false;
+  return cause.code === "23514" && cause.constraint === constraint;
+}
 
 /**
  * The claims in the database. Every write runs in a transaction of its own, which tells the triggers of the database
@@ -623,13 +648,20 @@ export function createClaimStore(query: Query, transaction: Transaction, request
       // One transaction, so a read that fails also undoes the decision, and the error answered is true. The read is a
       // statement of its own: a decision that waited for a change of owner made at the same moment would otherwise
       // answer the new owner with the history as it was before that change, which one statement cannot see.
-      return audited(transaction, actor, requestId(), async (inside) => {
-        const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase(), detailsVersion]);
-        const decided = readRows(rows)[0];
-        if (decided === undefined) return undefined;
-        const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
-        return readRows(fresh)[0] ?? decided;
-      });
+      try {
+        return await audited(transaction, actor, requestId(), async (inside) => {
+          const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase(), detailsVersion]);
+          const decided = readRows(rows)[0];
+          if (decided === undefined) return undefined;
+          const { rows: fresh } = await inside(FIND, [organisationId, claimId]);
+          return readRows(fresh)[0] ?? decided;
+        });
+      } catch (error) {
+        // A blocking condition committed while the approval waited for the claim's lock: the trigger refused it, so
+        // nothing changed, and the answer says why.
+        if (isRefusal(error, "claims_conditions_cleared")) return undefined;
+        throw error;
+      }
     },
     async editDetails(organisationId, claimId, { incidentOn, incidentPlace, cause }, version, editorEmail, roles, actor) {
       // As a decision: the read is a statement of its own in the same transaction, so an edit that waited for a change of
@@ -747,7 +779,9 @@ async function fileWith(
 
 /**
  * Approves or rejects a claim of the organisation, today, by the signed-in person, with an optional note. A claim that
- * was already decided cannot be decided again: that answers 409, as does the second of two decisions made at once.
+ * was already decided cannot be decided again: that answers 409, as does the second of two decisions made at once. An
+ * approval while a blocking condition is open or received answers 403 `conditions_open`; a rejection never waits for
+ * conditions.
  */
 export async function answerDecision(
   email: string,
@@ -775,6 +809,7 @@ export async function answerDecision(
   if (!UNDECIDED.includes(claim.status)) return apiError("already_decided");
   if (read.detailsVersion !== null && claim.detailsVersion !== read.detailsVersion) return apiError("details_changed");
   if (claim.filedById === checked.personId) return apiError("own_claim");
+  if (status === "approved" && claim.openBlockingConditions > 0) return apiError("conditions_open");
   // Still undecided, so the person was not found in the organisation, as when they were removed a moment ago.
   return apiError("no_organisation");
 }
