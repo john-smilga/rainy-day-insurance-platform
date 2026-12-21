@@ -5,6 +5,8 @@ dist
 .env.*
 !.env.example
 *.log
+# Documents uploaded to the API on a computer
+apps/api/.documents
 .DS_Store
 # Personal Claude Code overrides for one machine
 .claude/settings.local.json

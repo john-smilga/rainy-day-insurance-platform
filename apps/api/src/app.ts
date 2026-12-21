@@ -3,6 +3,18 @@ import express, { type Express, type Response } from "express";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
 import { type Answer, answerClaim, answerClaimList, answerFiling, type ClaimStore } from "./claims.js";
 import { type CheckDatabase, logError } from "./database.js";
+import {
+  answerDocumentList,
+  answerUpload,
+  type DocumentStore,
+  logDocumentFailure,
+  type OpenedDocument,
+  openDocument,
+  streamFile,
+  type UploadGate,
+} from "./documents/documents.js";
+import type { FileStore } from "./documents/file-store.js";
+import { readUpload } from "./documents/upload.js";
 import type { EnvironmentName } from "./environment-name.js";
 import { type ErrorAnswer, sendError } from "./errors.js";
 import { answerOrganisationOverview, type FindOrganisation } from "./organisations.js";
@@ -19,20 +31,36 @@ interface AppParts {
   organisations?: { find: FindOrganisation; loadOverview: LoadOrganisationOverview } | undefined;
   /** The claims of the organisations. Needed with `auth` and `organisations`. */
   claims?: ClaimStore | undefined;
+  /** The documents on the claims. Needed with `auth`, `organisations` and `claims`. Without `files`, nothing opens. */
+  documents?: { store: DocumentStore; files: FileStore | undefined; gate: UploadGate } | undefined;
 }
 
-/** Sends what an answer function gave, or 503 when the database could not be asked. */
-async function sendAnswer(res: Response, produce: () => Promise<Answer<unknown> | ErrorAnswer>): Promise<void> {
+/** Sends what an answer function gave, or 503 when the database, or what `logFailure` names, could not be asked. */
+async function sendAnswer(res: Response, produce: () => Promise<Answer<unknown> | ErrorAnswer>, logFailure: (error: unknown) => void = logError): Promise<void> {
   try {
     const { status, body } = await produce();
     res.status(status).json(body);
   } catch (error) {
-    logError(error);
+    logFailure(error);
     sendError(res, "unavailable");
   }
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims }: AppParts): Express {
+/** Streams a document's file, or sends the error. A failure after the first bytes can only end the connection. */
+async function sendDocument(res: Response, produce: () => Promise<OpenedDocument | ErrorAnswer>): Promise<void> {
+  let opened: OpenedDocument | ErrorAnswer;
+  try {
+    opened = await produce();
+  } catch (error) {
+    logDocumentFailure(error);
+    return sendError(res, "unavailable");
+  }
+  if (!("headers" in opened)) return void res.status(opened.status).json(opened.body);
+  res.status(opened.status).set(opened.headers);
+  await streamFile(opened.body, res);
+}
+
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -104,6 +132,33 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       auth.requireCsrf,
       express.json({ limit: "16kb" }),
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerFiling(user.email, req.params.organisationId, req.body, parts))),
+    );
+  }
+
+  if (auth && organisations && claims && documents) {
+    const parts = { find: organisations.find, claims, documents: documents.store, files: documents.files, gate: documents.gate };
+    const documentsPath = "/api/v1/organisations/:organisationId/claims/:claimId/documents";
+    app.get(
+      documentsPath,
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerDocumentList(user.email, req.params.organisationId, req.params.claimId, parts), logDocumentFailure),
+      ),
+    );
+    // The sign-in, the CSRF token and the claim are checked before a byte of the file is read.
+    app.post(
+      documentsPath,
+      auth.requireCsrf,
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerUpload(user.email, req.params.organisationId, req.params.claimId, () => readUpload(req, res), parts), logDocumentFailure),
+      ),
+    );
+    app.get(
+      `${documentsPath}/:documentId/content`,
+      auth.withPerson((req, res, user) =>
+        sendDocument(res, () =>
+          openDocument(user.email, req.params.organisationId, req.params.claimId, req.params.documentId, req.query.download === "1", parts),
+        ),
+      ),
     );
   }
 

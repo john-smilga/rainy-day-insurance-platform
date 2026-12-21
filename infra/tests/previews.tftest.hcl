@@ -6,6 +6,21 @@ mock_provider "aws" {
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }
+  override_resource {
+    target          = aws_s3_bucket.documents["production"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-production", bucket = "made-up-documents-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_s3_bucket.documents["staging"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-staging", bucket = "made-up-documents-staging" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_iam_role.preview_task["staging"]
+    values          = { arn = "arn:aws:iam::000000000000:role/preview-task" }
+    override_during = plan
+  }
   override_data {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
@@ -298,12 +313,22 @@ run "a_preview_has_no_sign_in_and_cannot_read_its_secret" {
   }
 
   assert {
+    condition     = jsondecode(aws_s3_object.preview_settings["staging"].content).taskRoleArn == "arn:aws:iam::000000000000:role/preview-task"
+    error_message = "The previews must run with a task role of their own, never with staging's, which may use the documents."
+  }
+
+  assert {
+    condition     = length([for variable in jsondecode(aws_s3_object.preview_settings["staging"].content).container.environment : variable if variable.name == "DOCUMENTS_BUCKET"]) == 0
+    error_message = "The container the previews share must not name a bucket."
+  }
+
+  assert {
     condition = [for statement in jsondecode(aws_iam_role_policy.preview["staging"].policy).Statement : statement.Resource if statement.Sid == "HandOverRoles"] == [[
       "arn:aws:iam::000000000000:role/preview-execution",
-      "arn:aws:iam::000000000000:role/staging-api",
+      "arn:aws:iam::000000000000:role/preview-task",
       "arn:aws:iam::000000000000:role/staging-migrate",
     ]]
-    error_message = "The preview role must no longer hand over the execution role of staging."
+    error_message = "The preview role may hand over only the roles of the previews and the migration role, never staging's API role."
   }
 
   assert {
@@ -332,7 +357,7 @@ run "without_staging_there_are_no_previews" {
   }
 
   assert {
-    condition     = length(aws_cloudfront_distribution.preview) + length(aws_iam_role.preview) + length(aws_s3_object.preview_settings) + length(aws_iam_role.preview_execution) == 0
+    condition     = length(aws_cloudfront_distribution.preview) + length(aws_iam_role.preview) + length(aws_s3_object.preview_settings) + length(aws_iam_role.preview_execution) + length(aws_iam_role.preview_task) == 0
     error_message = "Previews need staging."
   }
 }

@@ -29,8 +29,9 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
   const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0 };
   await query("BEGIN");
   try {
-    // Not TRUNCATE, which the user of the API may not do.
-    for (const table of ["claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
+    // Not TRUNCATE, which the user of the API may not do. Documents first: they point at claims and people. Their files
+    // stay in the store, as made-up uploads nothing points at any more.
+    for (const table of ["documents", "claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
     await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
     const people = makePeople(tenants);

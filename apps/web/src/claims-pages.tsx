@@ -27,6 +27,7 @@ import {
   statusFromSearch,
   UNCONFIRMED_MESSAGE,
 } from "./claims";
+import { DocumentsSection } from "./documents-section";
 import { centsFromDollars, money } from "./money";
 import type { Organisation, Session } from "./session";
 
@@ -98,7 +99,8 @@ export function ClaimsGate({
   children,
 }: {
   session: Session | "loading";
-  children: (organisation: Organisation, confirmedBy: Session) => ReactNode;
+  /** `pending` is true while the session is checked again, when the content stays but must not act. */
+  children: (organisation: Organisation, confirmedBy: Session, pending: boolean) => ReactNode;
 }) {
   const [held, setHeld] = useState<Held>();
   const next = holdThroughRecheck(held, session);
@@ -108,7 +110,7 @@ export function ClaimsGate({
   if (next !== undefined) {
     return (
       <HeldContent key={next.owner} pending={session === "loading"}>
-        {children(next.organisation, next.confirmedBy)}
+        {children(next.organisation, next.confirmedBy, session === "loading")}
       </HeldContent>
     );
   }
@@ -409,7 +411,7 @@ export function ClaimDetails({ outcome }: { outcome: Outcome<Claim> | "loading" 
   );
 }
 
-function ClaimDetail({ organisation, id }: { organisation: Organisation; id: number | undefined }) {
+function ClaimDetail({ organisation, id, pending }: { organisation: Organisation; id: number | undefined; pending: boolean }) {
   const key = `${organisation.id} ${id ?? ""}`;
   const [shown, setShown] = useState<{ key: string; outcome: Outcome<Claim> }>();
   const outcome = id === undefined ? { kind: "not-found" as const } : shown?.key === key ? shown.outcome : "loading";
@@ -423,7 +425,14 @@ function ClaimDetail({ organisation, id }: { organisation: Organisation; id: num
     return () => controller.abort();
   }, [organisation.id, id, key]);
 
-  return <ClaimDetails outcome={outcome} />;
+  return (
+    <>
+      <ClaimDetails outcome={outcome} />
+      {outcome !== "loading" && outcome.kind === "loaded" && (
+        <DocumentsSection key={`${organisation.id} ${outcome.value.id}`} organisationId={organisation.id} claimId={outcome.value.id} pending={pending} />
+      )}
+    </>
+  );
 }
 
 export function ClaimDetailPage({ session, id }: { session: Session | "loading"; id: number | undefined }) {
@@ -433,7 +442,7 @@ export function ClaimDetailPage({ session, id }: { session: Session | "loading";
       <Text className="mt-2">
         <TextLink href="/claims">Back to the claims</TextLink>
       </Text>
-      <ClaimsGate session={session}>{(organisation) => <ClaimDetail organisation={organisation} id={id} />}</ClaimsGate>
+      <ClaimsGate session={session}>{(organisation, _confirmedBy, pending) => <ClaimDetail organisation={organisation} id={id} pending={pending} />}</ClaimsGate>
     </>
   );
 }

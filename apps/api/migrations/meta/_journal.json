@@ -36,6 +36,13 @@
       "when": 1797809801293,
       "tag": "0004_claim_numbers",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797812616657,
+      "tag": "0005_claim_documents",
+      "breakpoints": true
     }
   ]
 }

@@ -5,6 +5,16 @@ mock_provider "aws" {
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }
+  override_resource {
+    target          = aws_s3_bucket.documents["production"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-production", bucket = "made-up-documents-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_s3_bucket.documents["staging"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-staging", bucket = "made-up-documents-staging" }
+    override_during = plan
+  }
   override_data {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
@@ -103,8 +113,9 @@ run "the_api_gets_the_production_database_and_no_password" {
       { name = "MAIN_DATABASE_SECRET_ARN", value = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-production" },
       { name = "COGNITO_USER_POOL_ID", value = "us-east-1_MadeUp" },
       { name = "COGNITO_CLIENT_ID", value = "madeupclient" },
+      { name = "DOCUMENTS_BUCKET", value = "made-up-documents-production" },
     ]
-    error_message = "The container must get where the database is, only where its password is kept, and its sign-in."
+    error_message = "The container must get where the database is, only where its password is kept, its sign-in and its documents."
   }
 
   assert {

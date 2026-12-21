@@ -153,7 +153,7 @@ resource "aws_ecs_task_definition" "api" {
 
   # The API gets the secret of its app client from ECS, which reads it with the execution role.
   container_definitions = jsonencode([merge(local.api_containers[each.key], {
-    environment = concat(local.api_containers[each.key].environment, local.api_sign_in_settings[each.key])
+    environment = concat(local.api_containers[each.key].environment, local.api_sign_in_settings[each.key], local.api_documents_settings[each.key])
     secrets     = [{ name = "COGNITO_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.sign_in_client[each.key].arn }]
   })])
 }
@@ -270,6 +270,7 @@ resource "aws_ecs_service" "api" {
 
   depends_on = [
     aws_iam_role_policy.api,
+    aws_iam_role_policy.api_documents,
     aws_iam_role_policy.execution,
     aws_lb_listener.https,
     aws_route.nat,

@@ -11,8 +11,11 @@ const ERRORS = {
   csrf_failed: { status: 403, message: "The request did not carry the token of this session." },
   no_organisation: { status: 403, message: "Your account has no organisation." },
   not_found: { status: 404, message: "Not found." },
+  file_too_large: { status: 413, message: "Choose a file of up to 10 MB." },
+  unsupported_file: { status: 415, message: "Choose a PDF, JPEG or PNG file." },
   unknown_policy: { status: 422, message: "Your organisation has no policy with this number." },
   too_many_tries: { status: 429, message: "Too many tries. Wait a few minutes, then try again." },
+  busy: { status: 429, message: "Another file is being uploaded. Try again in a moment." },
   failed: { status: 500, message: "Something went wrong." },
   unavailable: { status: 503, message: "This is not available right now." },
 } as const;

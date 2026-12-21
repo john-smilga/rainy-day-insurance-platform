@@ -1,7 +1,7 @@
 // The tables. After a change here, "pnpm db:generate" writes the next file in migrations.
 
 import { sql } from "drizzle-orm";
-import { check, date, foreignKey, index, integer, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { check, date, foreignKey, index, integer, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 export const tenants = pgTable("tenants", {
   id: integer().primaryKey(),
@@ -47,6 +47,8 @@ export const claims = pgTable(
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
     foreignKey({ name: "claims_policy", columns: [table.tenantId, table.policyId], foreignColumns: [policies.tenantId, policies.id] }),
+    // Lets the documents of a claim name its tenant, which the database then checks.
+    unique("claims_tenant_id_id").on(table.tenantId, table.id),
     index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
     // The list of an organisation's claims, newest first.
     index("claims_tenant_id_reported_on_id").on(table.tenantId, table.reportedOn.desc().nullsFirst(), table.id.desc().nullsFirst()),
@@ -69,4 +71,31 @@ export const people = pgTable(
     name: text().notNull(),
   },
   (table) => [check("people_email", sql`${table.email} = lower(${table.email})`)],
+);
+
+/** The files kept on a claim. The file itself is in the document store under a key made of the tenant, claim and id. */
+export const documents = pgTable(
+  "documents",
+  {
+    // Made by the API before the file is stored, so the file and its row share it.
+    id: uuid().primaryKey(),
+    tenantId: integer("tenant_id").notNull(),
+    claimId: integer("claim_id").notNull(),
+    fileName: text("file_name").notNull(),
+    contentType: text("content_type").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    uploadedBy: integer("uploaded_by")
+      .notNull()
+      .references(() => people.id),
+  },
+  (table) => [
+    // A document names its tenant too, and the database checks that it is the tenant of the claim.
+    foreignKey({ name: "documents_claim", columns: [table.tenantId, table.claimId], foreignColumns: [claims.tenantId, claims.id] }),
+    // The list of a claim's documents, newest first.
+    index("documents_tenant_id_claim_id_created_at").on(table.tenantId, table.claimId, table.createdAt.desc()),
+    check("documents_content_type", sql`${table.contentType} IN ('application/pdf', 'image/webp')`),
+    check("documents_size_bytes", sql`${table.sizeBytes} > 0 AND ${table.sizeBytes} <= 10485760`),
+    check("documents_file_name", sql`char_length(${table.fileName}) BETWEEN 1 AND 200`),
+  ],
 );
