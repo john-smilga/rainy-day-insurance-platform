@@ -30,6 +30,7 @@ import { answerOrganisationOverview, type FindOrganisation } from "./organisatio
 import type { LoadOrganisationOverview, LoadOverview } from "./overview.js";
 import { answerError, requestLog } from "./request-log.js";
 import { answerStageMove } from "./stages.js";
+import { answerTasks, type TaskStore } from "./tasks.js";
 
 interface AppParts {
   checkDatabase: CheckDatabase;
@@ -49,6 +50,8 @@ interface AppParts {
   conditions?: ConditionStore | undefined;
   /** The library of standard conditions of each organisation. Needed with `auth` and `organisations`. */
   templates?: TemplateStore | undefined;
+  /** The tasks of each person, worked out from the claims and conditions. Needed with `auth`, `organisations` and `claims`. */
+  tasks?: TaskStore | undefined;
 }
 
 /**
@@ -225,7 +228,7 @@ export async function sendHistoryFile(
   }
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions, templates }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions, templates, tasks }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -461,6 +464,16 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       jsonOrNoBody,
       express.json({ limit: "8kb" }),
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerTemplateChange(user.email, req.params.organisationId, req.params.templateId, req.body, parts))),
+    );
+  }
+
+  // Tasks are worked out from the claims and conditions on every request; nothing is stored. Each task is done through
+  // the route of its claim or condition.
+  if (auth && organisations && claims && tasks) {
+    const parts = { find: organisations.find, tasks };
+    app.get(
+      "/api/v1/organisations/:organisationId/tasks",
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerTasks(user.email, req.params.organisationId, req.query, parts))),
     );
   }
 

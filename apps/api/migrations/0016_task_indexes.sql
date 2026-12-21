@@ -1,0 +1,2 @@
+CREATE INDEX "claim_conditions_open_tenant_id_owner_id_due_on" ON "claim_conditions" USING btree ("tenant_id","owner_id","due_on","id") WHERE "claim_conditions"."status" = 'open';--> statement-breakpoint
+CREATE INDEX "claims_undecided_tenant_id_owner_id_decide_by" ON "claims" USING btree ("tenant_id","owner_id","decide_by","id") WHERE "claims"."status" IN ('open', 'in review');

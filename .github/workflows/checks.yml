@@ -611,6 +611,8 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
           test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          # The two partial indexes of the task list, each with its condition. The quotes inside are left out for the shell.
+          test "$(query "SELECT string_agg(replace(indexdef, chr(39), ''), ' | ' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('claim_conditions_open_tenant_id_owner_id_due_on', 'claims_undecided_tenant_id_owner_id_decide_by')")" = 'CREATE INDEX claim_conditions_open_tenant_id_owner_id_due_on ON public.claim_conditions USING btree (tenant_id, owner_id, due_on, id) WHERE (status = open::text) | CREATE INDEX claims_undecided_tenant_id_owner_id_decide_by ON public.claims USING btree (tenant_id, owner_id, decide_by, id) WHERE (status = ANY (ARRAY[open::text, in review::text]))'
           test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
           test "$(query 'SELECT last_audit_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM audit_log')"
 
@@ -1869,11 +1871,14 @@ jobs:
           import { answerOrganisationOverview, createOrganisationLookup } from "/app/dist/organisations.js";
           import { createOrganisationOverview } from "/app/dist/overview.js";
           import { answerStageMove } from "/app/dist/stages.js";
+          import { createTaskStore } from "/app/dist/task-store.js";
+          import { answerTasks } from "/app/dist/tasks.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
           const find = createOrganisationLookup(query);
           const store = createClaimStore(query, createTransaction(pool));
+          const taskParts = { find, tasks: createTaskStore(query) };
           const parts = { find, store };
           const documentParts = { find, claims: store, documents: createDocumentStore(query, createTransaction(pool)), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const conditionParts = { find, claims: store, conditions: createConditionStore(query, createTransaction(pool)) };
@@ -1913,6 +1918,7 @@ jobs:
               ensure((await answerClaimList(item.email, own(item), {}, parts)).status === 200, `${item.email} sees the list`);
               ensure((await answerClaim(item.email, own(item), claim, parts)).status === 200, `${item.email} sees a claim`);
               ensure((await answerDocumentList(item.email, own(item), claim, documentParts)).status === 200, `${item.email} sees the documents`);
+              ensure((await answerTasks(item.email, own(item), {}, taskParts)).status === 200, `${item.email} sees their tasks`);
             }
 
             // 2. Filing.
@@ -2084,6 +2090,7 @@ jobs:
                 await answerTemplateList(item.email, organisation, libraryParts),
                 await answerTemplateAdding(item.email, organisation, { title: "Made-up entry", reason: "Made-up reason", blocking: true, dueInDays: null }, libraryParts),
                 await answerTemplateChange(item.email, organisation, "1", { version: 1, active: false }, libraryParts),
+                await answerTasks(item.email, organisation, {}, taskParts),
               ];
               ensure(answers.every(notFound), `${item.email} gets 404 at every route of the other organisation`);
               ensure(!read.called, `the file ${item.email} sent to the other organisation is never read`);
@@ -3775,6 +3782,280 @@ jobs:
           # 9. A new seed leaves nothing of the above.
           seed
           test "$(query 'SELECT count(*) FROM condition_documents')" = 0
+          test "$(rows)" = "$SEEDED"
+      - name: "Tasks: each person's list from conditions, deadlines, owners and stages, with counts, pages and actions, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled. The main user only
+          # works out the expected tasks by the rules, written here apart from the API's statement, and adds a made-up person.
+          docker exec -i --env MAIN_DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import pg from "pg";
+          import { answerAssignment, answerTaking } from "/app/dist/assignments.js";
+          import { answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { createConditionStore } from "/app/dist/condition-store.js";
+          import { answerConditionAdding, answerConditionMove } from "/app/dist/conditions.js";
+          import { readDatabaseConfig, readMainDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { answerStageMove } from "/app/dist/stages.js";
+          import { createTaskStore, TASKS } from "/app/dist/task-store.js";
+          import { answerTasks, encodeTaskCursor, isReviewer, kindsFor, REVIEWER_ROLES, TASK_KINDS } from "/app/dist/tasks.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const main = new pg.Pool(poolSettings(readMainDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const asMain = async (sql, values) => (await main.query(sql, values)).rows;
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const parts = { find, store };
+          const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction) };
+          const taskParts = { find, tasks: createTaskStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const fieldOf = (answer) => answer.body?.error?.field;
+          const today = new Date().toISOString().slice(0, 10);
+          const tasksOf = (person, query = {}, organisation = String(person.tenantId)) => inRequest(() => answerTasks(person.email, organisation, query, taskParts));
+          const keyOf = (task) => `${task.kind} ${task.claimId} ${task.condition?.id ?? 0}`;
+          const isWhole = (value) => Number.isInteger(value) && value >= 0;
+          /** Every page of a person's tasks under the query, joined, with the first page's answer. */
+          async function allPages(person, query = {}) {
+            const first = await tasksOf(person, { ...query, limit: "5" });
+            const tasks = [...(first.body.data ?? [])];
+            let cursor = first.body.nextCursor;
+            for (let pages = 1; cursor && pages < 500; pages += 1) {
+              const next = await tasksOf(person, { ...query, limit: "5", cursor });
+              ensure(next.status === 200 && next.body.data.length <= 5, `page ${pages + 1} of ${person.email}'s tasks loads`);
+              tasks.push(...next.body.data);
+              cursor = next.body.nextCursor;
+            }
+            return { first, tasks };
+          }
+          // The expected tasks of one person, by the rules, with the roles named here rather than read from the API.
+          const EXPECTED = `
+            WITH me AS (SELECT id, tenant_id, role FROM people WHERE id = $1),
+            undecided AS (SELECT claims.* FROM claims, me WHERE claims.tenant_id = me.tenant_id AND claims.status IN ('open', 'in review'))
+            SELECT 'condition' AS kind, c.claim_id, c.id AS condition_id, c.due_on::text AS due
+            FROM claim_conditions AS c JOIN undecided AS u ON u.tenant_id = c.tenant_id AND u.id = c.claim_id, me
+            WHERE me.role IN ('handler', 'adjuster', 'manager') AND c.owner_id = me.id AND c.status = 'open'
+            UNION ALL
+            SELECT 'deadline', u.id, 0, u.decide_by::text FROM undecided AS u, me
+            WHERE me.role IN ('handler', 'adjuster') AND u.owner_id = me.id AND u.decide_by < $2::date
+            UNION ALL
+            SELECT 'unassigned', u.id, 0, u.assign_by::text FROM undecided AS u, me
+            WHERE me.role = 'manager' AND u.owner_id IS NULL
+            UNION ALL
+            SELECT 'review', u.id, 0, u.decide_by::text FROM undecided AS u LEFT JOIN people AS o ON o.tenant_id = u.tenant_id AND o.id = u.owner_id, me
+            WHERE u.stage = 'in_review' AND u.filed_by IS DISTINCT FROM me.id AND (
+              (me.role = 'adjuster'
+                AND (u.owner_id IS NULL OR u.owner_id = me.id OR o.role <> 'adjuster' OR u.owner_id = u.filed_by)
+                AND NOT coalesce(u.owner_id = me.id AND u.decide_by < $2::date, false))
+              OR (me.role = 'manager' AND NOT EXISTS (
+                SELECT 1 FROM people AS r WHERE r.tenant_id = u.tenant_id AND r.role = 'adjuster' AND r.id IS DISTINCT FROM u.filed_by
+              ))
+            )
+          `;
+          const expectedOf = async (person) => asMain(EXPECTED, [person.id, today]);
+          const RANKS = Object.fromEntries(TASK_KINDS.map((kind, rank) => [kind, rank]));
+          const sortKey = (task) => [task.dueOn ?? "9999-12-31", RANKS[task.kind], task.claimId, task.condition?.id ?? 0];
+          const before = (a, b) => {
+            for (let index = 0; index < 4; index += 1) {
+              if (a[index] < b[index]) return true;
+              if (a[index] > b[index]) return false;
+            }
+            return false;
+          };
+          const reviewIn = async (person, claim) => (await allPages(person, { show: "review" })).tasks.find((task) => task.claimId === claim);
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+            const newClaim = async (who, at) =>
+              (await inRequest(() => answerFiling(who.email, "1", { policyNumber: policies[at].policyNumber, description: "Made-up storm damage to the made-up shed", amountCents: 4_200 }, parts))).body.id;
+            const toReview = (who, claim, from = "filed") => inRequest(() => answerStageMove(who.email, "1", String(claim), { stage: "in_review", currentStage: from }, parts));
+
+            // 1. One task of each kind in organisation 1, whatever the seed: a claim nobody owns, a claim in review nobody
+            // owns, and two open conditions avery chases on a claim avery owns, one due today and one with no due date.
+            const unassigned = await newClaim(avery, 70);
+            const review = await newClaim(avery, 71);
+            ensure((await toReview(avery, review)).status === 200, "avery moves a claim to in review");
+            const owned = await newClaim(avery, 72);
+            ensure((await inRequest(() => answerTaking(avery.email, "1", String(owned), {}, parts))).status === 200, "avery takes a claim");
+            const dueToday = await inRequest(() =>
+              answerConditionAdding(avery.email, "1", String(owned), { title: "Made-up photos of the shed", reason: "Made-up reason", blocking: true, ownerId: avery.id, dueOn: today }, conditionParts),
+            );
+            const undated = await inRequest(() =>
+              answerConditionAdding(avery.email, "1", String(owned), { title: "Made-up repair quote", reason: "Made-up reason", blocking: false, ownerId: avery.id }, conditionParts),
+            );
+            ensure(dueToday.status === 201 && undated.status === 201, "avery adds two conditions avery chases");
+            const averyAll = await allPages(avery);
+            const todayTask = averyAll.tasks.find((task) => task.condition?.id === dueToday.body.id);
+            const undatedTask = averyAll.tasks.find((task) => task.condition?.id === undated.body.id);
+            ensure(todayTask?.kind === "condition" && todayTask.dueOn === today && todayTask.overdue === false, "the condition due today is avery's task, not overdue");
+            ensure(todayTask?.condition.version === 1 && todayTask.condition.title === "Made-up photos of the shed" && todayTask.condition.blocking === true, "the task names the condition and its version");
+            ensure(undatedTask?.dueOn === null && undatedTask.overdue === false, "the condition without a due date is avery's task, not overdue");
+            ensure(averyAll.tasks.at(-1)?.condition?.id === undated.body.id, "the condition without a due date comes last");
+            ensure((await reviewIn(morgan, review))?.ownerId === null, "the claim in review nobody owns is morgan's review task");
+            ensure((await allPages(jordan, { show: "unassigned" })).tasks.some((task) => task.claimId === unassigned), "the claim nobody owns is jordan's task");
+            const noDeadlines = await tasksOf(jordan, { show: "deadline" });
+            ensure(noDeadlines.status === 200 && noDeadlines.body.data.length === 0 && noDeadlines.body.show === "deadline", "jordan, who gets no deadlines, gets an empty page under that filter");
+            ensure(Object.keys(noDeadlines.body.counts).sort().join() === "all,condition,deadline,overdue,review,unassigned" && Object.values(noDeadlines.body.counts).every(isWhole), "the empty page still gives six whole counts");
+
+            // 2. and 3. Every person of the first two organisations: all pages of five joined are exactly the tasks the rules
+            // give, once each, in order, with their counts and kinds.
+            const KINDS = { avery: "condition,deadline", morgan: "condition,deadline,review", jordan: "condition,unassigned,review", quinn: "", taylor: "condition,deadline", casey: "condition,deadline,review", riley: "condition,unassigned,review", drew: "" };
+            for (const item of people.filter((one) => one.tenantId <= 2)) {
+              const name = item.email.split("@")[0];
+              const expected = await expectedOf(item);
+              const { first, tasks } = await allPages(item);
+              ensure(first.status === 200 && first.body.today === today, `${name} gets the tasks of today`);
+              const keys = tasks.map(keyOf);
+              ensure(new Set(keys).size === keys.length, `${name}'s pages repeat no task`);
+              const wanted = expected.map((row) => `${row.kind} ${row.claim_id} ${row.condition_id}`);
+              ensure(keys.length === wanted.length && wanted.every((key) => keys.includes(key)), `${name}'s pages are exactly the expected ${wanted.length} tasks, not ${keys.length}`);
+              const dueOf = new Map(expected.map((row) => [`${row.kind} ${row.claim_id} ${row.condition_id}`, row.due]));
+              ensure(tasks.every((task) => dueOf.get(keyOf(task)) === task.dueOn && task.overdue === (task.dueOn !== null && task.dueOn < today)), `${name}'s tasks have their due dates and overdue flags`);
+              const counted = { all: wanted.length, overdue: expected.filter((row) => row.due !== null && row.due < today).length };
+              for (const kind of TASK_KINDS) counted[kind] = expected.filter((row) => row.kind === kind).length;
+              ensure(JSON.stringify(first.body.counts) === JSON.stringify(counted), `${name}'s counts are ${JSON.stringify(counted)}, not ${JSON.stringify(first.body.counts)}`);
+              ensure(first.body.kinds.join() === KINDS[name], `${name}'s kinds are ${KINDS[name]}`);
+              ensure(tasks.every((task, index) => index === 0 || before(sortKey(tasks[index - 1]), sortKey(task))), `${name}'s tasks come by due date, kind, claim and condition`);
+              if (KINDS[name] === "") ensure(tasks.length === 0 && first.body.counts.all === 0, `${name} has no tasks`);
+            }
+            ensure((await expectedOf(avery)).some((row) => row.kind === "deadline") && (await expectedOf(jordan)).some((row) => row.kind === "review"), "the seed gives deadlines and reviews to check");
+
+            // 4. Filters, and what they refuse.
+            for (const item of [avery, morgan, jordan]) {
+              const name = item.email.split("@")[0];
+              const all = (await allPages(item)).tasks;
+              const overdue = (await allPages(item, { show: "overdue" })).tasks;
+              ensure(JSON.stringify(overdue.map(keyOf)) === JSON.stringify(all.filter((task) => task.dueOn !== null && task.dueOn < today).map(keyOf)), `${name}'s overdue filter gives exactly the overdue tasks`);
+              for (const kind of TASK_KINDS) {
+                const only = (await allPages(item, { show: kind })).tasks;
+                ensure(JSON.stringify(only.map(keyOf)) === JSON.stringify(all.filter((task) => task.kind === kind).map(keyOf)), `${name}'s ${kind} filter gives exactly that kind`);
+              }
+            }
+            const overdueCursor = encodeTaskCursor({ due: today, rank: 0, claimId: 1, conditionId: 0, show: "overdue" });
+            for (const [query, field] of [
+              [{ show: "review", cursor: overdueCursor }, "cursor"],
+              [{ cursor: "made-up-cursor" }, "cursor"],
+              [{ show: "everything" }, "show"],
+              [{ limit: "51" }, "limit"],
+            ]) {
+              const refused = await tasksOf(morgan, query);
+              ensure(refused.status === 400 && fieldOf(refused) === field, `${JSON.stringify(query)} is refused on ${field}`);
+            }
+
+            // 5. One organisation only.
+            const across = await tasksOf(riley, {}, "1");
+            ensure(across.status === 404 && codeOf(across) === "not_found", "riley gets 404 under organisation 1");
+            const tenantOf = new Map((await asMain("SELECT id, tenant_id FROM claims WHERE tenant_id IN (1, 2)")).map((row) => [row.id, row.tenant_id]));
+            for (const item of people.filter((one) => one.tenantId <= 2)) {
+              const { tasks } = await allPages(item);
+              ensure(tasks.every((task) => tenantOf.get(task.claimId) === item.tenantId), `every task of ${item.email} names a claim of its own organisation`);
+            }
+
+            // 6. A claim its only adjuster filed and owns: never morgan's to review, so it falls to jordan, with its owner.
+            const ownFiling = await newClaim(morgan, 73);
+            ensure((await inRequest(() => answerTaking(morgan.email, "1", String(ownFiling), {}, parts))).status === 200, "morgan takes the claim morgan filed");
+            ensure((await toReview(avery, ownFiling)).status === 200, "avery moves it to in review");
+            ensure((await reviewIn(morgan, ownFiling)) === undefined, "morgan does not review the claim morgan filed");
+            ensure((await reviewIn(jordan, ownFiling))?.ownerId === morgan.id, "jordan reviews it, owned by morgan");
+            const [seeded] = await asMain(
+              "SELECT id FROM claims WHERE tenant_id = 1 AND stage = 'in_review' AND status IN ('open', 'in review') AND owner_id = $1 AND filed_by = $1 ORDER BY id LIMIT 1",
+              [morgan.id],
+            );
+            ensure(seeded !== undefined, "the seed holds a claim in review that morgan filed and owns");
+            ensure((await reviewIn(jordan, seeded?.id)) !== undefined && (await reviewIn(morgan, seeded?.id)) === undefined, "jordan, not morgan, reviews the seed's claim morgan filed");
+
+            // 6a. With a second adjuster, both claims are theirs to review, and leave jordan's list.
+            const [second] = await asMain(
+              "INSERT INTO people (id, tenant_id, email, name, role) VALUES ((SELECT max(id) + 1 FROM people), 1, 'second-adjuster@example.com', 'Made-up Second Adjuster', 'adjuster') RETURNING id, tenant_id AS \"tenantId\", email",
+            );
+            for (const claim of [ownFiling, seeded?.id]) {
+              ensure((await reviewIn(second, claim)) !== undefined, `the second adjuster reviews claim ${claim}`);
+              ensure((await reviewIn(jordan, claim)) === undefined, `claim ${claim} leaves jordan's list`);
+            }
+
+            // 7. The actions of the page, through the routes that already exist.
+            const conditionsBefore = (await tasksOf(avery)).body.counts.condition;
+            const received = await inRequest(() =>
+              answerConditionMove(avery.email, "1", String(owned), String(todayTask?.condition.id), { status: "received", currentStatus: "open", version: todayTask?.condition.version }, conditionParts),
+            );
+            ensure(received.status === 200 && received.body.status === "received", "avery marks the condition received with the task's version");
+            const afterReceived = await allPages(avery);
+            ensure(!afterReceived.tasks.some((task) => task.condition?.id === dueToday.body.id), "the received condition leaves avery's list");
+            ensure(afterReceived.first.body.counts.condition === conditionsBefore - 1, "avery's condition count is one less");
+            const again = await inRequest(() =>
+              answerConditionMove(avery.email, "1", String(owned), String(todayTask?.condition.id), { status: "received", currentStatus: "open", version: todayTask?.condition.version }, conditionParts),
+            );
+            ensure(again.status === 409 && codeOf(again) === "condition_changed", "the same move again with the old version is told someone came first");
+            ensure((await inRequest(() => answerTaking(morgan.email, "1", String(review), {}, parts))).status === 200, "morgan takes the claim in review");
+            ensure((await reviewIn(morgan, review))?.ownerId === morgan.id, "it stays morgan's review task, owned by morgan");
+            const assigned = await inRequest(() => answerAssignment(jordan.email, "1", String(unassigned), { ownerId: avery.id, currentOwnerId: null }, parts));
+            ensure(assigned.status === 200, "jordan gives the claim nobody owned to avery");
+            ensure(!(await allPages(jordan, { show: "unassigned" })).tasks.some((task) => task.claimId === unassigned), "it leaves jordan's list");
+
+            // 8. Deadlines: a handler's claim in review past its decide-by date is avery's deadline and morgan's to review; one
+            // of morgan's own is morgan's deadline only.
+            const pastDue = "tenant_id = 1 AND stage = 'in_review' AND status IN ('open', 'in review') AND decide_by < $2::date AND owner_id = $1";
+            const [handlers] = await asMain(`SELECT id FROM claims WHERE ${pastDue} AND filed_by IS DISTINCT FROM $3 ORDER BY id LIMIT 1`, [avery.id, today, morgan.id]);
+            const [adjusters] = await asMain(`SELECT id FROM claims WHERE ${pastDue} ORDER BY id LIMIT 1`, [morgan.id, today]);
+            ensure(handlers !== undefined && adjusters !== undefined, "the seed holds claims in review past their decide-by date of avery and of morgan");
+            ensure((await allPages(avery, { show: "deadline" })).tasks.some((task) => task.claimId === handlers?.id), "avery's claim is avery's deadline");
+            ensure((await reviewIn(morgan, handlers?.id)) !== undefined, "and morgan's to review");
+            ensure((await allPages(morgan, { show: "deadline" })).tasks.some((task) => task.claimId === adjusters?.id), "morgan's claim is morgan's deadline");
+            ensure((await reviewIn(morgan, adjusters?.id)) === undefined, "and not also morgan's to review");
+            // An owner who became a manager reviews nothing as their own work, so the claim still reaches the adjuster.
+            await asMain("UPDATE people SET role = 'manager' WHERE id = $1", [avery.id]);
+            ensure((await reviewIn(morgan, handlers?.id)) !== undefined, "the claim of an owner who became a manager is still morgan's to review");
+            await asMain("UPDATE people SET role = 'handler' WHERE id = $1", [avery.id]);
+
+            // 9. The indexes serve every part: with sequential scans off, no plan reads claims or conditions from end to end.
+            for (const item of [avery, jordan]) {
+              const kinds = kindsFor(item.role);
+              const values = [1, item.id, ...TASK_KINDS.map((kind) => kinds.includes(kind)), today, null, null, null, null, null, 21, isReviewer(item.role), REVIEWER_ROLES];
+              const client = await pool.connect();
+              try {
+                await client.query("BEGIN");
+                await client.query("SET LOCAL enable_seqscan = off");
+                const { rows } = await client.query(`EXPLAIN (FORMAT JSON) ${TASKS}`, values);
+                const scans = [];
+                const walk = (node) => {
+                  if (node["Node Type"] === "Seq Scan") scans.push(node["Relation Name"]);
+                  for (const child of node.Plans ?? []) walk(child);
+                };
+                walk(rows[0]["QUERY PLAN"][0].Plan);
+                ensure(!scans.includes("claims") && !scans.includes("claim_conditions"), `the plan for ${item.email} reads no table end to end, not ${scans.join(", ")}`);
+                await client.query("ROLLBACK");
+              } finally {
+                client.release();
+              }
+            }
+            const noTasks = await tasksOf(quinn);
+            ensure(noTasks.status === 200 && noTasks.body.kinds.length === 0 && noTasks.body.data.length === 0, "quinn gets no tasks");
+          } finally {
+            await pool.end();
+            await main.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          # 10. Nothing here writes history beyond the actions, and a new seed leaves nothing of the above.
+          test -z "$(audit_problems)"
+          seed
+          test "$(query "SELECT count(*) FROM people WHERE email = 'second-adjuster@example.com'")" = 0
           test "$(rows)" = "$SEEDED"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |

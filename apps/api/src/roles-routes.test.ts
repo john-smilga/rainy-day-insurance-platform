@@ -16,6 +16,7 @@ import type { FileStore } from "./documents/file-store.js";
 import type { HistoryStore } from "./history.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 import type { Role } from "./roles.js";
+import type { TaskStore } from "./tasks.js";
 
 /** When on, `can` refuses `claims.view` to every role, so the read routes show that they really ask for it. */
 const refuseView = vi.hoisted(() => ({ on: false }));
@@ -152,6 +153,9 @@ function fakes() {
     count: vi.fn(async () => 1),
     titleTaken: vi.fn(async () => false),
   };
+  const tasks: TaskStore = {
+    list: vi.fn(async () => ({ counts: { all: 0, overdue: 0, condition: 0, deadline: 0, unassigned: 0, review: 0 }, tasks: [] })),
+  };
   const files: FileStore = {
     put: vi.fn(async () => undefined),
     open: vi.fn(async () => Readable.from([PDF])),
@@ -175,8 +179,9 @@ function fakes() {
     history,
     conditions,
     templates,
+    tasks,
   });
-  return { app, loadOverview, claims, documents, files, history, conditions, templates };
+  return { app, loadOverview, claims, documents, files, history, conditions, templates, tasks };
 }
 
 type App = ReturnType<typeof fakes>["app"];
@@ -317,6 +322,7 @@ const ROUTES: { method: "get" | "post" | "patch" | "delete"; path: string; call:
     path: `${TEMPLATES}/:templateId`,
     call: (app, { cookie, csrf }) => request(app).patch("/api/v1/organisations/1/condition-templates/7").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 1, active: false }),
   },
+  { method: "get", path: `${BASE}/tasks`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/tasks").set("Cookie", cookie) },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -349,6 +355,7 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`GET ${TEMPLATES}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${TEMPLATES}`]: { handler: 403, adjuster: 403, manager: 201, admin: 201 },
   [`PATCH ${TEMPLATES}/:templateId`]: { handler: 403, adjuster: 403, manager: 200, admin: 200 },
+  [`GET ${BASE}/tasks`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -460,23 +467,43 @@ describe("the library", () => {
   });
 });
 
+describe("the tasks", () => {
+  it("are worked out for every role that gets a kind, and never for an admin", async () => {
+    for (const role of ["handler", "adjuster", "manager", "admin"] as const) {
+      const { app, tasks } = fakes();
+      const { cookie } = await signIn(app, PEOPLE[role].email);
+      const res = await request(app).get("/api/v1/organisations/1/tasks").set("Cookie", cookie);
+      expect(res.status).toBe(200);
+      expect(tasks.list).toHaveBeenCalledTimes(role === "admin" ? 0 : 1);
+    }
+  });
+
+  it("are never read for another organisation", async () => {
+    const { app, tasks } = fakes();
+    const { cookie } = await signIn(app, PEOPLE.manager.email);
+    const res = await request(app).get("/api/v1/organisations/2/tasks").set("Cookie", cookie);
+    expect(res.status).toBe(404);
+    expect(tasks.list).not.toHaveBeenCalled();
+  });
+});
+
 describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the nine read routes", () => {
-    expect(READS).toHaveLength(9);
+  it("covers the ten read routes", () => {
+    expect(READS).toHaveLength(10);
   });
 
   for (const route of READS) {
     it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
-      const { app, loadOverview, claims, documents, files, history, conditions, templates } = fakes();
+      const { app, loadOverview, claims, documents, files, history, conditions, templates, tasks } = fakes();
       const session = await signIn(app, PEOPLE.manager.email);
       refuseView.on = true;
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners, templates.list]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names, conditions.list, conditions.owners, templates.list, tasks.list]) {
         expect(method).not.toHaveBeenCalled();
       }
     });

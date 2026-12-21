@@ -574,3 +574,15 @@ test("the waits grow from about half a second, each a quarter shorter or longer 
   expect(retryWaitMs(1, 0.999_999)).toBe(625);
   expect(retryWaitMs(4, 0)).toBe(3_000);
 });
+
+test("0016_task_indexes.sql adds the two partial indexes of the task list and nothing else", () => {
+  const file = readFileSync(new URL("../migrations/0016_task_indexes.sql", import.meta.url), "utf8");
+  const statements = file
+    .split("--> statement-breakpoint")
+    .map((statement) => statement.trim())
+    .filter((statement) => statement !== "");
+  expect(statements).toEqual([
+    `CREATE INDEX "claim_conditions_open_tenant_id_owner_id_due_on" ON "claim_conditions" USING btree ("tenant_id","owner_id","due_on","id") WHERE "claim_conditions"."status" = 'open';`,
+    `CREATE INDEX "claims_undecided_tenant_id_owner_id_decide_by" ON "claims" USING btree ("tenant_id","owner_id","decide_by","id") WHERE "claims"."status" IN ('open', 'in review');`,
+  ]);
+});

@@ -14,6 +14,7 @@ import { log } from "./log.js";
 import { createOrganisationLookup } from "./organisations.js";
 import { createOrganisationOverview, createOverview } from "./overview.js";
 import { createShutdown } from "./shutdown.js";
+import { createTaskStore } from "./task-store.js";
 import { configureTimeouts } from "./timeouts.js";
 
 const port = Number(process.env.PORT ?? 4000);
@@ -34,6 +35,7 @@ const app = createApp({
   history: createHistoryStore(query),
   conditions: createConditionStore(query, transaction),
   templates: createTemplateStore(query, transaction),
+  tasks: createTaskStore(query),
 });
 
 const server = app.listen(port, () => {

@@ -17,6 +17,7 @@ import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-
 import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 import type { StageMove } from "./stages.js";
+import type { TaskStore } from "./tasks.js";
 
 const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
 
@@ -199,7 +200,7 @@ function someTemplates(): TemplateStore {
   };
 }
 
-function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore, templates?: TemplateStore) {
+function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore, templates?: TemplateStore, tasks?: TaskStore) {
   const local = createLocalCognito({});
   const auth = createAuthRoutes({
     provider: local.provider,
@@ -209,7 +210,7 @@ function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, condit
     findOrganisation,
   });
   const organisations = { find: findOrganisation, loadOverview: async () => ({ companies: [], latestClaims: [] }) };
-  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions, templates });
+  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions, templates, tasks });
 }
 
 /** Signs in, and gives the cookies to send and the CSRF token. */
@@ -631,6 +632,57 @@ describe("the roles on the claim routes", () => {
       expectErrorShape(res.body, "bad_request");
     }
     for (const method of [claims.list, claims.find, claims.file, claims.decide]) expect(method).not.toHaveBeenCalled();
+  });
+});
+
+describe("the task route", () => {
+  const TASKS = "/api/v1/organisations/1/tasks";
+  const someTasks = (): TaskStore => ({
+    list: vi.fn(async () => ({ counts: { all: 0, overdue: 0, condition: 0, deadline: 0, unassigned: 0, review: 0 }, tasks: [] })),
+  });
+
+  it("answers 401 without a sign-in, never kept, and asks nothing", async () => {
+    const tasks = someTasks();
+    const res = await request(appWith(oneClaim(), undefined, undefined, undefined, tasks)).get(TASKS);
+    expect([res.status, res.headers["cache-control"]]).toEqual([401, "no-store"]);
+    expectErrorShape(res.body, "not_signed_in");
+    expect(tasks.list).not.toHaveBeenCalled();
+  });
+
+  it("gives the person's tasks with the query, never kept", async () => {
+    const tasks = someTasks();
+    const app = appWith(oneClaim(), undefined, undefined, undefined, tasks);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(`${TASKS}?show=overdue&limit=5`).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toMatchObject({ data: [], kinds: ["condition", "deadline"], show: "overdue", nextCursor: null });
+    expect(vi.mocked(tasks.list).mock.calls[0]?.slice(0, 3)).toEqual([1, 3, ["condition", "deadline"]]);
+    expect(vi.mocked(tasks.list).mock.calls[0]?.[7]).toBe(6);
+  });
+
+  it("answers 400 for a filter it does not know, naming it", async () => {
+    const app = appWith(oneClaim(), undefined, undefined, undefined, someTasks());
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(`${TASKS}?show=everything`).set("Cookie", cookie);
+    expect([res.status, res.body.error.field]).toEqual([400, "show"]);
+  });
+
+  it("answers 404 for another organisation, and asks nothing", async () => {
+    const tasks = someTasks();
+    const app = appWith(oneClaim(), undefined, undefined, undefined, tasks);
+    const { cookie } = await signIn(app, "riley@example.com");
+    const res = await request(app).get(TASKS).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"]]).toEqual([404, "no-store"]);
+    expectErrorShape(res.body, "not_found");
+    expect(tasks.list).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 from an API without the tasks", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(TASKS).set("Cookie", cookie);
+    expect(res.status).toBe(404);
+    expectErrorShape(res.body, "not_found");
   });
 });
 
