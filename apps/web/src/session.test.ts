@@ -28,6 +28,52 @@ describe("loadSession", () => {
     expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Riley Example", email: "riley@example.com", organisation });
   });
 
+  it("knows the role, permissions and person id", async () => {
+    answerWith(async () =>
+      Response.json({ name: "Casey Example", email: "casey@example.com", organisation: { id: 2, name: "Puddle Mutual" }, role: "adjuster", permissions: ["claims.view", "claims.decide"], personId: 7 }),
+    );
+    expect(await loadSession(open())).toEqual({
+      kind: "signed-in",
+      name: "Casey Example",
+      email: "casey@example.com",
+      organisation: { id: 2, name: "Puddle Mutual" },
+      role: "adjuster",
+      permissions: ["claims.view", "claims.decide"],
+      personId: 7,
+    });
+  });
+
+  it("keeps them missing when an older API does not send them", async () => {
+    answerWith(async () => Response.json({ name: "Casey Example", organisation: { id: 2, name: "Puddle Mutual" } }));
+    const session = await loadSession(open());
+    for (const field of ["role", "permissions", "personId"]) expect(session.kind === "signed-in" && field in session).toBe(false);
+  });
+
+  it("reads no role, no permissions and no person id as sent", async () => {
+    answerWith(async () => Response.json({ name: "Casey Example", organisation: null, role: null, permissions: [], personId: null }));
+    expect(await loadSession(open())).toMatchObject({ role: null, permissions: [], personId: null });
+  });
+
+  it("drops permission names it does not know, as a newer API may send", async () => {
+    answerWith(async () => Response.json({ name: "Casey Example", role: "adjuster", permissions: ["claims.view", "people.invite", 7, "claims.decide"] }));
+    expect(await loadSession(open())).toMatchObject({ permissions: ["claims.view", "claims.decide"] });
+  });
+
+  it.each([{ "claims.view": true }, "claims.view", null, 1])("counts permissions of %j as none", async (permissions) => {
+    answerWith(async () => Response.json({ name: "Casey Example", role: "adjuster", permissions }));
+    expect(await loadSession(open())).toMatchObject({ permissions: [] });
+  });
+
+  it.each(["owner", "Manager", 1])("reads an unknown role %j as no role", async (role) => {
+    answerWith(async () => Response.json({ name: "Casey Example", role }));
+    expect(await loadSession(open())).toMatchObject({ role: null });
+  });
+
+  it.each([0, -1, 1.5, "7"])("reads a person id of %j as none", async (personId) => {
+    answerWith(async () => Response.json({ name: "Casey Example", personId }));
+    expect(await loadSession(open())).toMatchObject({ personId: null });
+  });
+
   it("knows a person without an email, which is not needed to sign in", async () => {
     answerWith(async () => Response.json({ name: "Jordan Example" }));
     expect(await loadSession(open())).toEqual({ kind: "signed-in", name: "Jordan Example" });

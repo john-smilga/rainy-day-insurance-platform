@@ -1,0 +1,216 @@
+import { Readable } from "node:stream";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApp } from "./app.js";
+import { createAttemptLimiter } from "./auth/attempts.js";
+import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
+import { createAuthRoutes } from "./auth/routes.js";
+import { createTokenChecks } from "./auth/token-checks.js";
+import type { Claim, ClaimStore } from "./claims.js";
+import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
+import type { FileStore } from "./documents/file-store.js";
+import type { FindOrganisation, Membership } from "./organisations.js";
+import type { Role } from "./roles.js";
+
+/** When on, `can` refuses `claims.view` to every role, so the read routes show that they really ask for it. */
+const refuseView = vi.hoisted(() => ({ on: false }));
+
+vi.mock("./roles.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./roles.js")>();
+  return {
+    ...actual,
+    can: (role: Role, permission: Parameters<typeof actual.can>[1]) => (refuseView.on && permission === "claims.view" ? false : actual.can(role, permission)),
+  };
+});
+
+const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
+
+/** One made-up person of each role, all in organisation 1. */
+const PEOPLE: Record<Role, { email: string; membership: Membership }> = {
+  handler: { email: "avery@example.com", membership: { ...UMBRELLA, role: "handler", personId: 3 } },
+  adjuster: { email: "morgan@example.com", membership: { ...UMBRELLA, role: "adjuster", personId: 4 } },
+  manager: { email: "jordan@example.com", membership: { ...UMBRELLA, role: "manager", personId: 1 } },
+  admin: { email: "quinn@example.com", membership: { ...UMBRELLA, role: "admin", personId: 5 } },
+};
+
+const DOCUMENT_ID = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");
+
+/** Claim 4 of organisation 1, open, with no known filer, so every role that may decide can. */
+const CLAIM: Claim = {
+  id: 4,
+  policyNumber: "RD-00000004",
+  product: "pet",
+  holderName: "Edda Thunderby",
+  description: "The dog ate an umbrella",
+  status: "open",
+  amountCents: 12_345,
+  reportedOn: "2026-07-12",
+  channel: "phone",
+  decidedOn: null,
+  decidedBy: null,
+  decisionNote: null,
+  filedBy: null,
+  filedById: null,
+};
+
+const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
+
+function fakes() {
+  const findOrganisation: FindOrganisation = async (email) => Object.values(PEOPLE).find((person) => person.email === email)?.membership;
+  const loadOverview = vi.fn(async () => ({ companies: [], latestClaims: [] }));
+  const claims: ClaimStore = {
+    list: vi.fn(async () => [CLAIM]),
+    find: vi.fn(async (tenant: number, id: number) => (tenant === 1 && id === 4 ? CLAIM : undefined)),
+    file: vi.fn(async () => ({ ...CLAIM, id: 501, channel: "web" })),
+    decide: vi.fn(async (_tenant: number, _id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }) => ({ ...CLAIM, status, decisionNote: note })),
+  };
+  const documents: DocumentStore = {
+    list: vi.fn(async () => [DOCUMENT]),
+    find: vi.fn(async (_tenant: number, _claim: number, id: string) => (id === DOCUMENT_ID ? DOCUMENT : undefined)),
+    add: vi.fn(async () => DOCUMENT),
+  };
+  const files: FileStore = {
+    put: vi.fn(async () => undefined),
+    open: vi.fn(async () => Readable.from([PDF])),
+    remove: vi.fn(async () => undefined),
+  };
+  const local = createLocalCognito({});
+  const auth = createAuthRoutes({
+    provider: local.provider,
+    checks: createTokenChecks(local.pool, local.keys),
+    secureCookies: false,
+    perEmail: createAttemptLimiter({ limit: 100, windowMs: 60_000 }),
+    findOrganisation,
+  });
+  const app = createApp({
+    checkDatabase: async () => true,
+    loadOverview: async () => ({ companies: [], latestClaims: [] }),
+    auth,
+    organisations: { find: findOrganisation, loadOverview },
+    claims,
+    documents: { store: documents, files, gate: createUploadGate() },
+  });
+  return { app, loadOverview, claims, documents, files };
+}
+
+type App = ReturnType<typeof fakes>["app"];
+
+async function signIn(app: App, email: string) {
+  const res = await request(app).post("/api/v1/auth/sign-in").send({ email, password: LOCAL_PASSWORD });
+  const header: unknown = res.headers["set-cookie"];
+  const pairs = (Array.isArray(header) ? header.map(String) : []).map((line) => line.split(";")[0] ?? "");
+  const csrf = pairs.find((pair) => pair.startsWith("rainy_day_csrf="))?.slice("rainy_day_csrf=".length) ?? "";
+  return { cookie: pairs.join("; "), csrf };
+}
+
+const BASE = "/api/v1/organisations/:organisationId";
+const DOCUMENTS = `${BASE}/claims/:claimId/documents`;
+
+/** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
+const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
+  { method: "get", path: `${BASE}/overview`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/overview").set("Cookie", cookie) },
+  { method: "get", path: `${BASE}/claims`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims").set("Cookie", cookie) },
+  { method: "get", path: `${BASE}/claims/:claimId`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: `${BASE}/claims`,
+    call: (app, { cookie, csrf }) =>
+      request(app).post("/api/v1/organisations/1/claims").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ policyNumber: "RD-00000004", description: "Made-up flood", amountCents: 100 }),
+  },
+  {
+    method: "post",
+    path: `${BASE}/claims/:claimId/approve`,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/approve").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
+  },
+  {
+    method: "post",
+    path: `${BASE}/claims/:claimId/reject`,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/reject").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
+  },
+  { method: "get", path: DOCUMENTS, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/documents").set("Cookie", cookie) },
+  {
+    method: "post",
+    path: DOCUMENTS,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/documents").set("Cookie", cookie).set("X-CSRF-Token", csrf).attach("file", PDF, "made-up.pdf"),
+  },
+  {
+    method: "get",
+    path: `${DOCUMENTS}/:documentId/content`,
+    call: (app, { cookie }) => request(app).get(`/api/v1/organisations/1/claims/4/documents/${DOCUMENT_ID}/content`).set("Cookie", cookie),
+  },
+];
+
+const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
+
+/** The status each role gets at each route, written out rather than read from the map. */
+const EXPECTED: Record<string, Record<Role, number>> = {
+  [`GET ${BASE}/overview`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${BASE}/claims`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${BASE}/claims/:claimId`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`POST ${BASE}/claims`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`POST ${BASE}/claims/:claimId/approve`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
+  [`POST ${BASE}/claims/:claimId/reject`]: { handler: 403, adjuster: 200, manager: 200, admin: 403 },
+  [`GET ${DOCUMENTS}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`POST ${DOCUMENTS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+};
+
+/** The organisation routes `createApp` registers, as "METHOD path". */
+function registeredRoutes(app: App): string[] {
+  const names: string[] = [];
+  for (const layer of app.router.stack) {
+    const route = layer.route;
+    if (route === undefined || !route.path.startsWith("/api/v1/organisations")) continue;
+    for (const method of new Set(route.stack.map((step) => step.method))) names.push(`${method.toUpperCase()} ${route.path}`);
+  }
+  return names;
+}
+
+beforeEach(() => {
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+});
+afterEach(() => {
+  refuseView.on = false;
+  vi.restoreAllMocks();
+});
+
+describe("every role on every organisation route", () => {
+  it("has every organisation route of the app in its table", () => {
+    const { app } = fakes();
+    expect(registeredRoutes(app).toSorted()).toEqual(ROUTES.map(nameOf).toSorted());
+    expect(Object.keys(EXPECTED).toSorted()).toEqual(ROUTES.map(nameOf).toSorted());
+  });
+
+  for (const route of ROUTES) {
+    it.each(Object.keys(PEOPLE) as Role[])(`${nameOf(route)} as a %s`, async (role) => {
+      const { app } = fakes();
+      const res = await route.call(app, await signIn(app, PEOPLE[role].email));
+      const expected = EXPECTED[nameOf(route)]?.[role];
+      expect(res.status).toBe(expected);
+      if (expected === 403) expect(res.body).toEqual({ error: { code: "not_permitted", message: "Your role does not allow this." } });
+    });
+  }
+});
+
+describe("the read routes ask for claims.view", () => {
+  const READS = ROUTES.filter((route) => route.method === "get");
+
+  it("covers the five read routes", () => {
+    expect(READS).toHaveLength(5);
+  });
+
+  for (const route of READS) {
+    it(`${nameOf(route)} answers 403 and loads nothing without it`, async () => {
+      const { app, loadOverview, claims, documents, files } = fakes();
+      const session = await signIn(app, PEOPLE.manager.email);
+      refuseView.on = true;
+      const res = await route.call(app, session);
+      expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
+      expect(loadOverview).not.toHaveBeenCalled();
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, documents.list, documents.find, documents.add, files.put, files.open, files.remove]) {
+        expect(method).not.toHaveBeenCalled();
+      }
+    });
+  }
+});

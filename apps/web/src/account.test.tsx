@@ -29,6 +29,19 @@ describe("Account", () => {
     expect(show({ kind: "signed-in", name: "Jordan Example" })).not.toContain("failed");
   });
 
+  it("shows the role under the name", () => {
+    const html = show({ kind: "signed-in", name: "Quinn Example", role: "admin", permissions: ["claims.view"], personId: 5 });
+    expect(html).toContain("Organisation admin");
+    expect(html.indexOf("Quinn Example")).toBeLessThan(html.indexOf("Organisation admin"));
+  });
+
+  it("shows nothing extra without a role", () => {
+    for (const session of [{ kind: "signed-in", name: "Jordan Example" }, { kind: "signed-in", name: "Jordan Example", role: null, permissions: [], personId: null }] as const) {
+      const html = show(session);
+      for (const label of ["Claims handler", "Adjuster", "Claims manager", "Organisation admin"]) expect(html).not.toContain(label);
+    }
+  });
+
   it.each(["loading", { kind: "unavailable" }] as const)("shows nothing while %j", (session) => {
     expect(show(session)).toBe("");
   });

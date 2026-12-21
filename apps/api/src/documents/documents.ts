@@ -8,6 +8,7 @@ import { apiError, type ErrorAnswer } from "../errors.js";
 import type { Query } from "../fill-database.js";
 import { log } from "../log.js";
 import { checkOrganisation, type FindOrganisation, readId } from "../organisations.js";
+import type { Permission } from "../roles.js";
 import { cleanImage, ImageRefused } from "./clean-image.js";
 import { detectType } from "./file-type.js";
 import { documentKey, type FileStore, inStorage, StorageFailed } from "./file-store.js";
@@ -156,9 +157,9 @@ export type DocumentParts = {
   sizeLimit?: number;
 };
 
-/** The organisation and claim of the address, when both are the person's. */
-async function checkClaim(email: string, organisationId: unknown, claimId: unknown, { find, claims }: DocumentParts) {
-  const checked = await checkOrganisation(email, organisationId, find);
+/** The organisation and claim of the address, when both are the person's and their role has the permission. */
+async function checkClaim(email: string, organisationId: unknown, claimId: unknown, permission: Permission, { find, claims }: DocumentParts) {
+  const checked = await checkOrganisation(email, organisationId, find, permission);
   if (!checked.ok) return checked;
   const id = readId(claimId);
   const claim = id === undefined ? undefined : await claims.find(checked.id, id);
@@ -249,7 +250,7 @@ export async function answerUpload(
   parts: DocumentParts,
   makeId: () => string = randomUUID,
 ): Promise<Answer<ClaimDocument>> {
-  const checked = await checkClaim(email, organisationId, claimId, parts);
+  const checked = await checkClaim(email, organisationId, claimId, "documents.upload", parts);
   if (!checked.ok) return checked.answer;
   const { files } = parts;
   if (files === undefined) return apiError("unavailable");
@@ -303,7 +304,7 @@ export async function answerDocumentList(
   claimId: unknown,
   parts: DocumentParts,
 ): Promise<Answer<{ data: ClaimDocument[]; uploads: boolean }>> {
-  const checked = await checkClaim(email, organisationId, claimId, parts);
+  const checked = await checkClaim(email, organisationId, claimId, "claims.view", parts);
   if (!checked.ok) return checked.answer;
   return { status: 200, body: { data: await parts.documents.list(checked.tenantId, checked.claimId), uploads: parts.files !== undefined } };
 }
@@ -325,7 +326,7 @@ export async function openDocument(
   download: boolean,
   parts: DocumentParts,
 ): Promise<OpenedDocument | ErrorAnswer> {
-  const checked = await checkClaim(email, organisationId, claimId, parts);
+  const checked = await checkClaim(email, organisationId, claimId, "claims.view", parts);
   if (!checked.ok) return checked.answer;
   if (typeof documentId !== "string" || !DOCUMENT_ID.test(documentId)) return apiError("not_found");
   const document = await parts.documents.find(checked.tenantId, checked.claimId, documentId);

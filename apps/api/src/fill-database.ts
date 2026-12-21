@@ -1,4 +1,4 @@
-import { makePeople, makePolicies, makeTenants, type Size } from "./made-up-data.js";
+import { filersOf, makePeople, makePolicies, makeTenants, type Size } from "./made-up-data.js";
 
 export type Query = (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
 
@@ -38,15 +38,15 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     await insert(
       query,
       "people",
-      { id: "integer", tenant_id: "integer", email: "text", name: "text" },
-      people.map((person) => ({ id: person.id, tenant_id: person.tenantId, email: person.email, name: person.name })),
+      { id: "integer", tenant_id: "integer", email: "text", name: "text", role: "text" },
+      people.map((person) => ({ id: person.id, tenant_id: person.tenantId, email: person.email, name: person.name, role: person.role })),
     );
     counts.people = people.length;
     for (const tenant of tenants) {
       const { policies, claims } = makePolicies(
         tenant,
         size,
-        people.filter((person) => person.tenantId === tenant.id),
+        filersOf(people.filter((person) => person.tenantId === tenant.id)),
       );
       await insert(
         query,

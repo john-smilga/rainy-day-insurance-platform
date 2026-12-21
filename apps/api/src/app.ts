@@ -117,7 +117,8 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
     app.post("/api/v1/auth/sign-out", auth.requireCsrf, auth.signOut);
   }
 
-  // The organisation comes only from the address, and must be the signed-in person's own.
+  // The organisation comes only from the address, and must be the signed-in person's own. Each answer function names the
+  // permission its route needs, and the person's role must have it.
   if (auth && organisations) {
     app.use("/api/v1/organisations", noStore, cookieParser());
     app.get(

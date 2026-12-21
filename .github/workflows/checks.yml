@@ -167,9 +167,10 @@ jobs:
           migrate_with --volume "$older:/app/migrations:ro"
           test "$(as_main "SELECT count(*) FROM information_schema.columns WHERE table_name = 'claims' AND column_name = 'filed_by'")" = 0
 
-          # 2. Rows as the API before this step made them: two companies, one person each, a policy and two claims each.
+          # 2. Rows as the API before this step made them: two companies, one person each, a policy and two claims each. Morgan
+          # is there already too, in the second company instead of the first, which the later migrations must leave alone.
           as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
-          as_main "INSERT INTO people (id, tenant_id, email, name) VALUES (1, 1, 'jordan@example.com', 'Jordan Example'), (2, 2, 'riley@example.com', 'Riley Example')"
+          as_main "INSERT INTO people (id, tenant_id, email, name) VALUES (1, 1, 'jordan@example.com', 'Jordan Example'), (2, 2, 'riley@example.com', 'Riley Example'), (4, 2, 'morgan@example.com', 'Morgan Example')"
           as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 3000, '2026-01-02')"
           as_main "INSERT INTO claims (id, tenant_id, policy_id, status, description, amount_cents, reported_on, channel, decided_on, decided_by, decision_note) VALUES (1, 1, 1, 'approved', 'Made-up leak', 5000, '2026-03-01', 'web', '2026-03-04', 1, 'Made-up note'), (2, 1, 1, 'open', 'Made-up hail', 6000, '2026-03-02', 'phone', NULL, NULL, NULL), (3, 2, 2, 'rejected', 'Made-up bite', 7000, '2026-03-03', 'agent', '2026-03-05', NULL, NULL), (4, 2, 2, 'in review', 'Made-up cold', 8000, '2026-03-04', 'web', NULL, NULL, NULL)"
           as_main "SELECT setval('claims_id_seq', 5, false)"
@@ -180,7 +181,11 @@ jobs:
           migrate_with
 
           # 4. Eight people, the claims as they were with no filer, the answers of the API, and an insert as the old API makes it.
-          test "$(as_main "SELECT string_agg(id || ' ' || email || ' ' || tenant_id || ' ' || name, ',' ORDER BY id) FROM people")" = '1 jordan@example.com 1 Jordan Example,2 riley@example.com 2 Riley Example,3 avery@example.com 1 Avery Example,4 morgan@example.com 1 Morgan Example,5 quinn@example.com 1 Quinn Example,6 taylor@example.com 2 Taylor Example,7 casey@example.com 2 Casey Example,8 drew@example.com 2 Drew Example'
+          test "$(as_main "SELECT string_agg(id || ' ' || email || ' ' || tenant_id || ' ' || name, ',' ORDER BY id) FROM people")" = '1 jordan@example.com 1 Jordan Example,2 riley@example.com 2 Riley Example,3 avery@example.com 1 Avery Example,4 morgan@example.com 2 Morgan Example,5 quinn@example.com 1 Quinn Example,6 taylor@example.com 2 Taylor Example,7 casey@example.com 2 Casey Example,8 drew@example.com 2 Drew Example'
+          # Each made-up person in their seeded company has their role; Morgan in the other company keeps the default.
+          test "$(as_main "SELECT string_agg(id || ' ' || role, ',' ORDER BY id) FROM people")" = '1 manager,2 manager,3 handler,4 handler,5 admin,6 handler,7 adjuster,8 admin'
+          as_api "INSERT INTO people (id, tenant_id, email, name) VALUES (9, 1, 'added-the-old-way@example.com', 'Made-up Newcomer')"
+          test "$(as_main 'SELECT role FROM people WHERE id = 9')" = handler
           test "$(as_main "SELECT $before_columns FROM claims ORDER BY id" | sha256sum)" = "$before"
           test "$(as_main 'SELECT count(*) FROM claims WHERE filed_by IS NOT NULL')" = 0
           docker run --rm -i --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
@@ -226,10 +231,12 @@ jobs:
           docker exec api node dist/seed.js
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
-          test "$(query "SELECT string_agg(email || ' ' || tenant_id, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1,riley@example.com 2,avery@example.com 1,morgan@example.com 1,quinn@example.com 1,taylor@example.com 2,casey@example.com 2,drew@example.com 2'
-          # Every claim of the first two companies is filed by a person of its own, all four of them file, and the others name nobody.
+          test "$(query "SELECT string_agg(email || ' ' || tenant_id || ' ' || role, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1 manager,riley@example.com 2 manager,avery@example.com 1 handler,morgan@example.com 1 adjuster,quinn@example.com 1 admin,taylor@example.com 2 handler,casey@example.com 2 adjuster,drew@example.com 2 admin'
+          # Every claim of the first two companies is filed by a person of its own, the three who may file all do, the admins
+          # never, and the others name nobody.
           test "$(query 'SELECT count(*) FROM claims LEFT JOIN people ON people.tenant_id = claims.tenant_id AND people.id = claims.filed_by WHERE claims.tenant_id IN (1, 2) AND people.id IS NULL')" = 0
-          test "$(query "SELECT string_agg(filers::text, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(DISTINCT filed_by) AS filers FROM claims WHERE tenant_id IN (1, 2) GROUP BY tenant_id) AS counted")" = '4,4'
+          test "$(query "SELECT string_agg(filers::text, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(DISTINCT filed_by) AS filers FROM claims WHERE tenant_id IN (1, 2) GROUP BY tenant_id) AS counted")" = '3,3'
+          test "$(query "SELECT count(*) FROM claims JOIN people ON people.id = claims.filed_by WHERE people.role = 'admin'")" = 0
           test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND filed_by IS NOT NULL')" = 0
           # The database itself refuses a filer of another company, on the constraint that names the filer, and takes one of the same.
           claim_by() {
@@ -295,6 +302,7 @@ jobs:
               const organisation = await createOrganisationLookup(query)(person.email.toUpperCase());
               const tenant = tenants.find(({ id }) => id === person.tenantId);
               ensure(organisation?.id === tenant.id && organisation?.name === tenant.name, `${person.email} finds its own tenant`);
+              ensure(organisation?.role === person.role && organisation?.personId === person.id, `${person.email} finds its role from the file and its id`);
               const { policies, claims } = makePolicies(tenant, size);
               const numbers = new Set(policies.map(({ policyNumber }) => policyNumber));
               const { companies, latestClaims } = await createOrganisationOverview(query)(tenant.id);
@@ -325,7 +333,7 @@ jobs:
           import { answerClaim, answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { poolSettings } from "/app/dist/database.js";
-          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { filersOf, makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
           import { createOverview } from "/app/dist/overview.js";
 
@@ -338,13 +346,14 @@ jobs:
           const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
           try {
             const people = makePeople(tenants);
-            const filers = people.filter((person) => person.tenantId === 2);
+            const filers = filersOf(people.filter((person) => person.tenantId === 2));
             const riley = filers.find((person) => person.email === "riley@example.com");
             const taylor = filers.find((person) => person.email === "taylor@example.com");
             const own = String(riley.tenantId);
             const { policies, claims } = makePolicies(tenants[1], size, filers);
             const newestFirst = [...claims].sort((a, b) => b.reportedOn.localeCompare(a.reportedOn) || b.id - a.id).map((claim) => claim.id);
             const filerOf = new Map(claims.map((claim) => [claim.id, filers.find((person) => person.id === claim.filedBy)?.name]));
+            const seededFiler = new Map(claims.map((claim) => [claim.id, claim.filedBy]));
 
             const walked = [];
             const named = [];
@@ -353,12 +362,12 @@ jobs:
               const { status, body } = await answerClaimList(riley.email, own, { limit: "7", ...(cursor ? { cursor } : {}) }, parts);
               ensure(status === 200, "every page answers 200");
               walked.push(...body.data.map((claim) => claim.id));
-              named.push(...body.data.map((claim) => claim.filedBy === filerOf.get(claim.id) && typeof claim.filedBy === "string"));
+              named.push(...body.data.map((claim) => claim.filedBy === filerOf.get(claim.id) && typeof claim.filedBy === "string" && claim.filedById === seededFiler.get(claim.id)));
               cursor = body.nextCursor;
               if (cursor === null) break;
             }
             ensure(JSON.stringify(walked) === JSON.stringify(newestFirst), "the pages hold every claim of the seed once, newest first");
-            ensure(named.length === claims.length && named.every(Boolean), "the pages name the filer of every claim as the seed made it");
+            ensure(named.length === claims.length && named.every(Boolean), "the pages name the filer of every claim, and their id, as the seed made it");
 
             const approved = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
             ensure(approved.body.data.length === claims.filter((claim) => claim.status === "approved").length, "the filter gives every approved claim");
@@ -472,7 +481,7 @@ jobs:
           import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { poolSettings } from "/app/dist/database.js";
-          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { filersOf, makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
           import { createOrganisationLookup } from "/app/dist/organisations.js";
 
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
@@ -487,8 +496,9 @@ jobs:
             const [jordan, riley] = people;
             const taylor = people.find((person) => person.email === "taylor@example.com");
             const own = String(riley.tenantId);
-            const { policies, claims } = makePolicies(tenants[1], size);
-            const undecided = claims.filter((claim) => ["open", "in review"].includes(claim.status));
+            const { policies, claims } = makePolicies(tenants[1], size, filersOf(people.filter((person) => person.tenantId === riley.tenantId)));
+            // Riley decides, so only claims someone else filed.
+            const undecided = claims.filter((claim) => ["open", "in review"].includes(claim.status) && claim.filedBy !== riley.id);
             const seededDecision = claims.find((claim) => claim.status === "approved");
             const [first, ...rest] = undecided;
             const today = new Date().toISOString().slice(0, 10);
@@ -534,6 +544,145 @@ jobs:
               const winner = answers.find((answer) => answer.status === 200);
               const { rows: stored } = await query("SELECT status FROM claims WHERE id = $1", [claim.id]);
               ensure(statuses.join() === "200,409" && stored[0]?.status === winner?.body.status, `of two decisions at once on claim ${claim.id}, only one wins`);
+            }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+      - name: Every role on every organisation route, then fill the database again
+        run: |
+          # A claim with no filer, inserted as the main user, as claims from before the filers were recorded.
+          no_filer=$(docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -qtAc \
+            "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up claim with no filer', 100, current_date FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id")
+          # The answer functions of the built API, as the API's own user. The expected answers are written out person by
+          # person, not read from the map of roles, so this check does not just repeat it.
+          docker exec -i --env NO_FILER_CLAIM="$no_filer" api node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { answerOrganisationOverview, createOrganisationLookup } from "/app/dist/organisations.js";
+          import { createOrganisationOverview } from "/app/dist/overview.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query);
+          const parts = { find, store };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const loadOverview = createOrganisationOverview(query);
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const refused = (answer, code) => answer.status === 403 && codeOf(answer) === code;
+          const statusOf = async (id) => (await query("SELECT status, decided_by FROM claims WHERE id = $1", [id])).rows[0];
+          const countIn = async (tenantId) => Number((await query("SELECT count(*) AS n FROM claims WHERE tenant_id = $1", [tenantId])).rows[0].n);
+          const recordingRead = () => {
+            const read = async () => {
+              read.called = true;
+              return { name: "made-up.pdf", bytes: Buffer.from("%PDF-1.7\n%%EOF\n") };
+            };
+            read.called = false;
+            return read;
+          };
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const own = (item) => String(item.tenantId);
+            const other = (item) => String(item.tenantId === 1 ? 2 : 1);
+            const seeded = (tenantId) => String(makePolicies(tenants[tenantId - 1], size).claims[0].id);
+            const policyOf = (tenantId) => makePolicies(tenants[tenantId - 1], size).policies[3].policyNumber;
+            const newClaim = (item) => ({ policyNumber: policyOf(item.tenantId), description: `Made-up claim filed by ${item.name}`, amountCents: 1_500 });
+
+            // 1. Everyone reads their own organisation.
+            for (const item of people) {
+              const claim = seeded(item.tenantId);
+              ensure((await answerOrganisationOverview(item.email, own(item), find, loadOverview)).status === 200, `${item.email} sees the overview`);
+              ensure((await answerClaimList(item.email, own(item), {}, parts)).status === 200, `${item.email} sees the list`);
+              ensure((await answerClaim(item.email, own(item), claim, parts)).status === 200, `${item.email} sees a claim`);
+              ensure((await answerDocumentList(item.email, own(item), claim, documentParts)).status === 200, `${item.email} sees the documents`);
+            }
+
+            // 2. Filing.
+            for (const key of ["avery", "morgan", "jordan", "taylor", "casey", "riley"]) {
+              const filed = await answerFiling(person[key].email, own(person[key]), newClaim(person[key]), parts);
+              ensure(filed.status === 201 && filed.body.filedById === person[key].id, `${key} files a claim`);
+            }
+            for (const key of ["quinn", "drew"]) {
+              const before = await countIn(person[key].tenantId);
+              ensure(refused(await answerFiling(person[key].email, own(person[key]), newClaim(person[key]), parts), "not_permitted"), `${key} cannot file`);
+              ensure((await countIn(person[key].tenantId)) === before, `nothing is filed for ${key}`);
+            }
+
+            // 3. Uploads by an admin are refused before the file is read.
+            for (const key of ["quinn", "drew"]) {
+              const read = recordingRead();
+              ensure(refused(await answerUpload(person[key].email, own(person[key]), seeded(person[key].tenantId), read, documentParts), "not_permitted"), `${key} cannot upload`);
+              ensure(!read.called, `the file of ${key} is never read`);
+            }
+
+            // 4. Deciding a claim someone else filed, one claim each.
+            const { rows: open } = await query("SELECT id, tenant_id, filed_by FROM claims WHERE status IN ('open', 'in review') AND tenant_id IN (1, 2) AND filed_by IS NOT NULL ORDER BY id");
+            const used = new Set();
+            const pick = (item) => {
+              const row = open.find((claim) => claim.tenant_id === item.tenantId && claim.filed_by !== item.id && !used.has(claim.id));
+              used.add(row.id);
+              return String(row.id);
+            };
+            for (const key of ["avery", "taylor", "quinn", "drew"]) {
+              const claim = pick(person[key]);
+              ensure(refused(await answerDecision(person[key].email, own(person[key]), claim, "approved", {}, parts), "not_permitted"), `${key} cannot decide`);
+              ensure((await statusOf(claim)).decided_by === null, `the claim ${key} tried stays undecided`);
+            }
+            for (const key of ["morgan", "casey", "jordan", "riley"]) {
+              const decided = await answerDecision(person[key].email, own(person[key]), pick(person[key]), "rejected", {}, parts);
+              ensure(decided.status === 200 && decided.body.status === "rejected", `${key} decides a claim someone else filed`);
+            }
+
+            // 5. Nobody decides their own claim, which the statement itself refuses.
+            const byRiley = await answerFiling(person.riley.email, own(person.riley), newClaim(person.riley), parts);
+            ensure(refused(await answerDecision(person.riley.email, own(person.riley), String(byRiley.body.id), "approved", {}, parts), "own_claim"), "riley cannot approve riley's claim");
+            const byCasey = await answerFiling(person.casey.email, own(person.casey), newClaim(person.casey), parts);
+            ensure(refused(await answerDecision(person.casey.email, own(person.casey), String(byCasey.body.id), "rejected", {}, parts), "own_claim"), "casey cannot reject casey's claim");
+            const today = new Date().toISOString().slice(0, 10);
+            const straight = await store.decide(person.riley.tenantId, byRiley.body.id, { status: "approved", note: null }, person.riley.email, today);
+            const row = await statusOf(byRiley.body.id);
+            ensure(straight === undefined && row.status === "open" && row.decided_by === null, "the statement itself refuses riley's own claim");
+            const byOther = await answerDecision(person.casey.email, own(person.casey), String(byRiley.body.id), "approved", {}, parts);
+            ensure(byOther.status === 200 && byOther.body.filedById === person.riley.id, "casey approves riley's claim");
+
+            // 6. A claim with no filer can be decided by a role that decides.
+            const noFiler = await answerDecision(person.jordan.email, own(person.jordan), process.env.NO_FILER_CLAIM, "approved", {}, parts);
+            ensure(noFiler.status === 200 && noFiler.body.filedById === null, "jordan decides a claim with no filer");
+
+            // 7. The other organisation is unknown to every role, never refused.
+            const notFound = (answer) => answer.status === 404 && codeOf(answer) === "not_found";
+            for (const item of people) {
+              const organisation = other(item);
+              const claim = seeded(Number(organisation));
+              const read = recordingRead();
+              const answers = [
+                await answerOrganisationOverview(item.email, organisation, find, loadOverview),
+                await answerClaimList(item.email, organisation, {}, parts),
+                await answerClaim(item.email, organisation, claim, parts),
+                await answerFiling(item.email, organisation, newClaim(item), parts),
+                await answerDecision(item.email, organisation, claim, "approved", {}, parts),
+                await answerDecision(item.email, organisation, claim, "rejected", {}, parts),
+                await answerDocumentList(item.email, organisation, claim, documentParts),
+                await answerUpload(item.email, organisation, claim, read, documentParts),
+                await openDocument(item.email, organisation, claim, "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", false, documentParts),
+              ];
+              ensure(answers.every(notFound), `${item.email} gets 404 at every route of the other organisation`);
+              ensure(!read.called, `the file ${item.email} sent to the other organisation is never read`);
             }
           } finally {
             await pool.end();

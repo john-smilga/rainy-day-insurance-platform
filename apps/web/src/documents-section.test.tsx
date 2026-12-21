@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DocumentTable, DOCUMENTS_NOT_AVAILABLE, FILES_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
+import { DocumentTable, DocumentsView, DOCUMENTS_NOT_AVAILABLE, FILES_NOT_AVAILABLE, UploadArea, UploadForm, UPLOADS_NOT_AVAILABLE, uploadMessage, withUploaded } from "./documents-section";
 import { type ClaimDocument, type DocumentList, UPLOAD_FAILED } from "./documents";
 
 const QUOTE: ClaimDocument = {
@@ -74,5 +74,32 @@ describe("the upload", () => {
     expect(uploadMessage({ kind: "refused", message: "Choose a PDF, JPEG or PNG file." })).toBe("Choose a PDF, JPEG or PNG file.");
     expect(uploadMessage({ kind: "unconfirmed" })).toBe(UPLOAD_FAILED);
     expect(uploadMessage({ kind: "uploaded", document: QUOTE })).toBeUndefined();
+  });
+});
+
+describe("the documents section for a role", () => {
+  const view = (canUpload: boolean, uploads = true) =>
+    renderToStaticMarkup(
+      <DocumentsView
+        list={{ kind: "loaded", documents: [QUOTE], uploads }}
+        canUpload={canUpload}
+        openError={undefined}
+        onOpen={() => undefined}
+        sending={false}
+        error={undefined}
+        onSubmit={() => undefined}
+      />,
+    );
+
+  it("shows the upload form only with documents.upload", () => {
+    expect(view(true)).toContain('type="file"');
+    expect(view(false)).not.toContain('type="file"');
+  });
+
+  it("still lists the documents without it, and leaves out the line about uploads too", () => {
+    const html = view(false, false);
+    expect(html).toContain("Made-up quote.pdf");
+    expect(html).not.toContain(UPLOADS_NOT_AVAILABLE);
+    expect(view(true, false)).toContain(UPLOADS_NOT_AVAILABLE);
   });
 });

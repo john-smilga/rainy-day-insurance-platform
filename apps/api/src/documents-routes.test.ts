@@ -13,11 +13,15 @@ import type { Claim, ClaimStore } from "./claims.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
 import { SIZE_LIMIT } from "./documents/upload.js";
-import type { FindOrganisation } from "./organisations.js";
+import type { FindOrganisation, Membership } from "./organisations.js";
 
-/** Jordan is in organisation 1, which has claim 4. Riley is in organisation 2. */
-const findOrganisation: FindOrganisation = async (email) =>
-  ({ "jordan@example.com": { id: 1, name: "Umbrella & Sons" }, "riley@example.com": { id: 2, name: "Puddle Mutual" } })[email];
+/** Jordan (manager) and Quinn (admin) are in organisation 1, which has claim 4. Riley is in organisation 2. */
+const MEMBERS: Record<string, Membership> = {
+  "jordan@example.com": { id: 1, name: "Umbrella & Sons", role: "manager", personId: 1 },
+  "quinn@example.com": { id: 1, name: "Umbrella & Sons", role: "admin", personId: 5 },
+  "riley@example.com": { id: 2, name: "Puddle Mutual", role: "manager", personId: 2 },
+};
+const findOrganisation: FindOrganisation = async (email) => MEMBERS[email];
 
 const claims: ClaimStore = {
   list: async () => [],
@@ -164,6 +168,19 @@ describe("the document routes", () => {
     const { cookie, csrf } = await signIn(app);
     const res = await request(app).post(PATH).set("Cookie", cookie).set("X-CSRF-Token", csrf).attach("file", make(), "made-up.pdf");
     expect([res.status, codeOf(res.body)]).toEqual([status, code]);
+  });
+
+  it("refuse an upload by an admin with 403 not_permitted, without reading the file, and still list for them", async () => {
+    const files = memoryFiles();
+    const put = vi.spyOn(files, "put");
+    const app = appWith({ files });
+    const quinn = await signIn(app, "quinn@example.com");
+    // A text file that reading would refuse with 415, so the 403 shows it was never read.
+    const res = await request(app).post(PATH).set("Cookie", quinn.cookie).set("X-CSRF-Token", quinn.csrf).attach("file", Buffer.from("Made-up notes"), "made-up.pdf");
+    expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
+    expect(put).not.toHaveBeenCalled();
+    const list = await request(app).get(PATH).set("Cookie", quinn.cookie);
+    expect([list.status, list.body.data]).toEqual([200, []]);
   });
 
   it("refuse a form without a file, or with another field", async () => {

@@ -17,10 +17,19 @@ import {
   readListQuery,
   readNewClaim,
 } from "./claims.js";
-import type { FindOrganisation } from "./organisations.js";
+import type { FindOrganisation, Membership } from "./organisations.js";
 
-/** Riley is in organisation 2, and nobody else is in any. */
-const find: FindOrganisation = async (email) => (email === "riley@example.com" ? { id: 2, name: "Puddle Mutual" } : undefined);
+const PUDDLE = { id: 2, name: "Puddle Mutual" };
+
+/** The made-up people of organisation 2, one of each role. Nobody else is in any organisation. */
+const MEMBERS: Record<string, Membership> = {
+  "riley@example.com": { ...PUDDLE, role: "manager", personId: 2 },
+  "taylor@example.com": { ...PUDDLE, role: "handler", personId: 6 },
+  "casey@example.com": { ...PUDDLE, role: "adjuster", personId: 7 },
+  "drew@example.com": { ...PUDDLE, role: "admin", personId: 8 },
+};
+
+const find: FindOrganisation = async (email) => MEMBERS[email];
 
 const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open"): Claim => ({
   id,
@@ -36,6 +45,7 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   decidedBy: null,
   decisionNote: null,
   filedBy: null,
+  filedById: null,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -61,14 +71,16 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
     // Like the statement: only on the organisation's policy, and only by a person of it.
     file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string, email: string) => {
       if (input.policyNumber !== "RD-00000001" || email !== "riley@example.com") return undefined;
-      const claim = { ...claimOf(stored.length + 1, reportedOn), ...input, filedBy: "Riley Made-up" };
+      const claim = { ...claimOf(stored.length + 1, reportedOn), ...input, filedBy: "Riley Made-up", filedById: 2 };
       stored.push({ tenant, claim });
       return claim;
     }),
-    // Like the statement: only an undecided claim of the organisation, and only by a person of it.
+    // Like the statement: only an undecided claim of the organisation, only by a person of it who did not file it.
     decide: vi.fn(async (tenant: number, id: number, { status, note }: Decision, email: string, decidedOn: string) => {
       const row = stored.find((item) => item.tenant === tenant && item.claim.id === id);
-      if (row === undefined || !["open", "in review"].includes(row.claim.status) || email !== "riley@example.com") return undefined;
+      const decider = MEMBERS[email];
+      if (row === undefined || !["open", "in review"].includes(row.claim.status) || decider === undefined) return undefined;
+      if (row.claim.filedById === decider.personId) return undefined;
       row.claim = { ...row.claim, status, decisionNote: note, decidedOn, decidedBy: "Riley Made-up" };
       return row.claim;
     }),
@@ -269,7 +281,7 @@ describe("answerFiling", () => {
     // Found for the check before filing, gone when asked again after it.
     const removed: FindOrganisation = async () => {
       asked += 1;
-      return asked === 1 ? { id: 2, name: "Puddle Mutual" } : undefined;
+      return asked === 1 ? { ...PUDDLE, role: "handler", personId: 9 } : undefined;
     };
     const answer = await answerFiling("removed@example.com", "2", body, { find: removed, store }, today);
     expect(answer).toMatchObject({ status: 403, body: { error: { code: "no_organisation" } } });
@@ -289,6 +301,17 @@ describe("answerFiling", () => {
   it("answers 404 for another organisation, and stores nothing", async () => {
     const { store } = memoryStore([]);
     expect((await answerFiling("riley@example.com", "1", body, { find, store }, today)).status).toBe(404);
+    expect(store.file).not.toHaveBeenCalled();
+  });
+
+  it("answers 403 to an admin, before checking the body, and stores nothing", async () => {
+    const { store } = memoryStore([]);
+    for (const given of [body, { ...body, description: "" }, "made up"]) {
+      expect(await answerFiling("drew@example.com", "2", given, { find, store }, today)).toEqual({
+        status: 403,
+        body: { error: { code: "not_permitted", message: "Your role does not allow this." } },
+      });
+    }
     expect(store.file).not.toHaveBeenCalled();
   });
 });
@@ -379,9 +402,61 @@ describe("answerDecision", () => {
 
   it("answers 403 when the person is not in the organisation any more, and the claim stays undecided", async () => {
     const { store } = twoOrganisations();
-    const gone: FindOrganisation = async () => ({ id: 2, name: "Puddle Mutual" });
+    const gone: FindOrganisation = async () => ({ ...PUDDLE, role: "manager", personId: 9 });
     expect(await answerDecision("removed@example.com", "2", "1", "approved", {}, { find: gone, store }, today)).toMatchObject({ status: 403, body: { error: { code: "no_organisation" } } });
     expect((await store.find(2, 1))?.status).toBe("open");
+  });
+
+  it.each(["taylor@example.com", "drew@example.com"])("answers 403 to %s, whose role cannot decide, and decides nothing", async (email) => {
+    const { store } = twoOrganisations();
+    expect(await answerDecision(email, "2", "1", "approved", { note: "x".repeat(1_001) }, { find, store }, today)).toEqual({
+      status: 403,
+      body: { error: { code: "not_permitted", message: "Your role does not allow this." } },
+    });
+    expect(store.decide).not.toHaveBeenCalled();
+    expect(store.find).not.toHaveBeenCalled();
+  });
+
+  it("lets an adjuster decide a claim someone else filed", async () => {
+    const { store } = memoryStore([{ ...claimOf(1, "2026-07-10"), filedById: 2 }]);
+    expect(await answerDecision("casey@example.com", "2", "1", "approved", {}, { find, store }, today)).toMatchObject({ status: 200, body: { status: "approved" } });
+  });
+
+  /** A store whose decision changed nothing, and whose claim 1 is this one. */
+  const unchanged = (claim: Claim | undefined) => {
+    const store: ClaimStore = { list: vi.fn(), file: vi.fn(), decide: vi.fn(async () => undefined), find: vi.fn(async () => claim) };
+    return store;
+  };
+
+  it("answers 403 own_claim for an undecided claim the person filed", async () => {
+    const store = unchanged({ ...claimOf(1, "2026-07-10", "in review"), filedById: 2 });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today)).toEqual({
+      status: 403,
+      body: { error: { code: "own_claim", message: "You filed this claim, so someone else must decide it." } },
+    });
+  });
+
+  it("refuses the person's own claim also in the store, like the statement", async () => {
+    const { store, stored } = memoryStore([{ ...claimOf(1, "2026-07-10"), filedById: 2 }]);
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today)).toMatchObject({ status: 403, body: { error: { code: "own_claim" } } });
+    expect(stored[0]?.claim.status).toBe("open");
+  });
+
+  it("answers 409 for a decided claim, also when the person filed it", async () => {
+    const store = unchanged({ ...claimOf(1, "2026-07-10", "approved"), filedById: 2 });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today)).toMatchObject({ status: 409, body: { error: { code: "already_decided" } } });
+  });
+
+  it("answers 404 when nothing was decided and the claim is not there", async () => {
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged(undefined) }, today)).toMatchObject({ status: 404 });
+  });
+
+  it.each([
+    ["someone else filed", 7],
+    ["has no known filer", null],
+  ])("answers 403 no_organisation for an undecided claim that %s", async (_name, filedById) => {
+    const store = unchanged({ ...claimOf(1, "2026-07-10"), filedById });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today)).toMatchObject({ status: 403, body: { error: { code: "no_organisation" } } });
   });
 });
 
@@ -435,6 +510,7 @@ describe("createClaimStore", () => {
     expect(asked[0]?.values).toEqual([2, 4, "approved", null, "2026-08-02", "riley@example.com"]);
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
     expect(asked[0]?.sql).toContain("AND people.tenant_id = $1 AND people.email = $6");
+    expect(asked[0]?.sql).toContain("AND claims.filed_by IS DISTINCT FROM people.id");
   });
 
   it("names who decided, from the organisation's own people", async () => {
@@ -458,6 +534,7 @@ describe("createClaimStore", () => {
     ] as const) {
       expect(sql).toContain(`LEFT JOIN people AS filers ON filers.tenant_id = ${name}.tenant_id AND filers.id = ${name}.filed_by`);
       expect(sql).toContain('filers.name AS "filedBy"');
+      expect(sql).toContain(`${name}.filed_by AS "filedById"`);
     }
   });
 
@@ -465,6 +542,12 @@ describe("createClaimStore", () => {
     expect(await recording([{ ...row, filedBy: "Riley Made-up" }]).store.find(2, 4)).toMatchObject({ filedBy: "Riley Made-up" });
     expect(await recording([{ ...row, filedBy: null }]).store.find(2, 4)).toMatchObject({ filedBy: null });
     await expect(recording([{ ...row, filedBy: 7 }]).store.find(2, 4)).rejects.toThrow();
+  });
+
+  it("reads the filer's id, or nothing", async () => {
+    expect(await recording([{ ...row, filedById: 6 }]).store.find(2, 4)).toMatchObject({ filedById: 6 });
+    expect(await recording([{ ...row, filedById: null }]).store.find(2, 4)).toMatchObject({ filedById: null });
+    await expect(recording([{ ...row, filedById: "6" }]).store.find(2, 4)).rejects.toThrow();
   });
 
   it("fails on a row of another shape", async () => {

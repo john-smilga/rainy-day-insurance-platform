@@ -37,6 +37,7 @@ import {
 } from "./claims";
 import { DocumentsSection } from "./documents-section";
 import { centsFromDollars, money } from "./money";
+import { allows, isOwnClaim } from "./permissions";
 import type { Organisation, Session } from "./session";
 
 export const statusColor: Record<string, "amber" | "sky" | "lime" | "red"> = { open: "amber", "in review": "sky", approved: "lime", rejected: "red" };
@@ -75,7 +76,8 @@ export type Held = { owner: string; organisation: Organisation; confirmedBy: Ses
 /**
  * The organisation whose content stays mounted. The session is asked again whenever the page is seen again, and while
  * that runs the content is kept, such as a half-filled form. A new answer of the same person and organisation keeps it
- * too; another person or organisation, or none, lets it go.
+ * too, even when only the role or the permissions changed; another person or organisation, or none, lets it go. What
+ * the person may do is always read from the newest answer, `confirmedBy`.
  */
 export function holdThroughRecheck(held: Held | undefined, session: Session | "loading"): Held | undefined {
   if (session === "loading") return held;
@@ -188,8 +190,18 @@ export function ClaimTable({ view, onLoadMore }: { view: ListView; onLoadMore: (
   );
 }
 
-/** The filter, and the way to file a claim once the list shows that this API has claims. Without state. */
-export function ClaimListTools({ status, view, onStatus }: { status: ClaimStatus | undefined; view: ListView; onStatus: (value: string) => void }) {
+/** The filter, and the way to file a claim once the list shows that this API has claims and the role may file. Without state. */
+export function ClaimListTools({
+  status,
+  view,
+  canFile,
+  onStatus,
+}: {
+  status: ClaimStatus | undefined;
+  view: ListView;
+  canFile: boolean;
+  onStatus: (value: string) => void;
+}) {
   return (
     <div className="mt-6 flex items-end justify-between gap-4">
       <Field className="w-48">
@@ -203,7 +215,7 @@ export function ClaimListTools({ status, view, onStatus }: { status: ClaimStatus
           ))}
         </Select>
       </Field>
-      {view.kind === "shown" && <Button href="/claims/new">File a claim</Button>}
+      {view.kind === "shown" && canFile && <Button href="/claims/new">File a claim</Button>}
     </div>
   );
 }
@@ -231,7 +243,7 @@ function ClaimList({ organisation, confirmedBy }: { organisation: Organisation; 
 
   return (
     <>
-      <ClaimListTools status={status} view={view} onStatus={changeStatus} />
+      <ClaimListTools status={status} view={view} canFile={allows(confirmedBy, "claims.file")} onStatus={changeStatus} />
       <ClaimTable view={view} onLoadMore={() => pager.more()} />
     </>
   );
@@ -329,7 +341,15 @@ export function filingAccess(probe: Outcome<ClaimPage> | "loading"): FilingAcces
   return { kind: "message", text: NOT_AVAILABLE };
 }
 
-function NewClaim({ organisation }: { organisation: Organisation }) {
+export const CANNOT_FILE = "Your role cannot file claims.";
+
+/** The filing page for the person: a message when their role cannot file, before anything is asked of the API. */
+export function NewClaim({ organisation, confirmedBy }: { organisation: Organisation; confirmedBy: Session }) {
+  if (!allows(confirmedBy, "claims.file")) return <Text className="mt-4">{CANNOT_FILE}</Text>;
+  return <Filing organisation={organisation} />;
+}
+
+function Filing({ organisation }: { organisation: Organisation }) {
   const [probe, setProbe] = useState<Outcome<ClaimPage> | "loading">("loading");
   const [sending, setSending] = useState(false);
   const [errors, setErrors] = useState<FormErrors>({});
@@ -383,7 +403,7 @@ export function NewClaimPage({ session }: { session: Session | "loading" }) {
   return (
     <>
       <Heading>File a claim</Heading>
-      <ClaimsGate session={session}>{(organisation) => <NewClaim organisation={organisation} />}</ClaimsGate>
+      <ClaimsGate session={session}>{(organisation, confirmedBy) => <NewClaim organisation={organisation} confirmedBy={confirmedBy} />}</ClaimsGate>
     </>
   );
 }
@@ -474,31 +494,43 @@ export function DecisionForm({ note, sending, error, onNote, onDecide }: Decisio
 export function decisionMessage(result: DecisionResult | undefined): string | undefined {
   if (result === undefined || result.kind === "decided") return undefined;
   if (result.kind === "already-decided") return ALREADY_DECIDED;
-  if (result.kind === "refused") return result.message;
+  if (result.kind === "refused" || result.kind === "not-permitted") return result.message;
   if (result.kind === "not-available") return DECISIONS_NOT_AVAILABLE;
   if (result.kind === "signed-out") return "Sign in again to decide this claim.";
   return DECISION_UNCONFIRMED;
 }
 
+/** What may be done about a claim's decision: whether the role decides, and whether the person filed the claim. */
+export type DecisionAccess = { canDecide: boolean; ownClaim: boolean };
+
+export const OWN_CLAIM = "You filed this claim, so someone else decides it.";
+
 /**
  * The form shows on an undecided claim from an API that has decisions, which its claims show by carrying `decidedBy`,
- * null included. It goes when an answer says decisions cannot be made here, as after a rollback to an older API, or
- * that someone decided first: then no buttons show while their decision loads.
+ * null included, to a person whose role decides and who did not file it. It goes when an answer says decisions cannot
+ * be made here, as after a rollback to an older API, that the person may not make it, or that someone decided first:
+ * then no buttons show while their decision loads.
  */
-export const offersDecision = (claim: Pick<Claim, "status" | "decidedBy">, result: DecisionResult | undefined) =>
+export const offersDecision = (claim: Pick<Claim, "status" | "decidedBy">, result: DecisionResult | undefined, { canDecide, ownClaim }: DecisionAccess) =>
+  canDecide &&
+  !ownClaim &&
   claim.decidedBy !== undefined &&
   isUndecided(claim) &&
-  result?.kind !== "not-available" && result?.kind !== "signed-out" && result?.kind !== "already-decided";
+  result?.kind !== "not-available" && result?.kind !== "signed-out" && result?.kind !== "already-decided" && result?.kind !== "not-permitted";
 
 /** The decision on a claim: the form while it is undecided, and what came of a decision. Without effects. */
-export function DecisionArea({ claim, result, ...form }: { claim: Claim; result: DecisionResult | undefined } & DecisionFormProps) {
+export function DecisionArea({ claim, result, canDecide, ownClaim, ...form }: { claim: Claim; result: DecisionResult | undefined } & DecisionAccess & DecisionFormProps) {
+  const access = { canDecide, ownClaim };
+  const offered = offersDecision(claim, result, access);
   // Once the claim is decided, an older failure says nothing more; only who came first still matters.
   const message = isUndecided(claim) || result?.kind === "already-decided" ? decisionMessage(result) : undefined;
-  if (!offersDecision(claim, result) && message === undefined) return null;
+  const ownUndecided = ownClaim && claim.decidedBy !== undefined && isUndecided(claim) && message === undefined;
+  if (!offered && message === undefined && !ownUndecided) return null;
   return (
     <section className="mt-10">
       <Subheading>Decision</Subheading>
-      {offersDecision(claim, result) && <DecisionForm {...form} />}
+      {ownUndecided && <Text className="mt-4">{OWN_CLAIM}</Text>}
+      {offered && <DecisionForm {...form} />}
       {message && (
         <Text role="alert" className="mt-4">
           {message}
@@ -551,9 +583,9 @@ type DecisionSectionProps = {
   onAttempt: () => number;
   onDecided: (claim: Claim) => void;
   onReload: () => void;
-};
+} & DecisionAccess;
 
-function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided, onReload }: DecisionSectionProps) {
+function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided, onReload, canDecide, ownClaim }: DecisionSectionProps) {
   const [note, setNote] = useState("");
   const [sending, setSending] = useState<DecisionAction>();
   const [error, setError] = useState<string>();
@@ -582,7 +614,7 @@ function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided
     });
   };
 
-  return <DecisionArea claim={claim} result={result} note={note} sending={sending} error={error} onNote={(next) => {
+  return <DecisionArea claim={claim} result={result} canDecide={canDecide} ownClaim={ownClaim} note={note} sending={sending} error={error} onNote={(next) => {
         setNote(next);
         setError((shown) => noteErrorAfterEdit(shown, next));
       }}
@@ -590,15 +622,15 @@ function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided
     />;
 }
 
-type SectionsProps = DecisionSectionProps & { pending: boolean };
+type SectionsProps = DecisionSectionProps & { pending: boolean; canUpload: boolean };
 
 /** The decision and the documents of one claim. The page keys this once per claim, so neither section has a key of its own. */
-export function ClaimSections({ pending, ...decision }: SectionsProps) {
+export function ClaimSections({ pending, canUpload, ...decision }: SectionsProps) {
   const { organisationId, claim } = decision;
   return (
     <>
       <DecisionSection {...decision} />
-      <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} />
+      <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} />
     </>
   );
 }
@@ -686,6 +718,9 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           claim={outcome.value}
           loadedAt={shown?.startedAt ?? 0}
           pending={pending}
+          canDecide={allows(confirmedBy, "claims.decide")}
+          ownClaim={isOwnClaim(confirmedBy, outcome.value)}
+          canUpload={allows(confirmedBy, "documents.upload")}
           onAttempt={() => loads.attempt()}
           onDecided={(claim) => {
             const generation = loads.decided();

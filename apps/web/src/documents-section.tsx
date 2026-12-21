@@ -140,7 +140,18 @@ function showFile(blob: Blob, document: ClaimDocument, tab: Window | null): void
  * `pending` is true while the session is checked again. Files that arrive meanwhile wait, and are opened only once the
  * same person and organisation are confirmed; another person or organisation removes the section and drops them.
  */
-export function DocumentsSection({ organisationId, claimId, pending }: { organisationId: number; claimId: number; pending: boolean }) {
+export function DocumentsSection({
+  organisationId,
+  claimId,
+  pending,
+  canUpload,
+}: {
+  organisationId: number;
+  claimId: number;
+  pending: boolean;
+  /** Whether the person's role may upload. Without it, neither the form nor the line about uploads shows. */
+  canUpload: boolean;
+}) {
   const key = `${organisationId} ${claimId}`;
   const [shown, setShown] = useState<{ key: string; list: DocumentList }>();
   const [sending, setSending] = useState(false);
@@ -199,6 +210,17 @@ export function DocumentsSection({ organisationId, claimId, pending }: { organis
     opener.open(document, tab);
   };
 
+  return <DocumentsView list={list} canUpload={canUpload} openError={openError} onOpen={onOpen} sending={sending} error={error} onSubmit={onSubmit} />;
+}
+
+/** The section as drawn: the list, and the upload only where the role may upload. Without state, so a test can draw it. */
+export function DocumentsView({
+  list,
+  canUpload,
+  openError,
+  onOpen,
+  ...form
+}: { list: DocumentList | "loading"; canUpload: boolean; openError: string | undefined; onOpen: (document: ClaimDocument) => void } & Parameters<typeof UploadForm>[0]) {
   return (
     <section className="mt-10">
       <Subheading>Documents</Subheading>
@@ -208,7 +230,7 @@ export function DocumentsSection({ organisationId, claimId, pending }: { organis
           {openError}
         </Text>
       )}
-      <UploadArea list={list} sending={sending} error={error} onSubmit={onSubmit} />
+      {canUpload && <UploadArea list={list} {...form} />}
     </section>
   );
 }

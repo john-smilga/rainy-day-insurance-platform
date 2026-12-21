@@ -39,7 +39,7 @@ A local database whose tables are older than the migrations needs this once, bec
 
 ## Sign in
 
-On a computer there is no Cognito. The sign-in page takes any of the made-up people, all with the password `local`: `jordan@example.com`, `avery@example.com`, `morgan@example.com` and `quinn@example.com` in the first company, `riley@example.com`, `taylor@example.com`, `casey@example.com` and `drew@example.com` in the second. The API offers this only with `NODE_ENV` unset or `development`, and never on AWS.
+On a computer there is no Cognito. The sign-in page takes any of the made-up people, all with the password `local`. In the first company: `jordan@example.com` (claims manager), `avery@example.com` (claims handler), `morgan@example.com` (adjuster) and `quinn@example.com` (organisation admin). In the second: `riley@example.com` (claims manager), `taylor@example.com` (claims handler), `casey@example.com` (adjuster) and `drew@example.com` (organisation admin). The API offers this only with `NODE_ENV` unset or `development`, and never on AWS.
 
 On staging and production, the same eight made-up people can sign in. Each environment has its own passwords. This copies the password of one of them to the clipboard without showing it. Change `staging` and `jordan` as needed:
 
