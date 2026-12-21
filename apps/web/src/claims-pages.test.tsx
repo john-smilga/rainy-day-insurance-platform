@@ -521,10 +521,18 @@ describe("the decision on a claim", () => {
     };
     const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
-    for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents"]) expect(html).toContain(text);
+    for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "History"]) expect(html).toContain(text);
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
+    // The history comes last, below the documents, and follows every load of the claim.
+    expect(html.indexOf(">Documents<")).toBeLessThan(html.indexOf(">History<"));
+    expect(Array.isArray(children) && children.at(-1)?.props).toEqual({ organisationId: 2, claimId: OPEN.id, loadedAt: 0, uploads: 0 });
+    // A confirmed upload counts one more, which the history follows.
+    const onUploaded = () => undefined;
+    const counted = SectionStack({ ...props, busy: false, onBusy: () => undefined, uploads: 2, onUploaded });
+    const parts: unknown = counted.props.children;
+    expect(Array.isArray(parts) && [parts.at(-2)?.props.onUploaded, parts.at(-1)?.props.uploads]).toEqual([onUploaded, 2]);
   });
 
   it("disables the decision while another change of the claim is on its way", () => {
@@ -917,6 +925,17 @@ describe("the owner of a claim on the pages", () => {
     expect([never.includes(UNASSIGNED), never.includes("Owner changed")]).toEqual([true, false]);
     const older = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: CLAIM }} />);
     expect([older.includes(">Owner<"), older.includes("Owner changed")]).toEqual([false, false]);
+  });
+
+  it("shows the day of a change of owner that names nobody, with Unknown for who made it", () => {
+    const nobody = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...OWNED, assignedBy: null } }} />);
+    expect(nobody).toContain("Unknown on 2026-12-20");
+    const neither = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...OWNED, assignedBy: null, assignedOn: null } }} />);
+    expect(neither).not.toContain("Owner changed");
+    // An older API without owners names no change either, whatever else it sends.
+    const { ownerId: _ownerId, ...withoutOwner } = OWNED;
+    const older = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: withoutOwner }} />);
+    expect(older).not.toContain("Owner changed");
   });
 });
 

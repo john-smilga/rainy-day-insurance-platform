@@ -113,6 +113,9 @@ export function withUploaded(list: DocumentList, result: UploadResult): Document
   return list;
 }
 
+/** Whether the API confirmed the upload: only then is the file kept, and the rest of the page told. */
+export const confirmsUpload = (result: UploadResult) => result.kind === "uploaded";
+
 /** The message under the input after an upload, if any. */
 export function uploadMessage(result: UploadResult): string | undefined {
   if (result.kind === "refused") return result.message;
@@ -145,12 +148,15 @@ export function DocumentsSection({
   claimId,
   pending,
   canUpload,
+  onUploaded,
 }: {
   organisationId: number;
   claimId: number;
   pending: boolean;
   /** Whether the person's role may upload. Without it, neither the form nor the line about uploads shows. */
   canUpload: boolean;
+  /** Called once the API confirmed an upload, so the rest of the page, such as the history, can show it. */
+  onUploaded?: (() => void) | undefined;
 }) {
   const key = `${organisationId} ${claimId}`;
   const [shown, setShown] = useState<{ key: string; list: DocumentList }>();
@@ -198,7 +204,10 @@ export function DocumentsSection({
       setSending(false);
       setError(uploadMessage(result));
       setShown((current) => (current?.key === key ? { key, list: withUploaded(current.list, result) } : current));
-      if (result.kind === "uploaded") form.reset();
+      if (confirmsUpload(result)) {
+        form.reset();
+        onUploaded?.();
+      }
     });
   };
 

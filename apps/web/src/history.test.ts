@@ -1,0 +1,303 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  appendHistory,
+  arrivedHistory,
+  describeEntry,
+  exactTime,
+  finishOlder,
+  firstHistory,
+  type HistoryEntry,
+  type HistoryOutcome,
+  type HistoryPage,
+  type HistoryState,
+  isHistoryPage,
+  loadHistory,
+  nameOf,
+  relativeTime,
+  historyWanted,
+  shownHistory,
+  startOlder,
+} from "./history";
+
+const PEOPLE = [
+  { id: 1, name: "Jordan Made-up" },
+  { id: 3, name: "Avery Made-up" },
+  { id: 4, name: "Morgan Made-up" },
+];
+
+const entryOf = (fields: Partial<HistoryEntry> = {}): HistoryEntry => ({
+  id: "12",
+  action: "claim.owner_changed",
+  occurredAt: "2026-12-21T14:05:00.000Z",
+  actor: { kind: "person", id: 1 },
+  before: { ownerId: null },
+  after: { ownerId: 3 },
+  ...fields,
+});
+
+const PAGE: HistoryPage = { data: [entryOf()], people: PEOPLE, nextCursor: "made-up-cursor" };
+
+const say = (fields: Partial<HistoryEntry>, people = PEOPLE) => describeEntry(entryOf(fields), nameOf({ people }));
+
+function answering(response: Response) {
+  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => response);
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("isHistoryPage", () => {
+  it("takes a right page, with values of any kind inside the entries", () => {
+    expect(isHistoryPage(PAGE)).toBe(true);
+    expect(isHistoryPage({ data: [entryOf({ actor: { kind: "system" }, before: null, after: { madeUp: [1] } })], people: [], nextCursor: null })).toBe(true);
+    expect(isHistoryPage({ data: [entryOf({ actor: { kind: "unknown" } })], people: [], nextCursor: null })).toBe(true);
+  });
+
+  it.each([
+    ["data that is no list", { ...PAGE, data: {} }],
+    ["an entry that is no object", { ...PAGE, data: ["made-up"] }],
+    ["an id that is not digits", { ...PAGE, data: [{ ...entryOf(), id: "12a" }] }],
+    ["an id that is a number", { ...PAGE, data: [{ ...entryOf(), id: 12 }] }],
+    ["an action that is a number", { ...PAGE, data: [{ ...entryOf(), action: 5 }] }],
+    ["a moment that is no date", { ...PAGE, data: [{ ...entryOf(), occurredAt: "made-up" }] }],
+    ["an actor of an unknown kind", { ...PAGE, data: [{ ...entryOf(), actor: { kind: "robot" } }] }],
+    ["a person actor without an id", { ...PAGE, data: [{ ...entryOf(), actor: { kind: "person" } }] }],
+    ["a person actor with id 0", { ...PAGE, data: [{ ...entryOf(), actor: { kind: "person", id: 0 } }] }],
+    ["values before that are a list", { ...PAGE, data: [{ ...entryOf(), before: [] }] }],
+    ["values after that are text", { ...PAGE, data: [{ ...entryOf(), after: "made-up" }] }],
+    ["people that are no list", { ...PAGE, people: {} }],
+    ["a person with id 0", { ...PAGE, people: [{ id: 0, name: "Made-up" }] }],
+    ["a person without a name", { ...PAGE, people: [{ id: 1 }] }],
+    ["a next cursor that is a number", { ...PAGE, nextCursor: 5 }],
+    ["no next cursor", { data: PAGE.data, people: PAGE.people }],
+  ])("refuses %s", (_name, value) => {
+    expect(isHistoryPage(value)).toBe(false);
+  });
+});
+
+describe("loadHistory", () => {
+  it("loads the first page, then an older one with its cursor, with the moment each arrived", async () => {
+    const fetch = answering(Response.json(PAGE));
+    expect(await loadHistory(2, 7, null, new AbortController().signal, () => 500)).toEqual({ kind: "loaded", page: PAGE, at: 500 });
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims/7/history");
+    answering(Response.json(PAGE));
+    const older = answering(Response.json(PAGE));
+    await loadHistory(2, 7, "a-b_c", new AbortController().signal);
+    expect(older.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims/7/history?cursor=a-b_c");
+  });
+
+  it.each([
+    [new Response(null, { status: 401 }), "signed-out"],
+    // The claim was just loaded, so any 404, the API's own or another, is an API without the history.
+    [Response.json({ error: { code: "not_found", message: "Not found." } }, { status: 404 }), "not-available"],
+    [new Response("Not here", { status: 404 }), "not-available"],
+    [new Response(null, { status: 500 }), "failed"],
+    [Response.json({ data: [{ id: 1 }], people: [], nextCursor: null }), "failed"],
+  ])("tells %#", async (response, kind) => {
+    answering(response);
+    expect((await loadHistory(2, 7, null, new AbortController().signal)).kind).toBe(kind);
+  });
+
+  it("fails when the request throws", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("made-up network failure"))));
+    expect(await loadHistory(2, 7, null, new AbortController().signal)).toEqual({ kind: "failed" });
+  });
+});
+
+describe("describeEntry", () => {
+  it("tells a filing, with its detail only when all of it is there", () => {
+    const after = { amountCents: 123_456, reportedOn: "2026-12-01", channel: "web" };
+    expect(say({ action: "claim.filed", actor: { kind: "person", id: 3 }, before: null, after })).toEqual({ text: "Avery Made-up filed the claim.", detail: "$1,234.56, reported on 2026-12-01 through web." });
+    expect(say({ action: "claim.filed", before: null, after: { ...after, channel: 5 } })).toEqual({ text: "Jordan Made-up filed the claim." });
+  });
+
+  it("tells a decision, with the note when there is one", () => {
+    expect(say({ action: "claim.decided", actor: { kind: "person", id: 4 }, after: { status: "approved", decisionNote: "Made-up quote checks out." } })).toEqual({
+      text: "Morgan Made-up approved the claim.",
+      detail: "Note: Made-up quote checks out.",
+    });
+    expect(say({ action: "claim.decided", after: { status: "rejected", decisionNote: null } })).toEqual({ text: "Jordan Made-up rejected the claim." });
+    expect(say({ action: "claim.decided", after: { status: "in review", decisionNote: "" } })).toEqual({ text: "Jordan Made-up changed the decision." });
+    expect(say({ action: "claim.decided", after: null })).toEqual({ text: "Jordan Made-up changed the decision." });
+  });
+
+  it("tells a take from an assignment, a reassignment and an unassignment", () => {
+    expect(say({ actor: { kind: "person", id: 3 }, before: { ownerId: null }, after: { ownerId: 3 } }).text).toBe("Avery Made-up took the claim.");
+    expect(say({ before: { ownerId: null }, after: { ownerId: 3 } }).text).toBe("Jordan Made-up assigned the claim to Avery Made-up.");
+    expect(say({ before: { ownerId: 3 }, after: { ownerId: 4 } }).text).toBe("Jordan Made-up reassigned the claim from Avery Made-up to Morgan Made-up.");
+    expect(say({ before: { ownerId: 4 }, after: { ownerId: null } }).text).toBe("Jordan Made-up unassigned Morgan Made-up.");
+  });
+
+  it("says only that the owner changed when a value is missing or wrong", () => {
+    for (const [before, after] of [
+      [null, { ownerId: 3 }],
+      [{ ownerId: 3 }, {}],
+      [{ ownerId: "3" }, { ownerId: 4 }],
+      [{ ownerId: 0 }, { ownerId: 4 }],
+      [{ ownerId: null }, { ownerId: null }],
+    ]) {
+      expect(say({ before, after }).text).toBe("Jordan Made-up changed the owner.");
+    }
+  });
+
+  it("tells an upload, with a name only when there is one", () => {
+    expect(say({ action: "document.uploaded", before: null, after: { fileName: "made-up-quote.pdf", contentType: "application/pdf", sizeBytes: 84_000 } })).toEqual({
+      text: "Jordan Made-up uploaded made-up-quote.pdf.",
+      detail: "PDF, 82 KB",
+    });
+    expect(say({ action: "document.uploaded", before: null, after: { contentType: "image/webp" } })).toEqual({ text: "Jordan Made-up uploaded a document." });
+  });
+
+  it("tells the state when the history began, by the system", () => {
+    const system = { kind: "system" } as const;
+    expect(say({ action: "claim.recorded", actor: system, before: null, after: { status: "open", ownerId: 4 } })).toEqual({
+      text: "System recorded the claim when its history began.",
+      detail: "Status open, owner Morgan Made-up.",
+    });
+    expect(say({ action: "claim.recorded", actor: system, before: null, after: { status: "approved", ownerId: null } }).detail).toBe("Status approved, owner Unassigned.");
+    expect(say({ action: "claim.recorded", actor: system, before: null, after: { status: "open" } })).toEqual({ text: "System recorded the claim when its history began." });
+    expect(say({ action: "document.recorded", actor: system, before: null, after: { fileName: "made-up-roof.webp" } })).toEqual({ text: "System recorded made-up-roof.webp when the history began." });
+    expect(say({ action: "document.recorded", actor: system, before: null, after: {} }).text).toBe("System recorded a document when the history began.");
+  });
+
+  it("tells an action it does not know only by who", () => {
+    expect(say({ action: "claim.renamed", before: null, after: null })).toEqual({ text: "Jordan Made-up changed the claim." });
+  });
+
+  it("names an unknown author, and a person the page does not name, as Unknown", () => {
+    expect(say({ actor: { kind: "unknown" }, before: { ownerId: 3 }, after: { ownerId: 4 } }).text).toBe("Unknown reassigned the claim from Avery Made-up to Morgan Made-up.");
+    expect(say({ actor: { kind: "person", id: 9 }, before: { ownerId: 8 }, after: { ownerId: 4 } }).text).toBe("Unknown reassigned the claim from Unknown to Morgan Made-up.");
+  });
+
+  it("never shows a key or raw JSON", () => {
+    const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "made.up"]) {
+      const { text, detail = "" } = say({ action, before: strange, after: strange });
+      expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote/);
+    }
+  });
+});
+
+describe("the times of an entry", () => {
+  const at = Date.parse("2026-12-21T14:05:00.000Z");
+  const ago = (ms: number) => new Date(at - ms).toISOString();
+
+  it.each([
+    [10_000, "just now"],
+    [5 * 60_000, "5 minutes ago"],
+    [3 * 3_600_000, "3 hours ago"],
+    [26 * 3_600_000, "yesterday"],
+    [40 * 86_400_000, "last month"],
+    [100 * 86_400_000, "3 months ago"],
+    [800 * 86_400_000, "2 years ago"],
+    [-60_000, "just now"],
+  ])("tells %i ms ago as %s", (ms, text) => {
+    expect(relativeTime(ago(ms), at)).toBe(text);
+  });
+
+  it("gives the exact moment in UTC", () => {
+    expect(exactTime("2026-12-21T14:05:00.000Z")).toBe("21 Dec 2026, 14:05 UTC");
+    expect(exactTime("2026-12-21T23:30:00.000-05:00")).toBe("22 Dec 2026, 04:30 UTC");
+  });
+});
+
+describe("the view of the history", () => {
+  const loaded = (page: HistoryPage, at: number): HistoryOutcome => ({ kind: "loaded", page, at });
+  const FIRST: HistoryPage = { data: [entryOf({ id: "12" }), entryOf({ id: "11" })], people: [PEOPLE[0]!, PEOPLE[2]!], nextCursor: "after-11" };
+  const OLDER: HistoryPage = { data: [entryOf({ id: "10" })], people: [PEOPLE[1]!, PEOPLE[0]!], nextCursor: null };
+
+  it("shows a first page, or what stands in its place", () => {
+    expect(firstHistory(loaded(FIRST, 100))).toMatchObject({ kind: "loaded", nextCursor: "after-11", refreshing: false, more: "idle" });
+    for (const kind of ["signed-out", "not-available", "failed"] as const) expect(firstHistory({ kind })).toEqual({ kind });
+  });
+
+  it("adds an older page below, merges the people and keeps each page's own moment", () => {
+    // The first page arrives 10 seconds after the change, the older one two hours later.
+    const firstAt = Date.parse("2026-12-21T14:05:10.000Z");
+    const olderAt = firstAt + 2 * 3_600_000;
+    const view = appendHistory(firstHistory(loaded(FIRST, firstAt)), loaded(OLDER, olderAt));
+    if (view === "loading" || view.kind !== "loaded") throw new Error("not loaded");
+    expect(view.entries.map(({ entry, at }) => [entry.id, at])).toEqual([
+      ["12", firstAt],
+      ["11", firstAt],
+      ["10", olderAt],
+    ]);
+    expect(view.people.map((person) => person.id)).toEqual([1, 3, 4]);
+    expect(view.nextCursor).toBeNull();
+    // An entry of the first page still reads its own time after an older page arrived later.
+    const [first, , older] = view.entries;
+    expect(first && relativeTime(first.entry.occurredAt, first.at)).toBe("just now");
+    expect(older && relativeTime(older.entry.occurredAt, older.at)).toBe("2 hours ago");
+  });
+
+  it("keeps the entries when an older page fails, and signs out when the session ended", () => {
+    const view = firstHistory(loaded(FIRST, 100));
+    expect(appendHistory(view, { kind: "failed" })).toMatchObject({ kind: "loaded", more: "failed" });
+    expect(appendHistory(view, { kind: "signed-out" })).toEqual({ kind: "signed-out" });
+  });
+
+  it("keeps the entries while the first page loads again, and starts no older page then", () => {
+    const state = arrivedHistory(undefined, "1 4", "5 0", loaded(FIRST, 100));
+    expect(shownHistory(state, "1 4", "6 0")).toMatchObject({ kind: "loaded", refreshing: true });
+    expect(startOlder(state, "1 4", "6 0")).toBeUndefined();
+    expect(shownHistory(state, "1 5", "5 0")).toBe("loading");
+    const failed = arrivedHistory(state, "1 4", "5 0", { kind: "failed" });
+    expect(shownHistory(failed, "1 4", "5 1")).toBe("loading");
+  });
+
+  it("loads the first page again after a confirmed upload, keeping the entries meanwhile", () => {
+    const before = historyWanted(5, 0, 0);
+    const after = historyWanted(5, 0, 1);
+    expect(after).not.toBe(before);
+    const state = arrivedHistory(undefined, "1 4", before, loaded(FIRST, 100));
+    expect(shownHistory(state, "1 4", after)).toMatchObject({ kind: "loaded", refreshing: true });
+    expect(startOlder(state, "1 4", after)).toBeUndefined();
+    expect(shownHistory(arrivedHistory(state, "1 4", after, loaded(FIRST, 200)), "1 4", after)).toMatchObject({ refreshing: false });
+  });
+
+  it("asks for an older page once, with the cursor the history ends at", () => {
+    const state = arrivedHistory(undefined, "1 4", "5 0", loaded(FIRST, 100));
+    const started = startOlder(state, "1 4", "5 0");
+    expect(started?.request).toEqual({ key: "1 4", generation: 1, cursor: "after-11" });
+    expect(started && shownHistory(started.state, "1 4", "5 0")).toMatchObject({ more: "loading" });
+    expect(started && startOlder(started.state, "1 4", "5 0")).toBeUndefined();
+  });
+
+  describe("finishOlder", () => {
+    const state: HistoryState = arrivedHistory(undefined, "1 4", "5 0", loaded(FIRST, 100));
+    const request = { key: "1 4", generation: 1, cursor: "after-11" };
+
+    it("adds the answer of the history that asked for it", () => {
+      const next = finishOlder(state, request, loaded(OLDER, 200));
+      expect(next.view !== "loading" && next.view.kind === "loaded" && next.view.entries.length).toBe(3);
+    });
+
+    it.each([
+      ["another key", { ...request, key: "1 5" }],
+      ["another generation", { ...request, generation: 2 }],
+      ["another cursor", { ...request, cursor: "after-12" }],
+    ])("drops the answer of %s", (_name, other) => {
+      expect(finishOlder(state, other, loaded(OLDER, 200))).toBe(state);
+    });
+
+    it("drops an older page that arrives after the refresh", () => {
+      const started = startOlder(state, "1 4", "5 0");
+      if (started === undefined) throw new Error("not started");
+      const refreshed = arrivedHistory(started.state, "1 4", "6 0", loaded({ ...FIRST, data: [entryOf({ id: "13" }), ...FIRST.data] }, 300));
+      const after = finishOlder(refreshed, started.request, loaded(OLDER, 400));
+      expect(after).toBe(refreshed);
+      expect(after.view !== "loading" && after.view.kind === "loaded" && after.view.entries.map(({ entry }) => entry.id)).toEqual(["13", "12", "11"]);
+    });
+
+    it("lets the refresh replace an older page that arrived first", () => {
+      const started = startOlder(state, "1 4", "5 0");
+      if (started === undefined) throw new Error("not started");
+      const withOlder = finishOlder(started.state, started.request, loaded(OLDER, 400));
+      expect(withOlder.view !== "loading" && withOlder.view.kind === "loaded" && withOlder.view.entries).toHaveLength(3);
+      const refreshed = arrivedHistory(withOlder, "1 4", "6 0", loaded({ ...FIRST, data: [entryOf({ id: "13" }), ...FIRST.data] }, 500));
+      expect(shownHistory(refreshed, "1 4", "6 0")).toMatchObject({ refreshing: false, more: "idle" });
+      expect(refreshed.view !== "loading" && refreshed.view.kind === "loaded" && refreshed.view.entries.map(({ entry }) => entry.id)).toEqual(["13", "12", "11"]);
+    });
+  });
+});

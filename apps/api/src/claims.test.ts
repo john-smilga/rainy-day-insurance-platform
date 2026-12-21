@@ -672,11 +672,48 @@ describe("createClaimStore", () => {
     await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
     for (const { sql } of asked) {
       expect(sql).toContain("LEFT JOIN people AS owners ON owners.tenant_id = claims.tenant_id AND owners.id = claims.owner_id");
-      expect(sql).toContain("WHERE claim_assignments.tenant_id = claims.tenant_id AND claim_assignments.claim_id = claims.id");
-      expect(sql).toContain("JOIN people AS assigners ON assigners.tenant_id = claim_assignments.tenant_id AND assigners.id = claim_assignments.assigned_by");
-      // Said as the index says it, so PostgreSQL reads the latest change from it.
-      expect(sql).toContain("ORDER BY claim_assignments.assigned_at DESC NULLS LAST, claim_assignments.id DESC NULLS LAST");
       for (const name of ['"owner"', '"ownerId"', 'latest.assigned_by_name AS "assignedBy"', 'latest.assigned_on AS "assignedOn"']) expect(sql).toContain(name);
+    }
+  });
+
+  it("reads the latest change of owner from the audit log of the claim's own organisation, in every read and every decision", async () => {
+    const { store, asked } = recording();
+    await store.find(2, 4);
+    await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    const names = ["claims", "claims", "filed", "decided", "claims"];
+    expect(asked).toHaveLength(names.length);
+    for (const [index, { sql }] of asked.entries()) {
+      const name = names[index];
+      expect(sql).toContain(
+        `WHERE audit_log.tenant_id = ${name}.tenant_id AND audit_log.claim_id = ${name}.id AND audit_log.action = 'claim.owner_changed'`,
+      );
+      expect(sql).toContain("LEFT JOIN people AS assigners ON assigners.tenant_id = audit_log.tenant_id AND assigners.id = audit_log.actor_id");
+      expect(sql).toContain("(audit_log.occurred_at AT TIME ZONE 'UTC')::date::text AS assigned_on");
+      // The highest id of a claim is its latest change.
+      expect(sql).toContain("ORDER BY audit_log.id DESC");
+      expect(sql).not.toContain("claim_assignments");
+    }
+  });
+
+  it("reads the history only where it changes nothing, and writes claim_assignments only with a take or an assignment", async () => {
+    const { store, asked } = recording([]);
+    await store.find(2, 4);
+    await store.list(2, { status: null, owner: null, after: undefined, limit: 21 }, 6);
+    await store.owners(2, ["handler"]);
+    await store.findOwner(2, 6, ["handler"]);
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com", RILEY);
+    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02", RILEY);
+    await store.take(2, 4, "taylor@example.com", ["handler"], TAYLOR);
+    await store.assign(2, 4, { ownerId: 6, currentOwnerId: null }, "riley@example.com", ["handler"], RILEY);
+    // The triggers of the database write the history; no statement does.
+    for (const { sql } of asked) expect(sql).not.toMatch(/(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE)\s+audit_log/i);
+    const withChanges = asked.filter(({ sql }) => sql.includes("claim_assignments")).map(({ sql }) => sql);
+    expect(withChanges).toHaveLength(2);
+    for (const sql of withChanges) {
+      expect(sql).toContain("INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)");
+      expect(sql.match(/claim_assignments/g)).toHaveLength(1);
     }
   });
 
@@ -689,6 +726,9 @@ describe("createClaimStore", () => {
     expect(sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.owner_id IS NULL");
     expect(sql).toContain("AND takers.tenant_id = $1 AND takers.email = $3 AND takers.role = ANY($4::text[])");
     expect(sql).toContain("INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)");
+    expect(sql).toContain("RETURNING claims.*, takers.id AS changed_by, takers.name AS changed_by_name");
+    // The answer names the change from the update itself, at the moment of the transaction, which the trigger keeps too.
+    expect(sql).toContain("SELECT taken.changed_by_name AS assigned_by_name, (now() AT TIME ZONE 'UTC')::date::text AS assigned_on");
     expect(sql).toContain('recorded.assigned_by_name AS "assignedBy"');
     expect(sql).toContain("LEFT JOIN people AS owners ON owners.tenant_id = taken.tenant_id AND owners.id = taken.owner_id");
   });
@@ -704,6 +744,8 @@ describe("createClaimStore", () => {
     expect(sql).toContain("owners.tenant_id = $1 AND owners.id = $3::int AND owners.role = ANY($6::text[])");
     expect(sql).toContain("INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by)");
     expect(sql).toContain("SELECT tenant_id, id, $4::int, owner_id, changed_by FROM assigned");
+    expect(sql).toContain("RETURNING claims.*, assigners.id AS changed_by, assigners.name AS changed_by_name");
+    expect(sql).toContain("SELECT assigned.changed_by_name AS assigned_by_name, (now() AT TIME ZONE 'UTC')::date::text AS assigned_on");
   });
 
   it("lists and finds possible owners only inside the organisation and with the roles asked for", async () => {
@@ -780,8 +822,8 @@ describe("createClaimStore", () => {
       ["person", "6", REQUEST_ID],
       ["person", "2", REQUEST_ID],
     ]);
-    // The statements themselves stay as they were: the triggers of the database write the history.
-    expect(asked.every(({ sql }) => !sql.includes("audit"))).toBe(true);
+    // The statements write no history: the triggers of the database do.
+    expect(asked.every(({ sql }) => !/(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE)\s+audit_log/i.test(sql))).toBe(true);
   });
 
   it("names the request of the moment of each write, and none outside a request", async () => {

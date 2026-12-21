@@ -1088,7 +1088,7 @@ jobs:
           docker exec -i api node --input-type=module - <<'EOF'
           import pg from "pg";
           import { answerAssignment, answerOwnerList, answerTaking } from "/app/dist/assignments.js";
-          import { answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { answerClaim, answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
@@ -1218,6 +1218,29 @@ jobs:
             const mine = await answerClaimList(avery.email, "1", { owner: "mine", limit: "1" }, parts);
             const crossed = await answerClaimList(avery.email, "1", { owner: "unassigned", cursor: mine.body.nextCursor }, parts);
             ensure(crossed.status === 400 && crossed.body.error.field === "cursor", "a cursor of mine is refused under unassigned");
+
+            // 12. The latest change of owner each claim answers, read from the audit log, is the newest change kept in
+            // claim_assignments, with who made it and the day, or nothing for a claim whose owner never changed.
+            const { rows: newest } = await query(`
+              SELECT claims.tenant_id AS tenant, claims.id, assigners.name AS by, (changes.assigned_at AT TIME ZONE 'UTC')::date::text AS day
+              FROM claims
+              LEFT JOIN LATERAL (
+                SELECT * FROM claim_assignments
+                WHERE claim_assignments.tenant_id = claims.tenant_id AND claim_assignments.claim_id = claims.id
+                ORDER BY claim_assignments.assigned_at DESC, claim_assignments.id DESC
+                LIMIT 1
+              ) AS changes ON true
+              LEFT JOIN people AS assigners ON assigners.tenant_id = changes.tenant_id AND assigners.id = changes.assigned_by
+              WHERE claims.tenant_id IN (1, 2)
+              ORDER BY claims.id`);
+            const viewerOf = { 1: jordan, 2: riley };
+            const differing = [];
+            for (const row of newest) {
+              const answer = await answerClaim(viewerOf[row.tenant].email, String(row.tenant), String(row.id), parts);
+              if (answer.status !== 200 || answer.body.assignedBy !== row.by || answer.body.assignedOn !== row.day) differing.push(row.id);
+            }
+            ensure(newest.some((row) => row.by !== null), "some claims of the first two companies changed owner");
+            ensure(differing.length === 0, `every claim answers the latest change of owner that claim_assignments keeps (not: ${differing.join(", ")})`);
           } finally {
             await pool.end();
           }
@@ -1226,7 +1249,148 @@ jobs:
             process.exit(1);
           }
           EOF
-          # 12. A new seed leaves nothing of the above.
+          # 13. A new seed leaves nothing of the above.
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          seed
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+      - name: A claim's history, newest first, in pages, for its own organisation only, then fill the database again
+        run: |
+          # The history functions of the built API, as the API's own user, against the database the seed filled. Each call
+          # runs in a request of its own.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerAssignment, answerTaking } from "/app/dist/assignments.js";
+          import { answerClaim, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerUpload, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { answerHistory, createHistoryStore, encodeHistoryCursor } from "/app/dist/history.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const parts = { find, store };
+          const historyParts = { find, claims: store, history: createHistoryStore(query) };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const history = (email, organisation, claim, query = {}) => inRequest(() => answerHistory(email, organisation, String(claim), query, historyParts));
+          const actorsOf = (page) => page.data.map((entry) => (entry.actor.kind === "person" ? entry.actor.id : entry.actor.kind));
+          const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const nameOf = (id) => people.find((item) => item.id === id)?.name;
+            const today = new Date().toISOString().slice(0, 10);
+
+            // 1. A seeded claim with an owner: the state when the history began, the change of owner by the manager and the
+            // filing by its filer, newest first, with the names of exactly those people.
+            const { rows: seededRows } = await query("SELECT id, filed_by, owner_id FROM claims WHERE tenant_id = 1 AND owner_id IS NOT NULL AND filed_by IS NOT NULL ORDER BY id LIMIT 1");
+            const seeded = seededRows[0];
+            const seededPage = await history(avery.email, "1", seeded.id);
+            ensure(seededPage.status === 200, "the history of a seeded claim loads");
+            ensure(isDeepStrictEqual(seededPage.body.data.map((entry) => entry.action), ["claim.recorded", "claim.owner_changed", "claim.filed"]), "a seeded claim's history is its state, its change of owner and its filing");
+            ensure(isDeepStrictEqual(actorsOf(seededPage.body), ["system", jordan.id, seeded.filed_by]), "the seeded history names the system, the manager and the filer");
+            const named = [...new Set([jordan.id, seeded.filed_by, seeded.owner_id])].sort((first, second) => first - second);
+            ensure(isDeepStrictEqual(seededPage.body.people, named.map((id) => ({ id, name: nameOf(id) }))), "the page names exactly its people of the first company");
+            ensure(seededPage.body.nextCursor === null, "a short history has no next page");
+
+            // 2. Avery files a claim, uploads a made-up PDF and takes it; Jordan gives it to Morgan, who approves it.
+            const policy = makePolicies(tenants[0], size).policies[80];
+            const description = "Made-up hail on the made-up greenhouse";
+            const filed = await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policy.policyNumber, description, amountCents: 4_200 }, parts));
+            const claim = filed.body.id;
+            const upload = await inRequest(() => answerUpload(avery.email, "1", String(claim), async () => ({ name: "made-up-quote.pdf", bytes: pdf }), documentParts));
+            const taken = await inRequest(() => answerTaking(avery.email, "1", String(claim), {}, parts));
+            const moved = await inRequest(() => answerAssignment(jordan.email, "1", String(claim), { ownerId: morgan.id, currentOwnerId: avery.id }, parts));
+            const note = "Made-up glazier's quote checks out.";
+            const decided = await inRequest(() => answerDecision(morgan.email, "1", String(claim), "approved", { note }, parts));
+            ensure([filed, upload, taken, moved, decided].map((answer) => answer.status).join() === "201,201,200,200,200", "the five changes go through");
+            const page = await history(avery.email, "1", claim);
+            const ids = page.body.data.map((entry) => BigInt(entry.id));
+            ensure(page.status === 200 && page.body.data.length === 5 && ids.every((id, index) => index === 0 || id < ids[index - 1]), "five entries, newest first");
+            ensure(
+              isDeepStrictEqual(page.body.data.map((entry) => entry.action), ["claim.decided", "claim.owner_changed", "claim.owner_changed", "document.uploaded", "claim.filed"]),
+              "the entries are the decision, two changes of owner, the upload and the filing",
+            );
+            ensure(isDeepStrictEqual(actorsOf(page.body), [morgan.id, jordan.id, avery.id, avery.id, avery.id]), "each entry names who made it");
+            const [decision, , , , filing] = page.body.data;
+            ensure(isDeepStrictEqual(decision?.after, { status: "approved", decisionNote: note, decidedOn: today }), "the decision shows exactly its status, note and day");
+            ensure(isDeepStrictEqual(filing?.after, { amountCents: 4_200, reportedOn: today, channel: "web" }), "the filing shows exactly its amount, day and channel");
+            const text = JSON.stringify(page.body);
+            for (const hidden of ["description", "policyId", "filedById", "uploadedById", "decidedById", "requestId", "request_id", "@", description]) {
+              ensure(!text.includes(hidden), `no entry holds ${hidden}`);
+            }
+
+            // 3. Pages of two give the same entries as one page, none twice.
+            const walked = [];
+            const sizes = [];
+            let cursor;
+            for (let round = 0; round < 10; round += 1) {
+              const part = await history(avery.email, "1", claim, { limit: "2", ...(cursor ? { cursor } : {}) });
+              walked.push(...part.body.data.map((entry) => entry.id));
+              sizes.push(part.body.data.length);
+              cursor = part.body.nextCursor;
+              if (cursor === null) break;
+            }
+            ensure(sizes.join() === "2,2,1" && cursor === null, "pages of two hold 2, 2 and 1 entries, and the last has no next page");
+            ensure(isDeepStrictEqual(walked, page.body.data.map((entry) => entry.id)) && new Set(walked).size === walked.length, "the pages hold the same entries as one page, none twice");
+
+            // 4. Wrong queries and a claim that does not exist.
+            const refusals = [
+              [{ limit: "0" }, "limit"],
+              [{ limit: "51" }, "limit"],
+              [{ cursor: encodeHistoryCursor({ claimId: seeded.id, id: "1" }) }, "cursor"],
+              [{ cursor: Buffer.from(JSON.stringify({ c: claim, i: "12345678901234567890" })).toString("base64url") }, "cursor"],
+              [{ cursor: "made-up" }, "cursor"],
+            ];
+            for (const [asked, field] of refusals) {
+              const answer = await history(avery.email, "1", claim, asked);
+              ensure(answer.status === 400 && answer.body.error.field === field, `${JSON.stringify(asked)} is refused, naming ${field}`);
+            }
+            const { rows: highest } = await query("SELECT max(id) + 1000 AS id FROM claims");
+            ensure((await history(avery.email, "1", highest[0].id)).status === 404, "a claim that does not exist is 404");
+
+            // 5. Another organisation sees nothing of it, by either address, and the store finds nothing under it.
+            ensure((await history(riley.email, "1", claim)).status === 404, "riley gets 404 under the first company's address");
+            ensure((await history(riley.email, "2", claim)).status === 404, "riley gets 404 for the first company's claim under the second");
+            ensure((await createHistoryStore(query).list(2, claim, null, 50)).length === 0, "the second company has no history of the first company's claim");
+
+            // 6. Every role of the first company may read it.
+            for (const item of [avery, morgan, jordan, quinn]) ensure((await history(item.email, "1", claim)).status === 200, `${item.email} reads the history`);
+
+            // 7. A change of owner the way plan 29's API makes it, naming nobody: the newest entry has an unknown author, and
+            // the claim names nobody as who changed it, on today's day.
+            await query(
+              "WITH changed AS (UPDATE claims SET owner_id = $2 WHERE tenant_id = 1 AND id = $1 RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, $3, owner_id, $4 FROM changed",
+              [claim, avery.id, morgan.id, jordan.id],
+            );
+            const after = await history(avery.email, "1", claim);
+            ensure(after.body.data[0]?.action === "claim.owner_changed" && isDeepStrictEqual(after.body.data[0]?.actor, { kind: "unknown" }), "the old way's change has an unknown author");
+            const shown = await answerClaim(avery.email, "1", String(claim), parts);
+            ensure(shown.body.ownerId === avery.id && shown.body.assignedBy === null && shown.body.assignedOn === today, "the claim names nobody as who changed it, today");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # 8. A new seed leaves nothing of the above.
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed

@@ -7,6 +7,7 @@ import { createDatabaseCheck, createPool, createTransaction, poolSettings } from
 import { createDocumentStore, createUploadGate } from "./documents/documents.js";
 import { chooseFileStore, fileStoreFor } from "./documents/file-store.js";
 import { readEnvironmentName } from "./environment-name.js";
+import { createHistoryStore } from "./history.js";
 import { log } from "./log.js";
 import { createOrganisationLookup } from "./organisations.js";
 import { createOrganisationOverview, createOverview } from "./overview.js";
@@ -28,6 +29,7 @@ const app = createApp({
   organisations: { find: findOrganisation, loadOverview: createOrganisationOverview(query) },
   claims: createClaimStore(query, transaction),
   documents: { store: createDocumentStore(query, transaction), files: fileStoreFor(fileStore), gate: createUploadGate() },
+  history: createHistoryStore(query),
 });
 
 const server = app.listen(port, () => {
