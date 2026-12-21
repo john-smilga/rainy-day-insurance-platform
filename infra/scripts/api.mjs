@@ -6,7 +6,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { PublicError, REGION, currentCommit, refuseUncommitted, waitFor } from "./common.mjs";
 import { ENVIRONMENTS, inEnvironment, namesOf } from "./environments.mjs";
-import { checkHistory, checkNewest, checkPromotion } from "./promotion.mjs";
+import { checkHistory, checkNewest, checkPromotion, checkStagingFromComputer } from "./promotion.mjs";
 import { migrateDatabase } from "./run-once.mjs";
 
 const CLUSTER = "rainy-day";
@@ -436,7 +436,7 @@ function checkPause(io, running) {
   return paused;
 }
 
-/** The commit that production runs, or nothing when AWS does not show it. */
+/** The commit that runs, or nothing when AWS does not show it. */
 async function liveCommit(io, running) {
   if (running.rolloutState === "COMPLETED") {
     return commitOf(describeTaskDefinition(io, running.taskDefinition).containerDefinitions?.[0]?.image);
@@ -446,7 +446,7 @@ async function liveCommit(io, running) {
   return commits.size === 1 ? [...commits][0] : undefined;
 }
 
-/** Keeps older code from replacing newer code. */
+/** Keeps older code from replacing newer code, on every environment. */
 async function checkAgainstLive(io, running, commit) {
   const live = await liveCommit(io, running);
   if (live) checkHistory(io, live, commit);
@@ -472,7 +472,8 @@ async function releaseToService(io, commit) {
   }
   if (isDeploying(service)) throw new PublicError("Another deployment is in progress. Wait until it has finished.");
   const paused = isProduction && checkPause(io, running);
-  if (isProduction) await checkAgainstLive(io, running, commit);
+  // Staging too: an older migration program would give the API's user back rights a newer one took away.
+  await checkAgainstLive(io, running, commit);
   const { image, version, templateNumber } = prepareVersion(io, tag, { mayUpload: !isProduction });
   if (isProduction) checkTemplateNumber(io, templateNumber);
   if (!sameDeployment(service, describeService(io))) {
@@ -513,8 +514,9 @@ export async function release(outside, environment, { firstSetup = false, emptyA
 
   if (firstSetup) {
     await checkFirstSetup(io, describeService(io), { emptyAccount });
-    // Every later release has to contain the first one, so production starts from main too.
+    // Every later release has to contain the first one, so both start from the newest main.
     if (environment === "production") checkPromotion(io, commit, { withoutStaging: true });
+    else checkStagingFromComputer(io, commit);
     const name = versionName(io, register(io, prepareVersion(io, commit.slice(0, 12), { mayUpload: true }).version));
     io.log(`Registered ${name}. Give it to Terraform: -var 'api_task_definitions={ ${environment} = "${name}" }'`);
     return name;
@@ -526,7 +528,7 @@ export async function release(outside, environment, { firstSetup = false, emptyA
     const { revision } = describeTaskDefinition(io, namesOf(ENVIRONMENTS.production).template);
     if (!Number.isInteger(revision)) throw new PublicError("AWS did not say which template production has.");
     io.handOver({ commit, template: revision });
-  }
+  } else checkStagingFromComputer(io, commit);
 
   try {
     await releaseToService(io, commit);

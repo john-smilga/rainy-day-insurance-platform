@@ -1,5 +1,6 @@
 /** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
 
+import { AUDIT_FIELDS, type AuditAction } from "./audit.js";
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
 import { can, isRole, type Role } from "./roles.js";
 
@@ -190,4 +191,82 @@ export function ownersOf(people: readonly Person[]): Person[] {
 /** The people who may assign claims, in id order. */
 export function assignersOf(people: readonly Person[]): Person[] {
   return people.filter((person) => can(person.role, "claims.assign")).toSorted((first, second) => first.id - second.id);
+}
+
+/** A row of the history the seed writes itself, since it fills the tables with the triggers off. */
+export interface AuditEntry {
+  tenantId: number;
+  actorType: "person" | "system";
+  actorId: number | null;
+  action: AuditAction;
+  entityType: "claim";
+  entityId: string;
+  claimId: number;
+  oldValues: Record<string, unknown> | null;
+  newValues: Record<string, unknown>;
+  /** Nothing for the moment of the seed itself. */
+  occurredAt: string | null;
+}
+
+/** The values of an action, with exactly its keys from `AUDIT_FIELDS`, in that order. */
+function valuesOf(action: AuditAction, values: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(AUDIT_FIELDS[action].map((key) => [key, values[key] ?? null]));
+}
+
+/**
+ * The history of one tenant's seeded claims, in a fixed order, so filling twice gives the same rows: each filing by its
+ * filer at 9:00 UTC of the day it was reported, then each change of owner by the person who made it, at its moment,
+ * then the state of every claim, by the system, at the moment of the seed. Seeded decisions name nobody, so they have
+ * no row of their own.
+ */
+export function makeAuditEntries(claims: readonly Claim[], assignments: readonly Assignment[]): AuditEntry[] {
+  const byId = (first: { id: number }, second: { id: number }) => first.id - second.id;
+  const ordered = claims.toSorted(byId);
+  const about = (claim: { tenantId: number; id: number }) => ({ tenantId: claim.tenantId, entityType: "claim" as const, entityId: String(claim.id), claimId: claim.id });
+  const filings = ordered.flatMap((claim): AuditEntry[] =>
+    claim.filedBy === null
+      ? []
+      : [
+          {
+            ...about(claim),
+            actorType: "person",
+            actorId: claim.filedBy,
+            action: "claim.filed",
+            oldValues: null,
+            newValues: valuesOf("claim.filed", {
+              policyId: claim.policyId,
+              status: "open",
+              description: claim.description,
+              amountCents: claim.amountCents,
+              reportedOn: claim.reportedOn,
+              channel: claim.channel,
+              filedById: claim.filedBy,
+            }),
+            occurredAt: `${claim.reportedOn}T09:00:00.000Z`,
+          },
+        ],
+  );
+  const changes = assignments.toSorted((first, second) => first.claimId - second.claimId || first.id - second.id).map(
+    (assignment): AuditEntry => ({
+      ...about({ tenantId: assignment.tenantId, id: assignment.claimId }),
+      actorType: "person",
+      actorId: assignment.assignedBy,
+      action: "claim.owner_changed",
+      oldValues: valuesOf("claim.owner_changed", { ownerId: null }),
+      newValues: valuesOf("claim.owner_changed", { ownerId: assignment.ownerId }),
+      occurredAt: assignment.assignedAt,
+    }),
+  );
+  const states = ordered.map(
+    (claim): AuditEntry => ({
+      ...about(claim),
+      actorType: "system",
+      actorId: null,
+      action: "claim.recorded",
+      oldValues: null,
+      newValues: valuesOf("claim.recorded", { status: claim.status, decidedOn: claim.decidedOn, ownerId: claim.ownerId }),
+      occurredAt: null,
+    }),
+  );
+  return [...filings, ...changes, ...states];
 }

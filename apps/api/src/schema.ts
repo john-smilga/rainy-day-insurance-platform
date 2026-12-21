@@ -1,7 +1,7 @@
 // The tables. After a change here, "pnpm db:generate" writes the next file in migrations.
 
 import { sql } from "drizzle-orm";
-import { check, date, foreignKey, index, integer, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { bigint, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 export const tenants = pgTable("tenants", {
   id: integer().primaryKey(),
@@ -147,4 +147,67 @@ export const documents = pgTable(
     check("documents_size_bytes", sql`${table.sizeBytes} > 0 AND ${table.sizeBytes} <= 10485760`),
     check("documents_file_name", sql`char_length(${table.fileName}) BETWEEN 1 AND 200`),
   ],
+);
+
+/**
+ * The history: one row for each change of a claim or a document. Triggers of the database write it in the same
+ * transaction as the change, so a change never commits without its row. The API's user may only read it. No foreign
+ * keys, because the history outlives what it describes.
+ */
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    // For one claim, a higher id is always a later change: the change holds the claim's row lock while it takes the id.
+    id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "audit_log_id_seq" }),
+    // The organisation of the changed row.
+    tenantId: integer("tenant_id").notNull(),
+    // A person, the system, or unknown for a change whose author the API did not name.
+    actorType: text("actor_type").notNull(),
+    // The person's id for a person, empty otherwise.
+    actorId: integer("actor_id"),
+    action: text().notNull(),
+    entityType: text("entity_type").notNull(),
+    // A claim's number or a document's id, as text.
+    entityId: text("entity_id").notNull(),
+    // The claim the change belongs to, also for a document.
+    claimId: integer("claim_id"),
+    oldValues: jsonb("old_values"),
+    newValues: jsonb("new_values"),
+    // The id of the request, as in its log lines and its X-Request-Id. Empty outside a request.
+    requestId: uuid("request_id"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check(
+      "audit_log_actor",
+      sql`(${table.actorType} = 'person' AND ${table.actorId} IS NOT NULL) OR (${table.actorType} IN ('system', 'unknown') AND ${table.actorId} IS NULL)`,
+    ),
+    // A format, not a list, so a new action needs no change of the table.
+    check("audit_log_action", sql`${table.action} ~ '^[a-z]+(_[a-z]+)*\\.[a-z]+(_[a-z]+)*$'`),
+    check("audit_log_entity_type", sql`${table.entityType} ~ '^[a-z]+(_[a-z]+)*$'`),
+    check("audit_log_entity_id", sql`char_length(${table.entityId}) BETWEEN 1 AND 100`),
+    check(
+      "audit_log_values",
+      sql`(${table.oldValues} IS NULL OR jsonb_typeof(${table.oldValues}) = 'object') AND (${table.newValues} IS NULL OR jsonb_typeof(${table.newValues}) = 'object') AND (${table.oldValues} IS NOT NULL OR ${table.newValues} IS NOT NULL)`,
+    ),
+    // The history of one claim, newest first.
+    index("audit_log_tenant_id_claim_id_occurred_at_id").on(table.tenantId, table.claimId, table.occurredAt.desc(), table.id.desc()),
+  ],
+);
+
+/**
+ * Where the complete history begins: the highest claim id and the highest row of history before it, and the moment,
+ * which is only shown. One row, set by the migration and the seed.
+ */
+export const auditLogStart = pgTable(
+  "audit_log_start",
+  {
+    id: integer().primaryKey(),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    lastClaimBefore: integer("last_claim_before").notNull(),
+    // Every row above this one was written by a trigger. A change that waited for the migration's lock is among them,
+    // although its moment can be earlier than the start.
+    lastAuditBefore: bigint("last_audit_before", { mode: "number" }).notNull(),
+  },
+  (table) => [check("audit_log_start_one_row", sql`${table.id} = 1`)],
 );

@@ -184,7 +184,18 @@ jobs:
           test "$(as_main "SELECT string_agg(id || ' ' || email || ' ' || tenant_id || ' ' || name, ',' ORDER BY id) FROM people")" = '1 jordan@example.com 1 Jordan Example,2 riley@example.com 2 Riley Example,3 avery@example.com 1 Avery Example,4 morgan@example.com 2 Morgan Example,5 quinn@example.com 1 Quinn Example,6 taylor@example.com 2 Taylor Example,7 casey@example.com 2 Casey Example,8 drew@example.com 2 Drew Example'
           # Each made-up person in their seeded company has their role; Morgan in the other company keeps the default.
           test "$(as_main "SELECT string_agg(id || ' ' || role, ',' ORDER BY id) FROM people")" = '1 manager,2 manager,3 handler,4 handler,5 admin,6 handler,7 adjuster,8 admin'
-          as_api "INSERT INTO people (id, tenant_id, email, name) VALUES (9, 1, 'added-the-old-way@example.com', 'Made-up Newcomer')"
+          # The history begins with the state of each of the four claims, by the system, and nothing else.
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = 4
+          test "$(as_main "SELECT count(*) FROM audit_log JOIN claims ON claims.id = audit_log.claim_id AND claims.tenant_id = audit_log.tenant_id WHERE action = 'claim.recorded' AND actor_type = 'system' AND actor_id IS NULL AND request_id IS NULL AND entity_type = 'claim' AND entity_id = claims.id::text AND old_values IS NULL AND new_values = jsonb_build_object('status', claims.status, 'decisionNote', claims.decision_note, 'decidedOn', claims.decided_on, 'decidedById', claims.decided_by, 'ownerId', claims.owner_id)")" = 4
+          test "$(as_main "SELECT new_values::text FROM audit_log WHERE claim_id = 1")" = '{"status": "approved", "ownerId": null, "decidedOn": "2026-03-04", "decidedById": 1, "decisionNote": "Made-up note"}'
+          # The API's user may no longer add people; only the seed, as the main user, does.
+          if refused=$(docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day_upgrade -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc \
+            "INSERT INTO people (id, tenant_id, email, name) VALUES (9, 1, 'added-the-old-way@example.com', 'Made-up Newcomer')" 2>&1); then
+            echo "The API's user added a person." >&2
+            exit 1
+          fi
+          printf '%s\n' "$refused" | grep -q '^ERROR:  42501: '
+          as_main "INSERT INTO people (id, tenant_id, email, name) VALUES (9, 1, 'added-the-old-way@example.com', 'Made-up Newcomer')"
           test "$(as_main 'SELECT role FROM people WHERE id = 9')" = handler
           test "$(as_main "SELECT $before_columns FROM claims ORDER BY id" | sha256sum)" = "$before"
           test "$(as_main 'SELECT count(*) FROM claims WHERE filed_by IS NOT NULL')" = 0
@@ -224,6 +235,10 @@ jobs:
           id=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel) SELECT tenant_id, id, 'open', 'Made-up claim filed the old way', 100, current_date, 'web' FROM policies WHERE tenant_id = 1 RETURNING id")
           test "$(as_main "SELECT coalesce(filed_by::text, 'none') FROM claims WHERE id = $id")" = none
           test "$(as_main "SELECT coalesce(owner_id::text, 'none') FROM claims WHERE id = $id")" = none
+          # The old API names nobody, so its filing is in the history with an unknown author and no request.
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE claim_id = $id")" = 1
+          test "$(as_main "SELECT action || ' ' || actor_type || ' ' || coalesce(actor_id::text, 'none') || ' ' || coalesce(request_id::text, 'none') || ' ' || tenant_id FROM audit_log WHERE claim_id = $id")" = 'claim.filed unknown none none 1'
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = 5
 
           # 5. Gone again.
           rm -rf "$older"
@@ -231,17 +246,125 @@ jobs:
       - name: Fill the database twice with the same data
         id: fill
         run: |
-          # Kept in a file, so a later step compares the database with the same seed in the same way.
+          # Kept in a file, so later steps fill and compare the database, and check its history, in the same way.
           cat > "$RUNNER_TEMP/seeded-rows.sh" <<'EOF'
-          query() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "$1"; }
-          rows() { for table in tenants people policies claims claim_assignments; do query "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          query_in() { docker compose exec -T database psql -U rainy_day -d "$1" -v ON_ERROR_STOP=1 -qtAc "$2"; }
+          query() { query_in rainy_day "$1"; }
+          # The seed as a release runs it: a container of the image, with both users, signed in as the main user.
+          seed() {
+            docker run --rm --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day \
+              --env MAIN_DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day rainy-day-api:check node dist/seed.js
+          }
+          # The rows of the seed. The moment of the seed itself is left out: its own history rows and its start.
+          rows() {
+            {
+              for table in tenants people policies claims claim_assignments; do query "SELECT * FROM $table ORDER BY id"; done
+              query "SELECT id, tenant_id, actor_type, actor_id, action, entity_type, entity_id, claim_id, old_values, new_values, request_id, CASE WHEN actor_type = 'system' THEN NULL ELSE occurred_at END FROM audit_log ORDER BY id"
+              query 'SELECT last_claim_before, last_audit_before FROM audit_log_start'
+            } | sha256sum
+          }
+          # The rules the history must keep, as plain questions. One line per broken rule, with its count; nothing when all hold.
+          # "After the start" means a claim above the highest one when the history began, and a row above the last one the
+          # migration or the seed wrote itself. Every such row came from a trigger. The moment of the start is never compared.
+          problems_sql() {
+            cat <<SQL
+          WITH start AS (SELECT last_claim_before, last_audit_before FROM audit_log_start),
+          fields AS (SELECT '$AUDIT_FIELDS'::jsonb AS lists),
+          rules (rule, n) AS (
+            SELECT 'claim without its filing', count(*) FROM claims, start
+            WHERE claims.id > start.last_claim_before
+              AND (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.filed' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.entity_type = 'claim' AND a.entity_id = claims.id::text) <> 1
+            UNION ALL
+            SELECT 'claim without its recorded state', count(*) FROM claims, start
+            WHERE claims.id <= start.last_claim_before
+              AND (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.recorded' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.entity_type = 'claim' AND a.entity_id = claims.id::text) <> 1
+            UNION ALL
+            SELECT 'claim whose decision differs from its history', count(*) FROM claims
+            LEFT JOIN LATERAL (
+              SELECT a.new_values FROM audit_log AS a
+              WHERE a.tenant_id = claims.tenant_id AND a.claim_id = claims.id AND a.action IN ('claim.recorded', 'claim.filed', 'claim.decided')
+              ORDER BY a.id DESC LIMIT 1
+            ) AS latest ON true
+            WHERE latest.new_values IS NULL
+              OR (latest.new_values ->> 'status') IS DISTINCT FROM claims.status
+              OR (latest.new_values ->> 'decisionNote') IS DISTINCT FROM claims.decision_note
+              OR (latest.new_values ->> 'decidedOn') IS DISTINCT FROM claims.decided_on::text
+              OR (latest.new_values ->> 'decidedById') IS DISTINCT FROM claims.decided_by::text
+            UNION ALL
+            SELECT 'claim whose owner differs from its history', count(*) FROM claims
+            LEFT JOIN LATERAL (
+              SELECT a.new_values FROM audit_log AS a
+              WHERE a.tenant_id = claims.tenant_id AND a.claim_id = claims.id AND a.action IN ('claim.recorded', 'claim.owner_changed')
+              ORDER BY a.id DESC LIMIT 1
+            ) AS latest ON true
+            WHERE (latest.new_values ->> 'ownerId') IS DISTINCT FROM claims.owner_id::text
+            UNION ALL
+            SELECT 'claim decided more than once', count(*) FROM (
+              SELECT 1 FROM audit_log WHERE action = 'claim.decided' GROUP BY tenant_id, claim_id HAVING count(*) > 1
+            ) AS twice
+            UNION ALL
+            SELECT 'document without exactly one row', count(*) FROM documents
+            WHERE (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action IN ('document.uploaded', 'document.recorded') AND a.entity_type = 'document' AND a.entity_id = documents.id::text
+                AND a.tenant_id = documents.tenant_id AND a.claim_id = documents.claim_id
+            ) <> 1
+            UNION ALL
+            SELECT 'change of owner without exactly one row', count(*) FROM claim_assignments AS changes
+            WHERE (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action = 'claim.owner_changed' AND a.tenant_id = changes.tenant_id AND a.claim_id = changes.claim_id AND a.occurred_at = changes.assigned_at
+                AND (a.old_values ->> 'ownerId') IS NOT DISTINCT FROM changes.previous_owner_id::text
+                AND (a.new_values ->> 'ownerId') IS NOT DISTINCT FROM changes.owner_id::text
+                AND (a.actor_type <> 'person' OR a.actor_id = changes.assigned_by)
+            ) <> 1
+            UNION ALL
+            SELECT 'row of a change of owner without its change', count(*) FROM audit_log AS a, start
+            WHERE a.action = 'claim.owner_changed' AND a.id > start.last_audit_before
+              AND NOT EXISTS (
+                SELECT 1 FROM claim_assignments AS changes
+                WHERE changes.tenant_id = a.tenant_id AND changes.claim_id = a.claim_id AND changes.assigned_at = a.occurred_at
+                  AND (a.old_values ->> 'ownerId') IS NOT DISTINCT FROM changes.previous_owner_id::text
+                  AND (a.new_values ->> 'ownerId') IS NOT DISTINCT FROM changes.owner_id::text
+              )
+            UNION ALL
+            SELECT 'row of a claim of another organisation', count(*) FROM audit_log AS a JOIN claims ON claims.id = a.claim_id
+            WHERE claims.tenant_id <> a.tenant_id
+            UNION ALL
+            SELECT 'row by a person of another organisation', count(*) FROM audit_log AS a
+            WHERE a.actor_type = 'person' AND NOT EXISTS (SELECT 1 FROM people WHERE people.tenant_id = a.tenant_id AND people.id = a.actor_id)
+            UNION ALL
+            SELECT 'row with a key outside its action', count(*) FROM audit_log AS a, fields
+            WHERE NOT (fields.lists ? a.action)
+              OR EXISTS (
+                SELECT 1 FROM jsonb_object_keys(coalesce(a.old_values, '{}') || coalesce(a.new_values, '{}')) AS key
+                WHERE NOT ((fields.lists -> a.action) ? key)
+              )
+          )
+          SELECT rule || ': ' || n FROM rules WHERE n > 0
+          SQL
+          }
+          audit_problems() { query_in "${1:-rainy_day}" "$(problems_sql)"; }
+          # The rules right after a change that is undone again at once, in one transaction.
+          audit_problems_after() { query_in "${2:-rainy_day}" "BEGIN; $1; $(problems_sql); ROLLBACK"; }
           EOF
+          # The keys each action keeps, read from the image, so the rules never repeat them by hand.
+          fields=$(docker run --rm --read-only rainy-day-api:check node --input-type=module -e 'import { AUDIT_FIELDS } from "/app/dist/audit.js"; console.log(JSON.stringify(AUDIT_FIELDS))')
+          printf "AUDIT_FIELDS='%s'\n" "$fields" >> "$RUNNER_TEMP/seeded-rows.sh"
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
-          docker exec api node dist/seed.js
+          seed
           first=$(rows)
           echo "seeded=$first" >> "$GITHUB_OUTPUT"
-          docker exec api node dist/seed.js
+          seed
+          test "$(rows)" = "$first"
+          # Only the API's address, for another database: the seed stops before it empties anything.
+          if docker run --rm --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
+            --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day_other rainy-day-api:check node dist/seed.js; then
+            echo "The seed ran with the address of another database." >&2
+            exit 1
+          fi
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
           test "$(query "SELECT string_agg(email || ' ' || tenant_id || ' ' || role, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1 manager,riley@example.com 2 manager,avery@example.com 1 handler,morgan@example.com 1 adjuster,quinn@example.com 1 admin,taylor@example.com 2 handler,casey@example.com 2 adjuster,drew@example.com 2 admin'
@@ -251,17 +374,21 @@ jobs:
           test "$(query "SELECT string_agg(filers::text, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(DISTINCT filed_by) AS filers FROM claims WHERE tenant_id IN (1, 2) GROUP BY tenant_id) AS counted")" = '3,3'
           test "$(query "SELECT count(*) FROM claims JOIN people ON people.id = claims.filed_by WHERE people.role = 'admin'")" = 0
           test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND filed_by IS NOT NULL')" = 0
+          # The checks below change rows only inside a transaction they undo, so nothing of them stays, not even history.
+          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused with this error code on this constraint.
+          refuses() {
+            local answer
+            if answer=$(as_main_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+            printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $3\$"
+          }
           # The database itself refuses a filer of another company, on the constraint that names the filer, and takes one of the same.
           claim_by() {
-            docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc \
-              "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, filed_by) SELECT tenant_id, id, 'open', 'Made-up check of the filer', 100, current_date, (SELECT min(id) FROM people WHERE tenant_id = $1) FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id" 2>&1
+            echo "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, filed_by) SELECT tenant_id, id, 'open', 'Made-up check of the filer', 100, current_date, (SELECT min(id) FROM people WHERE tenant_id = $1) FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING filed_by"
           }
-          if refused=$(claim_by 2); then echo "A filer of another company was taken." >&2; exit 1; fi
-          printf '%s\n' "$refused" | grep -q '^ERROR:  23503: '
-          printf '%s\n' "$refused" | grep -q '^CONSTRAINT NAME:  claims_filed_by$'
-          taken=$(claim_by 1)
-          test "$(query "SELECT filed_by FROM claims WHERE id = $taken")" = 1
-          query "DELETE FROM claims WHERE id = $taken"
+          refuses "$(claim_by 2)" 23503 claims_filed_by
+          test "$(as_main_verbose "BEGIN; $(claim_by 1); ROLLBACK")" = 1
           test "$(rows)" = "$first"
 
           # Every owned claim is owned by a handler or adjuster of its own company, with one change of owner: from nobody,
@@ -275,36 +402,50 @@ jobs:
           test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND owner_id IS NOT NULL')" = 0
           test "$(query 'SELECT count(*) FROM claim_assignments WHERE tenant_id NOT IN (1, 2)')" = 0
 
-          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
-          # Refused with this error code on this constraint.
-          refuses() {
-            local answer
-            if answer=$(as_main_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
-            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
-            printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $3\$"
-          }
           # The database refuses an owner of another company, and takes one of the same.
           owned=$(query 'SELECT min(id) FROM claims WHERE tenant_id = 1')
           refuses "UPDATE claims SET owner_id = (SELECT min(id) FROM people WHERE tenant_id = 2) WHERE id = $owned" 23503 claims_owner
-          before_owner=$(query "SELECT coalesce(owner_id::text, 'none') FROM claims WHERE id = $owned")
-          as_main_verbose "UPDATE claims SET owner_id = 4 WHERE id = $owned" > /dev/null
-          test "$(query "SELECT owner_id FROM claims WHERE id = $owned")" = 4
-          as_main_verbose "UPDATE claims SET owner_id = NULLIF('$before_owner', 'none')::int WHERE id = $owned" > /dev/null
+          test "$(as_main_verbose "BEGIN; UPDATE claims SET owner_id = 4 WHERE id = $owned RETURNING owner_id; ROLLBACK")" = 4
           # A change of owner is always a real change, and each of its four people and its claim must be of its own company.
-          temporary=$(as_main_verbose "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the history', 100, current_date FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id")
           other_claim=$(query 'SELECT min(id) FROM claims WHERE tenant_id = 2')
           change_row() { echo "INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) VALUES (1, $1, $2, $3, $4)"; }
-          refuses "$(change_row "$temporary" 3 3 1)" 23514 claim_assignments_change
+          refuses "$(change_row "$owned" 3 3 1)" 23514 claim_assignments_change
           refuses "$(change_row "$other_claim" 3 4 1)" 23503 claim_assignments_claim
-          refuses "$(change_row "$temporary" 6 4 1)" 23503 claim_assignments_previous_owner
-          refuses "$(change_row "$temporary" 3 6 1)" 23503 claim_assignments_owner
-          refuses "$(change_row "$temporary" 3 4 2)" 23503 claim_assignments_assigned_by
-          as_main_verbose "$(change_row "$temporary" 3 4 1)" > /dev/null
-          test "$(query "SELECT count(*) FROM claim_assignments WHERE claim_id = $temporary")" = 1
-          # Deleted the way an older seed does, as the API's user, without naming the history, which goes with its claim.
-          docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -qtAc "DELETE FROM claims WHERE id = $temporary"
-          test "$(query "SELECT count(*) FROM claim_assignments WHERE claim_id = $temporary")" = 0
+          refuses "$(change_row "$owned" 6 4 1)" 23503 claim_assignments_previous_owner
+          refuses "$(change_row "$owned" 3 6 1)" 23503 claim_assignments_owner
+          refuses "$(change_row "$owned" 3 4 2)" 23503 claim_assignments_assigned_by
+          # A change of a temporary claim goes with its claim, as when an older seed deleted claims without naming the history.
+          cascade=$(docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -qtA <<SQL
+          BEGIN;
+          INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the history', 100, current_date FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id AS temporary \\gset
+          $(change_row :temporary 3 4 1);
+          SELECT count(*) FROM claim_assignments WHERE claim_id = :temporary;
+          DELETE FROM claims WHERE id = :temporary;
+          SELECT count(*) FROM claim_assignments WHERE claim_id = :temporary;
+          ROLLBACK;
+          SQL
+          )
+          test "$(printf '%s\n' "$cascade" | tr '\n' ' ')" = '1 0 '
           test "$(rows)" = "$first"
+
+          # The history of the seed: each filing by its filer, each change of owner as it was made, and the state of every
+          # claim by the system. No documents, no unknown author, no email, and only the keys of each action.
+          test "$(query "SELECT count(*) FROM claims WHERE filed_by IS NOT NULL AND (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.filed' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.actor_type = 'person' AND a.actor_id = claims.filed_by) <> 1")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.filed'")" = "$(query 'SELECT count(*) FROM claims WHERE filed_by IS NOT NULL')"
+          test "$(query "SELECT count(*) FROM claim_assignments AS changes WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.owner_changed' AND a.tenant_id = changes.tenant_id AND a.claim_id = changes.claim_id AND a.occurred_at = changes.assigned_at AND a.actor_type = 'person' AND a.actor_id = changes.assigned_by AND a.old_values = '{\"ownerId\": null}' AND a.new_values = jsonb_build_object('ownerId', changes.owner_id)) <> 1")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.owner_changed'")" = "$(query 'SELECT count(*) FROM claim_assignments')"
+          test "$(query "SELECT count(*) FROM claims WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.recorded' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.actor_type = 'system') <> 1")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.recorded'")" = "$(query 'SELECT count(*) FROM claims')"
+          test "$(query "SELECT count(*) FROM audit_log WHERE action NOT IN ('claim.filed', 'claim.owner_changed', 'claim.recorded')")" = 0
+          test -z "$(audit_problems)"
+          test "$(query "SELECT count(*) FROM audit_log WHERE tenant_id NOT IN (1, 2) AND action <> 'claim.recorded'")" = 0
+          test "$(query "SELECT count(DISTINCT tenant_id) FROM audit_log WHERE tenant_id NOT IN (1, 2)")" = 3
+          test "$(query "SELECT count(*) FROM audit_log WHERE actor_type = 'unknown' OR request_id IS NOT NULL")" = 0
+          test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claims_insert O,audit_claims_update O,audit_documents_insert O'
+          test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
+          test "$(query 'SELECT last_audit_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM audit_log')"
           # The public overview counts policies only, and shows no claims.
           docker exec api node -e '
             fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
@@ -314,23 +455,167 @@ jobs:
               process.exit(policies === 500 && noClaims && latestClaims.length === 0 ? 0 : 1);
             }).catch(() => process.exit(1));
           '
+      - name: The audit migration copies the owner history and covers the old API
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_audit_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for the API's user with this error code.
+          api_refuses() {
+            local answer
+            if answer=$(as_api_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          query 'CREATE DATABASE rainy_day_audit_upgrade'
+
+          # 1. Only the migrations up to 0009, as plan 29's API left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 9 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 9))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 10
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT to_regclass('audit_log') IS NULL")" = t
+
+          # 2. Made-up rows: two companies, a claim of the first with a document, and three changes of its owner at fixed
+          # moments: Jordan gives it to Avery, then to Morgan, then to nobody.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 3000, '2026-01-02')"
+          as_main "INSERT INTO claims (id, tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, owner_id) VALUES (1, 1, 1, 'open', 'Made-up leak', 5000, '2026-03-01', 'web', 3, NULL)"
+          as_main "SELECT setval('claims_id_seq', 2, false)"
+          as_main "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by, created_at) VALUES ('7d1c0f3a-2b4e-4c5d-8e6f-0a1b2c3d4e5f', 1, 1, 'made-up-quote.pdf', 'application/pdf', 120, 3, '2026-03-01T10:00:00Z')"
+          as_main "INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by, assigned_at) VALUES (1, 1, NULL, 3, 1, '2026-03-02T09:00:00Z'), (1, 1, 3, 4, 1, '2026-03-03T09:00:00Z'), (1, 1, 4, NULL, 1, '2026-03-04T09:00:00Z')"
+          fixed=$(as_main 'SELECT * FROM claim_assignments ORDER BY id' | sha256sum)
+          # A right the API's user must not have, which the migration takes away.
+          as_main 'GRANT DELETE ON claims TO rainy_day_api'
+
+          # 3. The image's migrations, while the old API keeps changing the owner the way plan 29's API does: the change and
+          # its row of history in one statement, naming nobody to the database.
+          stop="$older/stop"
+          (
+            while [ ! -e "$stop" ]; do
+              as_api "WITH current AS (SELECT owner_id FROM claims WHERE id = 1), changed AS (UPDATE claims SET owner_id = CASE WHEN current.owner_id IS NULL THEN 3 WHEN current.owner_id = 3 THEN 4 END FROM current WHERE claims.id = 1 RETURNING claims.tenant_id, claims.id, current.owner_id AS previous, claims.owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, previous, owner_id, 1 FROM changed"
+            done
+          ) &
+          loop=$!
+          sleep 2
+          migrate_with
+          sleep 2
+          touch "$stop"
+          wait "$loop"
+          changes=$(as_main 'SELECT count(*) FROM claim_assignments')
+          echo "The old API changed the owner $((changes - 3)) times around the migration."
+          test "$changes" -gt 5
+
+          # 4. Every change of owner has its row, copied before the lock or written by the trigger after it, and the three
+          # fixed ones come first, as they were.
+          test -z "$(audit_problems "$database")"
+          # Both kinds are there: changes copied from before the lock, by their person, and changes after it, by nobody named.
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE action = 'claim.owner_changed' AND actor_type = 'person'")" -gt 3
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE action = 'claim.owner_changed' AND actor_type = 'unknown'")" -gt 0
+          test "$(as_main "SELECT string_agg(concat_ws(' ', tenant_id, claim_id, actor_type, actor_id, action, old_values ->> 'ownerId', new_values ->> 'ownerId', to_char(occurred_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI')), ',' ORDER BY id) FROM (SELECT * FROM audit_log ORDER BY id LIMIT 3) AS first")" = \
+            '1 1 person 1 claim.owner_changed 3 03-02 09:00,1 1 person 1 claim.owner_changed 3 4 03-03 09:00,1 1 person 1 claim.owner_changed 4 03-04 09:00'
+          test "$(as_main 'SELECT * FROM claim_assignments WHERE id <= 3 ORDER BY id' | sha256sum)" = "$fixed"
+          test "$(as_main "SELECT has_table_privilege('rainy_day_api', 'claims', 'DELETE')")" = f
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE action = 'claim.recorded' AND actor_type = 'system'")" = 1
+          # The boundary is the last row the migration copied under its lock: those are by people or the system, every row
+          # after it by the trigger, here with nobody named. A change that waited for the lock is after it, whatever its moment.
+          boundary=$(as_main 'SELECT last_audit_before FROM audit_log_start')
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE id <= $boundary AND actor_type = 'unknown'")" = 0
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE id > $boundary AND actor_type <> 'unknown'")" = 0
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE id <= $boundary")" = "$(as_main "SELECT count(*) FROM audit_log WHERE action IN ('claim.recorded', 'document.recorded') OR actor_type = 'person'")"
+
+          # 5. Writes as plan 29's API makes them, naming nobody: one row each, by an unknown author, with no request.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          claim=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by) VALUES (1, 1, 'open', 'Made-up hail', 6000, current_date, 'web', 3) RETURNING id")
+          as_api "UPDATE claims SET status = 'approved', decided_on = current_date, decided_by = 4, decision_note = 'Made-up note' WHERE id = $claim"
+          as_api "WITH changed AS (UPDATE claims SET owner_id = 3 WHERE id = $claim RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed"
+          as_api "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('2f4e6a8c-1b3d-4e5f-9a7b-6c5d4e3f2a1b', 1, $claim, 'made-up.pdf', 'application/pdf', 10, 3)"
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || coalesce(actor_id::text, '-') || ' ' || coalesce(request_id::text, '-'), ',' ORDER BY id) FROM audit_log WHERE id > $last")" = \
+            'claim.filed unknown - -,claim.decided unknown - -,claim.owner_changed unknown - -,document.uploaded unknown - -'
+          # 6. The same four, naming a person of the claim's company and a request: one row each, by that person.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          request=5b0e9a1c-7d2f-4a3b-8c4d-9e0f1a2b3c4d
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true), set_config('rainy_day.request_id', '$request', true); $2; COMMIT"; }
+          claim=$(as_api "$(named 3 "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by) VALUES (1, 1, 'open', 'Made-up wind', 7000, current_date, 'web', 3) RETURNING id")" | tail -n 1)
+          as_api "$(named 4 "UPDATE claims SET status = 'rejected', decided_on = current_date, decided_by = 4 WHERE id = $claim")" > /dev/null
+          as_api "$(named 1 "WITH changed AS (UPDATE claims SET owner_id = 4 WHERE id = $claim RETURNING tenant_id, id, owner_id) INSERT INTO claim_assignments (tenant_id, claim_id, previous_owner_id, owner_id, assigned_by) SELECT tenant_id, id, NULL, owner_id, 1 FROM changed")" > /dev/null
+          as_api "$(named 3 "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('3a5c7e9b-2d4f-4a6b-8c0d-1e2f3a4b5c6d', 1, $claim, 'made-up.pdf', 'application/pdf', 10, 3)")" > /dev/null
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || actor_id || ' ' || request_id, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = \
+            "claim.filed person 3 $request,claim.decided person 4 $request,claim.owner_changed person 1 $request,document.uploaded person 3 $request"
+          # A person of another company is refused, and the change with it.
+          if as_api "$(named 2 "UPDATE claims SET owner_id = 3 WHERE id = $claim")" > /dev/null 2>&1; then echo "A person of another company was named." >&2; exit 1; fi
+          test "$(as_main "SELECT owner_id FROM claims WHERE id = $claim")" = 4
+          test -z "$(audit_problems "$database")"
+          # Columns the history does not follow, and an id of the API's own choosing, are refused.
+          api_refuses "UPDATE claims SET amount_cents = 1 WHERE id = $claim" 42501
+          api_refuses "INSERT INTO claims (id, tenant_id, policy_id, status, description, amount_cents, reported_on) VALUES (999, 1, 1, 'open', 'Made-up', 100, current_date)" 42501
+
+          # 7. A stray right on a column is taken away by the next migration; the rights the API needs stay.
+          as_main 'GRANT UPDATE (action) ON audit_log TO rainy_day_api'
+          as_main 'GRANT UPDATE (description) ON claims TO rainy_day_api'
+          migrate_with
+          test "$(as_main "SELECT has_any_column_privilege('rainy_day_api', 'audit_log', 'UPDATE')")" = f
+          test "$(as_main "SELECT has_column_privilege('rainy_day_api', 'claims', 'description', 'UPDATE')")" = f
+          test "$(as_main "SELECT bool_and(has_column_privilege('rainy_day_api', 'claims', name, 'UPDATE')) FROM unnest(ARRAY['status', 'decision_note', 'decided_on', 'decided_by', 'owner_id']) AS name")" = t
+          # A right that comes through a role the API's user belongs to counts as its own: the migration stops on it.
+          as_main 'CREATE ROLE made_up_writers NOLOGIN'
+          as_main 'GRANT DELETE ON claims TO made_up_writers'
+          as_main 'GRANT made_up_writers TO rainy_day_api'
+          if migrate_with; then echo "A delete through a role was let through." >&2; exit 1; fi
+          as_main 'REVOKE made_up_writers FROM rainy_day_api'
+          as_main 'DROP OWNED BY made_up_writers'
+          as_main 'DROP ROLE made_up_writers'
+          # Once its migration ran, a missing trigger of the history stops the migration too.
+          as_main 'DROP TRIGGER audit_documents_insert ON documents'
+          if migrate_with; then echo "A missing trigger was let through." >&2; exit 1; fi
+          as_main 'CREATE TRIGGER "audit_documents_insert" AFTER INSERT ON "documents" FOR EACH ROW EXECUTE FUNCTION public.audit_document_insert()'
+          migrate_with
+
+          # 8.A database that ran a migration this image does not know is refused before anything is touched.
+          as_main "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('made-up', (SELECT max(created_at) + 1 FROM drizzle.__drizzle_migrations))"
+          as_main 'GRANT DELETE ON policies TO rainy_day_api'
+          if migrate_with; then echo "A newer database was migrated." >&2; exit 1; fi
+          test "$(as_main "SELECT has_table_privilege('rainy_day_api', 'policies', 'DELETE')")" = t
+          as_main "DELETE FROM drizzle.__drizzle_migrations WHERE hash = 'made-up'"
+          as_main 'REVOKE DELETE ON policies FROM rainy_day_api'
+
+          # 9. The document from before the history has exactly one row; without it, the rules name it.
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || claim_id || ' ' || new_values::text, ',') FROM audit_log WHERE entity_id = '7d1c0f3a-2b4e-4c5d-8e6f-0a1b2c3d4e5f'")" = \
+            'document.recorded system 1 {"fileName": "made-up-quote.pdf", "sizeBytes": 120, "contentType": "application/pdf", "uploadedById": 3}'
+          test "$(audit_problems_after "DELETE FROM audit_log WHERE entity_id = '7d1c0f3a-2b4e-4c5d-8e6f-0a1b2c3d4e5f'" "$database")" = 'document without exactly one row: 1'
+          test -z "$(audit_problems "$database")"
+
+          # 10. Gone again.
+          rm -rf "$older"
+          query 'DROP DATABASE rainy_day_audit_upgrade'
       - name: The migration moves the claim numbers past the claims that are there
         run: |
           # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
           as_main() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -qtAc "$1"; }
-          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -qtAc "$1"; }
           highest=$(as_main 'SELECT max(id) FROM claims')
           before=$(as_main 'SELECT * FROM claims ORDER BY id' | sha256sum)
           as_main "SELECT setval('claims_id_seq', 1, false)"
           statement=$(grep '^SELECT setval' apps/api/migrations/0004_claim_numbers.sql)
           test "$(printf '%s\n' "$statement" | wc -l)" -eq 1
           as_main "$statement"
-          # Filed as the API files it, by its own user.
-          id=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the claim numbers', 100, current_date FROM policies ORDER BY id LIMIT 1 RETURNING id")
+          # Filed in a transaction that is undone, so neither the claim nor its history stays for the next steps.
+          id=$(as_main "BEGIN; INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the claim numbers', 100, current_date FROM policies ORDER BY id LIMIT 1 RETURNING id; ROLLBACK")
           test "$id" -gt "$highest"
-          test "$(as_main "SELECT * FROM claims WHERE id <> $id ORDER BY id" | sha256sum)" = "$before"
-          # The next steps compare the claims with the seed.
-          as_main "DELETE FROM claims WHERE id = $id"
+          test "$(as_main 'SELECT * FROM claims ORDER BY id' | sha256sum)" = "$before"
       - name: Each made-up person sees only the data of its own organisation
         run: |
           # The lookup and the overview of the built API, against the database the seed filled above.
@@ -478,7 +763,8 @@ jobs:
           const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
           const query = (sql, values) => pool.query(sql, values);
           const choice = chooseFileStore(process.env);
-          const parts = { find: createOrganisationLookup(query), claims: createClaimStore(query, createTransaction(pool)), documents: createDocumentStore(query), files: fileStoreFor(choice), gate: createUploadGate() };
+          const transaction = createTransaction(pool);
+          const parts = { find: createOrganisationLookup(query), claims: createClaimStore(query, transaction), documents: createDocumentStore(query, transaction), files: fileStoreFor(choice), gate: createUploadGate() };
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
           const failures = [];
@@ -525,9 +811,12 @@ jobs:
             process.exit(1);
           }
           EOF
-          # A new seed removes the rows of the documents first.
-          docker exec api node dist/seed.js
-          test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM documents')" = 0
+          # A new seed removes the rows of the documents first, and their history.
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          seed
+          test "$(query 'SELECT count(*) FROM documents')" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE entity_type = 'document'")" = 0
       - name: Approve and reject claims, where of two decisions at once only one wins, then fill the database again
         run: |
           # The decision functions of the built API, as the API's own user, against the database the seed filled.
@@ -613,8 +902,17 @@ jobs:
             const held = await pool.connect();
             try {
               await held.query("BEGIN");
-              const heldStore = createClaimStore((sql, values) => held.query(sql, values), createTransaction(pool));
-              const changed = await heldStore.assign(riley.tenantId, target.id, { ownerId: newOwner.id, currentOwnerId: before.body.ownerId }, riley.email, rolesWith("claims.own"));
+              // Its writes run on the connection held open, inside the transaction already begun there.
+              const onHeld = (sql, values) => held.query(sql, values);
+              const heldStore = createClaimStore(onHeld, (work) => work(onHeld));
+              const changed = await heldStore.assign(
+                riley.tenantId,
+                target.id,
+                { ownerId: newOwner.id, currentOwnerId: before.body.ownerId },
+                riley.email,
+                rolesWith("claims.own"),
+                { kind: "person", personId: riley.id },
+              );
               ensure(changed?.ownerId === newOwner.id, "the owner change is made, not yet kept");
               const deciding = answerDecision(riley.email, own, String(target.id), "approved", {}, parts);
               let waiting = false;
@@ -663,7 +961,7 @@ jobs:
           const find = createOrganisationLookup(query);
           const store = createClaimStore(query, createTransaction(pool));
           const parts = { find, store };
-          const documentParts = { find, claims: store, documents: createDocumentStore(query), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query, createTransaction(pool)), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const loadOverview = createOrganisationOverview(query);
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
@@ -741,7 +1039,7 @@ jobs:
             const byCasey = await answerFiling(person.casey.email, own(person.casey), newClaim(person.casey), parts);
             ensure(refused(await answerDecision(person.casey.email, own(person.casey), String(byCasey.body.id), "rejected", {}, parts), "own_claim"), "casey cannot reject casey's claim");
             const today = new Date().toISOString().slice(0, 10);
-            const straight = await store.decide(person.riley.tenantId, byRiley.body.id, { status: "approved", note: null }, person.riley.email, today);
+            const straight = await store.decide(person.riley.tenantId, byRiley.body.id, { status: "approved", note: null }, person.riley.email, today, { kind: "person", personId: person.riley.id });
             const row = await statusOf(byRiley.body.id);
             ensure(straight === undefined && row.status === "open" && row.decided_by === null, "the statement itself refuses riley's own claim");
             const byOther = await answerDecision(person.casey.email, own(person.casey), String(byRiley.body.id), "approved", {}, parts);
@@ -780,8 +1078,10 @@ jobs:
           }
           EOF
           # A new seed removes the decisions with the claims, before the people they name.
-          docker exec api node dist/seed.js
-          test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM claims WHERE decided_by IS NOT NULL')" = 0
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          seed
+          test "$(query 'SELECT count(*) FROM claims WHERE decided_by IS NOT NULL')" = 0
       - name: Take and assign claims, where of two changes at once only one wins, then fill the database again
         run: |
           # The owner functions of the built API, as the API's own user, against the database the seed filled.
@@ -889,8 +1189,9 @@ jobs:
             ensure(notFound(await answerAssignment(riley.email, "2", String(first), { ownerId: taylor.id, currentOwnerId: null }, parts)), "riley cannot assign a claim of the first company under the second");
 
             // 10. The statements themselves refuse.
-            ensure((await store.assign(1, first, { ownerId: quinn.id, currentOwnerId: null }, jordan.email, ["handler", "adjuster"])) === undefined, "the statement refuses an admin as owner");
-            ensure((await store.take(1, first, taylor.email, ["handler", "adjuster"])) === undefined, "the statement refuses a taker of another company");
+            const by = (item) => ({ kind: "person", personId: item.id });
+            ensure((await store.assign(1, first, { ownerId: quinn.id, currentOwnerId: null }, jordan.email, ["handler", "adjuster"], by(jordan))) === undefined, "the statement refuses an admin as owner");
+            ensure((await store.take(1, first, taylor.email, ["handler", "adjuster"], by(taylor))) === undefined, "the statement refuses a taker of another company");
             ensure((await snapshot()) === before, "nothing was changed by refused requests");
 
             // 11. The filters.
@@ -926,15 +1227,298 @@ jobs:
           }
           EOF
           # 12. A new seed leaves nothing of the above.
-          docker exec api node dist/seed.js
           # shellcheck source=/dev/null
           . "$RUNNER_TEMP/seeded-rows.sh"
+          seed
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+      - name: Every change writes exactly one audit row in its own transaction, then fill the database again
+        run: |
+          # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
+          # only reads the history and makes the made-up failures.
+          docker exec -i --env MAIN_DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { existsSync } from "node:fs";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerAssignment, answerTaking } from "/app/dist/assignments.js";
+          import { answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig, readMainDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerUpload, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const main = new pg.Pool(poolSettings(readMainDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const asMain = async (sql, values) => (await main.query(sql, values)).rows;
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const parts = { find, store };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const codeOf = (answer) => answer.body?.error?.code;
+          // 1. Each call in a request of its own, with a new made-up id.
+          const inRequest = async (work) => {
+            const id = randomUUID();
+            return { id, answer: await duringRequest(id, work) };
+          };
+          const lastId = async () => Number((await asMain("SELECT coalesce(max(id), 0) AS id FROM audit_log"))[0].id);
+          const rowsAfter = async (id) => asMain("SELECT * FROM audit_log WHERE id > $1 ORDER BY id", [id]);
+          const count = async (sql, values) => Number((await asMain(sql, values))[0].n);
+          const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, riley } = person;
+            const policies = makePolicies(tenants[0], size).policies;
+            const today = new Date().toISOString().slice(0, 10);
+            let policyAt = 30;
+            const freshClaim = async (by = avery) => {
+              const policy = policies[policyAt++];
+              const { answer } = await inRequest(() => answerFiling(by.email, "1", { policyNumber: policy.policyNumber, description: `Made-up claim number ${policyAt}`, amountCents: 3_100 }, parts));
+              return answer.body.id;
+            };
+
+            // 2. Avery files a claim: one row with exactly the values filed, by Avery, in that request.
+            let before = await lastId();
+            const policy = policies[20];
+            const description = "Made-up water through the made-up attic";
+            const filing = await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policy.policyNumber, description, amountCents: 12_300 }, parts));
+            const claim = filing.answer.body.id;
+            let rows = await rowsAfter(before);
+            ensure(filing.answer.status === 201 && rows.length === 1, "a filing writes exactly one row");
+            const [filed] = rows;
+            ensure(
+              filed?.tenant_id === 1 && filed.actor_type === "person" && filed.actor_id === avery.id && filed.action === "claim.filed" && filed.entity_type === "claim",
+              "the filing names the organisation, Avery and the action",
+            );
+            ensure(filed?.entity_id === String(claim) && filed.claim_id === claim && filed.old_values === null && filed.request_id === filing.id, "the filing names the claim and the request");
+            const filedValues = { policyId: policy.id, status: "open", description, amountCents: 12_300, reportedOn: today, channel: "web", filedById: avery.id };
+            ensure(isDeepStrictEqual(filed?.new_values, filedValues), "the filing keeps exactly the values filed");
+
+            // 3. Morgan approves it with a note: one row with the decision before and after.
+            before = await lastId();
+            const note = "Made-up roofer's quote checks out.";
+            const decision = await inRequest(() => answerDecision(morgan.email, "1", String(claim), "approved", { note }, parts));
+            rows = await rowsAfter(before);
+            ensure(decision.answer.status === 200 && rows.length === 1 && rows[0].action === "claim.decided", "a decision writes exactly one row");
+            ensure(rows[0]?.actor_id === morgan.id && rows[0].request_id === decision.id && rows[0].claim_id === claim, "the decision names Morgan and the request");
+            ensure(isDeepStrictEqual(rows[0]?.old_values, { status: "open", decisionNote: null, decidedOn: null, decidedById: null }), "the decision keeps the values before");
+            ensure(isDeepStrictEqual(rows[0]?.new_values, { status: "approved", decisionNote: note, decidedOn: today, decidedById: morgan.id }), "the decision keeps the values after");
+
+            // 4. Avery uploads a made-up PDF to it: one row, at the moment of the document.
+            before = await lastId();
+            const upload = await inRequest(() => answerUpload(avery.email, "1", String(claim), async () => ({ name: "made-up-quote.pdf", bytes: pdf }), documentParts));
+            rows = await rowsAfter(before);
+            ensure(upload.answer.status === 201 && rows.length === 1 && rows[0].action === "document.uploaded", "an upload writes exactly one row");
+            ensure(rows[0]?.entity_type === "document" && rows[0].entity_id === upload.answer.body.id && rows[0].claim_id === claim && rows[0].request_id === upload.id, "the upload names the document, its claim and the request");
+            ensure(isDeepStrictEqual(rows[0]?.new_values, { fileName: "made-up-quote.pdf", contentType: "application/pdf", sizeBytes: pdf.length, uploadedById: avery.id }), "the upload keeps exactly its four values");
+            const [same] = await asMain("SELECT audit_log.occurred_at = documents.created_at AS same FROM audit_log JOIN documents ON documents.id::text = audit_log.entity_id WHERE audit_log.id = $1", [rows[0]?.id]);
+            ensure(same?.same === true, "the upload's row has the moment of the document");
+
+            // 5. Avery takes a fresh claim, Morgan cannot take it then, Jordan gives it to Morgan, then to nobody.
+            const owned = await freshClaim();
+            before = await lastId();
+            const take = await inRequest(() => answerTaking(avery.email, "1", String(owned), {}, parts));
+            const late = await inRequest(() => answerTaking(morgan.email, "1", String(owned), {}, parts));
+            ensure(take.answer.status === 200 && late.answer.status === 409, "avery takes the claim, morgan is too late");
+            const moved = await inRequest(() => answerAssignment(jordan.email, "1", String(owned), { ownerId: morgan.id, currentOwnerId: avery.id }, parts));
+            const freed = await inRequest(() => answerAssignment(jordan.email, "1", String(owned), { ownerId: null, currentOwnerId: morgan.id }, parts));
+            ensure(moved.answer.status === 200 && freed.answer.status === 200, "jordan reassigns and unassigns the claim");
+            rows = await rowsAfter(before);
+            const changes = rows.map((row) => [row.action, row.old_values.ownerId, row.new_values.ownerId, row.actor_id, row.request_id]);
+            ensure(
+              isDeepStrictEqual(changes, [
+                ["claim.owner_changed", null, avery.id, avery.id, take.id],
+                ["claim.owner_changed", avery.id, morgan.id, jordan.id, moved.id],
+                ["claim.owner_changed", morgan.id, null, jordan.id, freed.id],
+              ]),
+              "each change of owner writes one row with the owner before and after, by who made it",
+            );
+            const moments = await asMain(
+              "SELECT count(*) AS n FROM audit_log JOIN claim_assignments AS changes ON changes.claim_id = audit_log.claim_id AND changes.assigned_at = audit_log.occurred_at AND changes.owner_id IS NOT DISTINCT FROM (audit_log.new_values ->> 'ownerId')::int WHERE audit_log.id > $1",
+              [before],
+            );
+            ensure(Number(moments[0].n) === 3 && (await count("SELECT count(*) AS n FROM claim_assignments WHERE claim_id = $1", [owned])) === 3, "each change of owner has its record at the same moment");
+
+            // 6. Refused attempts change nothing, so they write nothing.
+            const mine = await freshClaim(morgan);
+            const undecided = await freshClaim();
+            let total = await lastId();
+            const refusals = [
+              [await answerDecision(morgan.email, "1", String(claim), "rejected", {}, parts), 409, "already_decided"],
+              [await answerDecision(avery.email, "1", String(undecided), "approved", {}, parts), 403, "not_permitted"],
+              [await answerFiling(riley.email, "1", { policyNumber: policies[40].policyNumber, description: "Made-up", amountCents: 100 }, parts), 404, "not_found"],
+              [await answerFiling(avery.email, "1", { policyNumber: "RD-99999999", description: "Made-up", amountCents: 100 }, parts), 422, "unknown_policy"],
+              [await answerDecision(morgan.email, "1", String(mine), "approved", {}, parts), 403, "own_claim"],
+            ];
+            for (const [answer, status, code] of refusals) ensure(answer.status === status && codeOf(answer) === code, `refused with ${code}`);
+            ensure((await lastId()) === total, "refused attempts write no row");
+
+            // 7. Two decisions at once on each of three fresh claims, and two takes at once on each of three more.
+            for (let round = 0; round < 3; round += 1) {
+              const id = await freshClaim();
+              before = await lastId();
+              const deciders = [morgan, jordan];
+              const answers = await Promise.all(deciders.map((item, index) => answerDecision(item.email, "1", String(id), index === 0 ? "approved" : "rejected", {}, parts)));
+              const winner = deciders[answers.findIndex((answer) => answer.status === 200)];
+              rows = await rowsAfter(before);
+              ensure(answers.map((answer) => answer.status).sort().join() === "200,409", `of two decisions at once on claim ${id}, one wins`);
+              ensure(rows.length === 1 && rows[0].action === "claim.decided" && rows[0].actor_id === winner?.id, `the decision of claim ${id} writes one row, by the winner`);
+            }
+            for (let round = 0; round < 3; round += 1) {
+              const id = await freshClaim();
+              before = await lastId();
+              const takers = [avery, morgan];
+              const answers = await Promise.all(takers.map((item) => answerTaking(item.email, "1", String(id), {}, parts)));
+              const winner = takers[answers.findIndex((answer) => answer.status === 200)];
+              rows = await rowsAfter(before);
+              ensure(answers.map((answer) => answer.status).sort().join() === "200,409", `of two takes at once on claim ${id}, one wins`);
+              ensure(rows.length === 1 && rows[0].action === "claim.owner_changed" && rows[0].actor_id === winner?.id, `the take of claim ${id} writes one row, by the winner`);
+            }
+
+            // 8. Riley files in the second organisation.
+            before = await lastId();
+            const policyOfRiley = makePolicies(tenants[1], size).policies[5];
+            const byRiley = await inRequest(() => answerFiling(riley.email, "2", { policyNumber: policyOfRiley.policyNumber, description: "Made-up flood", amountCents: 900 }, parts));
+            rows = await rowsAfter(before);
+            ensure(byRiley.answer.status === 201 && rows.length === 1 && rows[0].tenant_id === 2 && rows[0].actor_id === riley.id, "riley's filing is in the second organisation, by riley");
+
+            // 9. Outside a request: no request id, still the person.
+            before = await lastId();
+            const outside = await answerFiling(avery.email, "1", { policyNumber: policies[50].policyNumber, description: "Made-up claim outside a request", amountCents: 700 }, parts);
+            rows = await rowsAfter(before);
+            ensure(outside.status === 201 && rows.length === 1 && rows[0].request_id === null && rows[0].actor_id === avery.id, "a filing outside a request has no request id");
+
+            // 10. A row the history refuses undoes its change: no claim, no document, no row, and no file.
+            await asMain("ALTER TABLE audit_log ADD CONSTRAINT made_up_refuse_filing CHECK (action <> 'claim.filed') NOT VALID");
+            try {
+              const claims = await count("SELECT count(*) AS n FROM claims");
+              total = await lastId();
+              const refused = await answerFiling(avery.email, "1", { policyNumber: policies[60].policyNumber, description: "Made-up refused filing", amountCents: 800 }, parts).then(() => false, () => true);
+              ensure(refused && (await count("SELECT count(*) AS n FROM claims")) === claims && (await lastId()) === total, "a refused row of a filing leaves no claim and no row");
+            } finally {
+              await asMain("ALTER TABLE audit_log DROP CONSTRAINT made_up_refuse_filing");
+            }
+            await asMain("ALTER TABLE audit_log ADD CONSTRAINT made_up_refuse_upload CHECK (action <> 'document.uploaded') NOT VALID");
+            try {
+              const documents = await count("SELECT count(*) AS n FROM documents");
+              total = await lastId();
+              const id = randomUUID();
+              const read = async () => ({ name: "made-up-refused.pdf", bytes: pdf });
+              const refused = await answerUpload(avery.email, "1", String(claim), read, documentParts, () => id).then(() => false, () => true);
+              const kept = existsSync(`/app/.documents/organisations/1/claims/${claim}/documents/${id}`);
+              ensure(refused && (await count("SELECT count(*) AS n FROM documents")) === documents && (await lastId()) === total && !kept, "a refused row of an upload leaves no document, no row and no file");
+            } finally {
+              await asMain("ALTER TABLE audit_log DROP CONSTRAINT made_up_refuse_upload");
+            }
+
+            // 11. The API's user cannot write history of its own.
+            const refusedCode = async (sql) => query(sql).then(() => "taken", (error) => error.code);
+            const invented = [
+              "INSERT INTO audit_log (tenant_id, actor_type, action, entity_type, entity_id, new_values) VALUES (1, 'system', 'claim.recorded', 'claim', '1', '{}')",
+              "SELECT public.audit_write(1, 'claim.recorded', 'claim', '1', 1, NULL, '{}')",
+              "INSERT INTO audit_log (id, tenant_id, actor_type, action, entity_type, entity_id, new_values) OVERRIDING SYSTEM VALUE VALUES (999999, 1, 'system', 'claim.recorded', 'claim', '1', '{}')",
+            ];
+            for (const sql of invented) ensure((await refusedCode(sql)) === "42501", `the API's user is refused: ${sql.slice(0, 40)}`);
+
+            // 12. A connection the pool lends again forgets the person: a write of the old API on it names nobody.
+            const single = new pg.Pool({ ...poolSettings(readDatabaseConfig(process.env)), max: 1 });
+            try {
+              const singleQuery = (sql, values) => single.query(sql, values);
+              const singleParts = { find, store: createClaimStore(singleQuery, createTransaction(single)) };
+              const named = await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[70].policyNumber, description: "Made-up named filing", amountCents: 600 }, singleParts));
+              ensure(named.answer.status === 201, "avery files on the single connection");
+              before = await lastId();
+              await single.query("INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel) SELECT tenant_id, id, 'open', 'Made-up claim of the old API', 500, current_date, 'web' FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1");
+              rows = await rowsAfter(before);
+              ensure(rows.length === 1 && rows[0].actor_type === "unknown" && rows[0].actor_id === null && rows[0].request_id === null, "the next write on that connection names nobody");
+            } finally {
+              await single.end();
+            }
+          } finally {
+            await pool.end();
+            await main.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test -z "$(audit_problems)"
+
+          # 13. Each kind of damage, made as the main user and undone at once, is named by the rules.
+          broken() {
+            local found
+            found=$(audit_problems_after "$1")
+            if ! printf '%s\n' "$found" | grep -q "^$2: "; then
+              echo "The rules missed: $2, after: $1" >&2
+              printf '%s\n' "$found" >&2
+              exit 1
+            fi
+            test -z "$(audit_problems)"
+          }
+          after_start="id > (SELECT last_audit_before FROM audit_log_start)"
+          for pair in 'claim.filed|claim without its filing' 'claim.decided|claim whose decision differs from its history' \
+            'document.uploaded|document without exactly one row' 'claim.owner_changed|change of owner without exactly one row'; do
+            action=${pair%%|*}
+            rule=${pair#*|}
+            ids=$(query "SELECT id FROM audit_log WHERE action = '$action' AND $after_start ORDER BY id")
+            total=$(printf '%s\n' "$ids" | wc -l)
+            # The first, one in the middle and the last, which is the only one where there is one.
+            for line in 1 $(((total + 1) / 2)) "$total"; do
+              broken "DELETE FROM audit_log WHERE id = $(printf '%s\n' "$ids" | sed -n "${line}p")" "$rule"
+            done
+          done
+          older=$(query "SELECT min(id) FROM claims WHERE status = 'open' AND id <= (SELECT last_claim_before FROM audit_log_start)")
+          broken "ALTER TABLE claims DISABLE TRIGGER audit_claims_update; UPDATE claims SET status = 'approved', decided_on = reported_on WHERE id = $older; ALTER TABLE claims ENABLE TRIGGER audit_claims_update" \
+            'claim whose decision differs from its history'
+          filing=$(query "SELECT min(id) FROM audit_log WHERE action = 'claim.filed' AND tenant_id = 1 AND $after_start")
+          broken "UPDATE audit_log SET tenant_id = 2 WHERE id = $filing" 'row of a claim of another organisation'
+          broken "UPDATE audit_log SET actor_id = 2 WHERE id = $filing" 'row by a person of another organisation'
+          change=$(query "SELECT min(id) FROM audit_log WHERE action = 'claim.owner_changed' AND actor_id = 1 AND $after_start")
+          broken "UPDATE audit_log SET old_values = jsonb_build_object('ownerId', CASE WHEN old_values ->> 'ownerId' = '5' THEN 3 ELSE 5 END) WHERE id = $change" \
+            'change of owner without exactly one row'
+          broken "UPDATE audit_log SET actor_id = 5 WHERE id = $change" 'change of owner without exactly one row'
+          broken "UPDATE audit_log SET new_values = new_values || '{\"madeUp\": 1}' WHERE id = $filing" 'row with a key outside its action'
+
+          # 14. A seed that fails at its very end changes nothing: not the rows, not the history, not the numbers.
+          numbers() { query 'SELECT last_value, is_called FROM claims_id_seq'; query 'SELECT last_value, is_called FROM claim_assignments_id_seq'; }
+          numbers_before=$(numbers)
+          rows_before=$(rows)
+          start_before=$(query 'SELECT started_at FROM audit_log_start')
+          query "CREATE FUNCTION made_up_refuse() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'made-up failure at the end'; END; \$\$"
+          query 'CREATE CONSTRAINT TRIGGER made_up_refuse AFTER INSERT OR UPDATE ON audit_log_start DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION made_up_refuse()'
+          if seed; then echo "The seed went through." >&2; exit 1; fi
+          test "$(numbers)" = "$numbers_before"
+          test "$(rows)" = "$rows_before"
+          test "$(query 'SELECT started_at FROM audit_log_start')" = "$start_before"
+          query 'DROP TRIGGER made_up_refuse ON audit_log_start'
+          query 'DROP FUNCTION made_up_refuse()'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claims_insert O,audit_claims_update O,audit_documents_insert O'
+
+          # 15. A new seed leaves nothing of the above.
+          seed
           test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
       - name: The user of the API cannot change tables
         run: |
-          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }
+          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -c "$1"; }
           as_api 'SELECT count(*) FROM claims'
-          for change in 'CREATE TABLE made_up (id integer)' 'DROP TABLE claims' 'ALTER TABLE claims ADD made_up integer'; do
+          as_api 'SELECT count(*) FROM audit_log'
+          for change in 'CREATE TABLE made_up (id integer)' 'DROP TABLE claims' 'ALTER TABLE claims ADD made_up integer' \
+            'UPDATE audit_log SET action = action' 'DELETE FROM audit_log' 'TRUNCATE audit_log' \
+            "INSERT INTO audit_log (tenant_id, actor_type, action, entity_type, entity_id, new_values) VALUES (1, 'system', 'claim.recorded', 'claim', '1', '{}')" \
+            "SELECT setval('audit_log_id_seq', 1)" "SELECT setval('claims_id_seq', 1)" 'DELETE FROM claims' 'UPDATE claims SET amount_cents = 1' 'UPDATE claims SET id = id' \
+            "INSERT INTO people (id, tenant_id, email, name) VALUES (99, 1, 'made-up@example.com', 'Made-up Person')" 'ALTER TABLE claims DISABLE TRIGGER audit_claims_insert'; do
             if as_api "$change"; then echo "It could: $change" >&2; exit 1; fi
           done
       - name: Make the database of a preview new, then drop it

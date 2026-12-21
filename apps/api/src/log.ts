@@ -9,6 +9,11 @@ export function duringRequest<T>(requestId: string, work: () => T): T {
   return currentRequest.run(requestId, work);
 }
 
+/** The id of the request this runs in, or nothing outside one. */
+export function currentRequestId(): string | undefined {
+  return currentRequest.getStore();
+}
+
 /** For work that only started in a request and no longer belongs to it, such as a connection that others use now. */
 export function outsideRequest<T>(work: () => T): T {
   return currentRequest.exit(work);

@@ -52,7 +52,7 @@ export async function answerTaking(email: string, organisationId: unknown, claim
   if (id === undefined) return apiError("not_found");
   const read = readTakeBody(body);
   if (!read.ok) return read.answer;
-  const taken = await store.take(checked.id, id, email, rolesWith("claims.own"));
+  const taken = await store.take(checked.id, id, email, rolesWith("claims.own"), { kind: "person", personId: checked.personId });
   if (taken !== undefined) return { status: 200, body: taken };
   // Nothing changed: tell a claim that is not there from one someone owns already.
   const claim = await store.find(checked.id, id);
@@ -76,7 +76,7 @@ export async function answerAssignment(email: string, organisationId: unknown, c
   if (!read.ok) return read.answer;
   const { assignment } = read;
   const roles = rolesWith("claims.own");
-  const assigned = await store.assign(checked.id, id, assignment, email, roles);
+  const assigned = await store.assign(checked.id, id, assignment, email, roles, { kind: "person", personId: checked.personId });
   if (assigned !== undefined) return { status: 200, body: assigned };
   const claim = await store.find(checked.id, id);
   if (claim === undefined) return apiError("not_found");

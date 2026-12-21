@@ -128,7 +128,7 @@ test("a preview is made in order: image, no container, database, one container, 
   ]);
 });
 
-test("a preview starts only its own image, and fills its database as the user of the API", async () => {
+test("a preview starts only its own image, and fills its database as the main user, with the migrate role", async () => {
   const { io, asked } = fakeAccount();
   await makePreview(io, 25);
   const image = `${SETTINGS.imageStore}:pr-25-${COMMIT.slice(0, 12)}`;
@@ -136,7 +136,7 @@ test("a preview starts only its own image, and fills its database as the user of
     assert.equal(JSON.parse(options.env.PREVIEW_INPUT).image, image);
   }
   const roles = asked.filter(({ args }) => args[1] === "run-task").map(({ args }) => JSON.parse(args[args.indexOf("--overrides") + 1]).taskRoleArn);
-  assert.deepEqual(roles, ["migrate-role", "migrate-role", undefined]);
+  assert.deepEqual(roles, ["migrate-role", "migrate-role", "migrate-role"]);
 });
 
 test("the API does not start when its database could not be made", async () => {

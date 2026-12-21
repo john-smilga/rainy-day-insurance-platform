@@ -1,5 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { escapeIdentifier, escapeLiteral } from "pg";
+import { z } from "zod";
 import type { DatabaseConfig } from "./database-config.js";
 import type { Query } from "./fill-database.js";
 
@@ -11,19 +12,230 @@ export function passwordVerifier(password: string, salt: Buffer = randomBytes(16
   return `SCRAM-SHA-256$${rounds}:${salt.toString("base64")}$${storedKey}:${key("Server Key").toString("base64")}`;
 }
 
+/** A refusal whose text is safe to log: it names a rule, never a value. */
+export class MigrationRefused extends Error {}
+
+type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly string[] };
+
 /**
- * Makes the user of the API when it is missing, and lets it read and write rows of every table there is now. It may also
- * take the next number of every identity column and move it, which the seed does after giving its own ids. Naming no
- * sequence, this works on a database migrated only up to an older migration too. It cannot change tables or read which
- * migrations ran.
+ * What the API's user may write, column by column: exactly what the statements of the API name, and what the triggers
+ * of the history record. Ids come from their identity columns, and times from their defaults.
+ */
+export const API_WRITES: readonly Write[] = [
+  { privilege: "INSERT", table: "claims", columns: ["tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel", "filed_by"] },
+  { privilege: "UPDATE", table: "claims", columns: ["status", "decision_note", "decided_on", "decided_by", "owner_id"] },
+  { privilege: "INSERT", table: "documents", columns: ["id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by"] },
+  { privilege: "INSERT", table: "claim_assignments", columns: ["tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by"] },
+];
+
+/** The sequences of the identity columns the API's user fills: enough to number a new row, not to move the numbers. */
+export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq"] as const;
+
+const AUDIT_FUNCTIONS = [
+  "public.audit_write(integer, text, text, text, integer, jsonb, jsonb)",
+  "public.audit_claim_insert()",
+  "public.audit_claim_update()",
+  "public.audit_document_insert()",
+] as const;
+
+const AUDIT_TRIGGERS = [
+  ["claims", "audit_claims_insert"],
+  ["claims", "audit_claims_update"],
+  ["documents", "audit_documents_insert"],
+] as const;
+
+const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
+
+const columnRow = z.object({ table: z.string(), column: z.string() });
+const sequenceRow = z.object({ name: z.string() });
+
+/** The writes and sequences of the lists that exist in this database. An older database lacks some of them. */
+async function existingGrants(query: Query): Promise<{ writes: Write[]; sequences: string[] }> {
+  const tables = [...new Set(API_WRITES.map((write) => write.table))];
+  const { rows } = await query(
+    `SELECT table_name AS "table", column_name AS "column" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+    [tables],
+  );
+  const present = new Set(rows.map((row) => columnRow.parse(row)).map(({ table, column }) => `${table}.${column}`));
+  const writes = API_WRITES.map((write) => ({ ...write, columns: write.columns.filter((column) => present.has(`${write.table}.${column}`)) })).filter(
+    (write) => write.columns.length > 0,
+  );
+  const { rows: found } = await query("SELECT name FROM unnest($1::text[]) AS name WHERE to_regclass('public.' || name) IS NOT NULL", [[...API_SEQUENCES]]);
+  return { writes, sequences: found.map((row) => sequenceRow.parse(row).name) };
+}
+
+/**
+ * Makes the user of the API when it is missing, and sets what it may do, all in one transaction, so it never holds more
+ * for a moment: it reads every table, files and changes claims, adds documents and owner changes, may only read the
+ * history, and never deletes. Everything else is taken away first, also a stray grant on a single column. Only tables,
+ * columns and sequences that exist are named, so this works on a database migrated up to an older migration too.
+ * It cannot change tables or read which migrations ran.
  */
 export async function prepareApiUser(query: Query, user: string, readPassword: () => Promise<string>): Promise<void> {
   const name = escapeIdentifier(user);
-  const { rows } = await query("SELECT 1 FROM pg_roles WHERE rolname = $1", [user]);
-  // PostgreSQL takes no parameters here.
-  if (rows.length === 0) await query(`CREATE ROLE ${name} LOGIN PASSWORD ${escapeLiteral(passwordVerifier(await readPassword()))}`);
-  await query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${name}`);
-  await query(`GRANT USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA public TO ${name}`);
+  await query("BEGIN");
+  try {
+    const { rows } = await query("SELECT 1 FROM pg_roles WHERE rolname = $1", [user]);
+    // PostgreSQL takes no parameters here.
+    if (rows.length === 0) await query(`CREATE ROLE ${name} LOGIN PASSWORD ${escapeLiteral(passwordVerifier(await readPassword()))}`);
+    // Taking a privilege from a table takes it from each of its columns too.
+    await query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${name}`);
+    await query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${name}`);
+    await query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${name}`);
+    const { writes, sequences } = await existingGrants(query);
+    for (const { privilege, table, columns } of writes) {
+      await query(`GRANT ${privilege} (${columns.map((column) => escapeIdentifier(column)).join(", ")}) ON ${escapeIdentifier(table)} TO ${name}`);
+    }
+    for (const sequence of sequences) await query(`GRANT USAGE ON SEQUENCE ${escapeIdentifier(sequence)} TO ${name}`);
+    await query("COMMIT");
+  } catch (error) {
+    await query("ROLLBACK");
+    throw error;
+  }
+}
+
+const auditAnswers = z.object({
+  readsLog: z.boolean(),
+  writesLog: z.boolean(),
+  changesLog: z.boolean(),
+  usesLogSequence: z.boolean(),
+  deletes: z.boolean(),
+  tableGrants: z.array(z.string()),
+  sequenceGrants: z.array(z.string()),
+  columnGrants: z.array(z.string()),
+  callsFunction: z.boolean(),
+  functionsSafe: z.boolean(),
+  triggersOn: z.boolean(),
+});
+
+/** Every table of the application, with its oid and name. */
+const TABLES = `
+  SELECT pg_class.oid, pg_class.relname FROM pg_class JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+  WHERE pg_namespace.nspname = 'public' AND pg_class.relkind IN ('r', 'p')
+`;
+
+// Every question goes through has_*_privilege for the API's user, so a right that comes from a role it belongs to, or
+// from PUBLIC, counts as its own.
+const AUDIT_SETUP = `
+  SELECT
+    has_table_privilege($1, 'public.audit_log', 'SELECT') AND has_table_privilege($1, 'public.audit_log_start', 'SELECT') AS "readsLog",
+    has_any_column_privilege($1, 'public.audit_log', 'INSERT') OR has_any_column_privilege($1, 'public.audit_log', 'UPDATE')
+      OR has_any_column_privilege($1, 'public.audit_log', 'REFERENCES') OR has_any_column_privilege($1, 'public.audit_log_start', 'INSERT')
+      OR has_any_column_privilege($1, 'public.audit_log_start', 'UPDATE') OR has_any_column_privilege($1, 'public.audit_log_start', 'REFERENCES') AS "writesLog",
+    has_table_privilege($1, 'public.audit_log', 'DELETE') OR has_table_privilege($1, 'public.audit_log', 'TRUNCATE')
+      OR has_table_privilege($1, 'public.audit_log', 'TRIGGER') OR has_table_privilege($1, 'public.audit_log_start', 'DELETE')
+      OR has_table_privilege($1, 'public.audit_log_start', 'TRUNCATE') OR has_table_privilege($1, 'public.audit_log_start', 'TRIGGER') AS "changesLog",
+    has_sequence_privilege($1, 'public.audit_log_id_seq', 'USAGE') OR has_sequence_privilege($1, 'public.audit_log_id_seq', 'UPDATE') AS "usesLogSequence",
+    EXISTS (SELECT 1 FROM (${TABLES}) AS tables WHERE has_table_privilege($1, tables.oid, 'DELETE')) AS "deletes",
+    ARRAY(
+      SELECT tables.relname || ' ' || privilege
+      FROM (${TABLES}) AS tables, unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']) AS privilege
+      WHERE has_table_privilege($1, tables.oid, privilege)
+      ORDER BY 1
+    ) AS "tableGrants",
+    ARRAY(
+      SELECT pg_class.relname || ' ' || privilege
+      FROM pg_class JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace, unnest(ARRAY['USAGE', 'UPDATE']) AS privilege
+      WHERE pg_namespace.nspname = 'public' AND pg_class.relkind = 'S' AND has_sequence_privilege($1, pg_class.oid, privilege)
+      ORDER BY 1
+    ) AS "sequenceGrants",
+    ARRAY(
+      SELECT tables.relname || '.' || pg_attribute.attname || ' ' || privilege
+      FROM (${TABLES}) AS tables
+      JOIN pg_attribute ON pg_attribute.attrelid = tables.oid AND pg_attribute.attnum > 0 AND NOT pg_attribute.attisdropped,
+        unnest(ARRAY['INSERT', 'UPDATE', 'REFERENCES']) AS privilege
+      WHERE has_column_privilege($1, tables.oid, pg_attribute.attnum, privilege)
+      ORDER BY 1
+    ) AS "columnGrants",
+    ${AUDIT_FUNCTIONS.map((signature) => `has_function_privilege($1, '${signature}', 'EXECUTE')`).join(" OR ")} AS "callsFunction",
+    (
+      SELECT count(*) FROM pg_proc
+      WHERE oid IN (${AUDIT_FUNCTIONS.map((signature) => `'${signature}'::regprocedure`).join(", ")})
+        AND prosecdef AND proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND proconfig @> ARRAY['${SEARCH_PATH}']
+    ) = ${AUDIT_FUNCTIONS.length} AS "functionsSafe",
+    (
+      SELECT count(*) FROM pg_trigger JOIN pg_class ON pg_class.oid = pg_trigger.tgrelid JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+      WHERE pg_namespace.nspname = 'public' AND pg_trigger.tgenabled = 'O'
+        AND (pg_class.relname, pg_trigger.tgname) IN (${AUDIT_TRIGGERS.map(([table, trigger]) => `('${table}', '${trigger}')`).join(", ")})
+    ) = ${AUDIT_TRIGGERS.length} AS "triggersOn"
+`;
+
+const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
+
+/**
+ * Checks, as the main user, that the API's user can only read the history and write exactly the columns of
+ * `API_WRITES`, and that the tables, triggers and functions of the history are in place. Whether the history must be
+ * there comes from the migrations the database ran: once the one that makes it has run (`auditMigration`, its moment
+ * in the journal), anything missing is refused. Before that, nothing more is asked. Throws naming the first rule that
+ * fails, never a value.
+ */
+export async function checkAuditSetup(query: Query, user: string, auditMigration: number | undefined): Promise<void> {
+  if (auditMigration === undefined) return;
+  const { rows } = await query(
+    `SELECT
+      to_regclass('drizzle.__drizzle_migrations') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS ran,
+      to_regclass('public.audit_log') IS NOT NULL AS log,
+      to_regclass('public.audit_log_start') IS NOT NULL AS start,
+      ${AUDIT_FUNCTIONS.map((signature) => `to_regprocedure('${signature}') IS NOT NULL`).join(" AND ")} AS functions`,
+    [auditMigration],
+  );
+  const found = presence.parse(rows[0]);
+  if (!found.ran) return;
+  const fail = (rule: string) => {
+    throw new MigrationRefused(`The setup of the history is wrong: ${rule}.`);
+  };
+  if (!found.log || !found.start) fail("a table of the history is missing");
+  if (!found.functions) fail("a function of the history is missing");
+  const { writes, sequences } = await existingGrants(query);
+  const answers = auditAnswers.parse((await query(AUDIT_SETUP, [user])).rows[0]);
+  if (!answers.readsLog) fail("the API's user cannot read the history");
+  if (answers.writesLog) fail("the API's user can write the history");
+  if (answers.changesLog) fail("the API's user can remove or change rows of the history");
+  if (answers.usesLogSequence) fail("the API's user can use the numbers of the history");
+  if (answers.deletes) fail("the API's user can delete rows");
+  if (answers.tableGrants.length > 0) fail("the API's user has other rights on tables than reading");
+  if (!sameList(answers.sequenceGrants, sequences.map((sequence) => `${sequence} USAGE`))) fail("the API's user has other rights on sequences than it needs");
+  const expectedColumns = writes.flatMap(({ privilege, table, columns }) => columns.map((column) => `${table}.${column} ${privilege}`));
+  if (!sameList(answers.columnGrants, expectedColumns)) fail("the API's user can write other columns than those it needs");
+  if (answers.callsFunction) fail("the API's user can call a function of the history");
+  if (!answers.functionsSafe) fail("a function of the history is not owned by the main user with a fixed search path");
+  if (!answers.triggersOn) fail("a trigger of the history is missing or off");
+}
+
+const auditEntry = z.object({ tag: z.string(), when: z.int().min(0) });
+
+/** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
+export function auditMigrationMoment(contents: unknown): number | undefined {
+  const parsed = z.object({ entries: z.array(auditEntry) }).safeParse(contents);
+  if (!parsed.success) throw new MigrationRefused("The journal of the migrations is not valid.");
+  return parsed.data.entries.find((entry) => entry.tag === AUDIT_MIGRATION)?.when;
+}
+
+/** The migration that makes the history. */
+export const AUDIT_MIGRATION = "0010_audit_log";
+
+const sameList = (first: readonly string[], second: readonly string[]) => JSON.stringify(first.toSorted()) === JSON.stringify(second.toSorted());
+
+const journal = z.object({ entries: z.array(z.object({ when: z.int().min(0) })).min(1) });
+
+/** The moment of the newest migration file this version carries, from Drizzle's journal. */
+export function newestMigration(contents: unknown): number {
+  const parsed = journal.safeParse(contents);
+  if (!parsed.success) throw new MigrationRefused("The journal of the migrations is not valid.");
+  return Math.max(...parsed.data.entries.map((entry) => entry.when));
+}
+
+/**
+ * Stops before anything is touched when the database ran a migration newer than every file of this version: an older
+ * program would otherwise give back rights the newer one took away.
+ */
+export async function refuseNewerDatabase(query: Query, newestFile: number): Promise<void> {
+  const { rows } = await query("SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS present");
+  if (!z.object({ present: z.boolean() }).parse(rows[0]).present) return;
+  const { rows: recorded } = await query("SELECT max(created_at)::text AS newest FROM drizzle.__drizzle_migrations");
+  const newest = z.object({ newest: z.string().regex(/^\d+$/).nullable() }).parse(recorded[0]).newest;
+  if (newest !== null && BigInt(newest) > BigInt(newestFile)) throw new MigrationRefused("The database has migrations this version does not know.");
 }
 
 /** Stops a mix-up of addresses, such as a local one set for only one of the two users. */

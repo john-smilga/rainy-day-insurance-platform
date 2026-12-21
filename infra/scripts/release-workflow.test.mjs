@@ -72,6 +72,8 @@ for (const { key, name, resource, roleField, roles, command, paths, passedOn, si
     assert.doesNotMatch(workflow, /pull_request/);
     assert.match(jobs.staging, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
     assert.match(jobs.staging, /^ {10}ref: main$/m);
+    // The API's staging release compares the new commit with the live one in the history.
+    if (key === "api") assert.ok(jobs.staging.includes("          ref: main\n          fetch-depth: 0\n"));
     assert.match(jobs.production, /^ {4}needs: staging$/m);
     assert.doesNotMatch(jobs.production, /^ {4}if:/m);
     assert.ok(jobs.production.includes("          ref: ${{ needs.staging.outputs.commit }}\n          fetch-depth: 0\n"));

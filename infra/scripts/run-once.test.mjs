@@ -31,7 +31,19 @@ test("the data comes from a container with the version and the private network o
   assert.equal(after("--task-definition"), "api:7");
   assert.ok(started().includes("key=Environment,value=staging"));
   assert.deepEqual(JSON.parse(after("--network-configuration")), NETWORK);
-  assert.deepEqual(JSON.parse(after("--overrides")), { containerOverrides: [{ name: "api", command: ["node", "dist/seed.js"] }] });
+  assert.deepEqual(JSON.parse(after("--overrides")), {
+    containerOverrides: [{ name: "api", command: ["node", "dist/seed.js"] }],
+    taskRoleArn: "arn:aws:iam::000000000000:role/rainy-day-api-staging-migrate",
+  });
+});
+
+test("the data is filled with the migrate role of its own environment, and never with another environment's version", async () => {
+  const { io, after } = fakeCluster({ role: "rainy-day-api-task" });
+  await fillDatabase(io, "production");
+  assert.equal(JSON.parse(after("--overrides")).taskRoleArn, "arn:aws:iam::000000000000:role/rainy-day-api-migrate");
+  const other = fakeCluster({ role: "rainy-day-api-task" });
+  await assert.rejects(fillDatabase(other.io, "staging"), /does not have the role/);
+  assert.equal(other.started(), undefined);
 });
 
 test("every container names its environment, production too, because the release roles read it by that", async () => {

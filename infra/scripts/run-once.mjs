@@ -50,22 +50,29 @@ async function runOnce(io, name, { what, command, taskDefinition, roleArn }) {
   });
 }
 
+/**
+ * The role for the main user of the database: the migrate role of the same environment and account, for a version that
+ * has the role of that environment's API. Any other version is refused.
+ */
+function migrateRole(io, name) {
+  const { taskRole, migrateRole: role } = namesOf(ENVIRONMENTS[name]);
+  return (version) => {
+    const { taskDefinition: definition } = aws(io, ["ecs", "describe-task-definition", "--task-definition", version]);
+    const current = definition?.taskRoleArn ?? "";
+    if (!current.endsWith(`:role/${taskRole}`)) throw new PublicError(`The version for ${name} does not have the role of the API.`);
+    // In the same account as the role of the API.
+    return `${current.slice(0, -taskRole.length)}${role}`;
+  };
+}
+
 /** Runs the missing migrations with the image of this version, or of the one the service has. */
 export async function migrateDatabase(io, name, taskDefinition) {
-  const { taskRole, migrateRole } = namesOf(ENVIRONMENTS[name]);
-  const roleArn = (version) => {
-    const { taskDefinition: definition } = aws(io, ["ecs", "describe-task-definition", "--task-definition", version]);
-    const role = definition?.taskRoleArn ?? "";
-    if (!role.endsWith(`:role/${taskRole}`)) throw new PublicError(`The version for ${name} does not have the role of the API.`);
-    // In the same account as the role of the API.
-    return `${role.slice(0, -taskRole.length)}${migrateRole}`;
-  };
-  await runOnce(io, name, { what: "update the tables", command: ["node", "dist/migrate.js"], taskDefinition, roleArn });
+  await runOnce(io, name, { what: "update the tables", command: ["node", "dist/migrate.js"], taskDefinition, roleArn: migrateRole(io, name) });
   io.log(`The tables of ${name} are up to date.`);
 }
 
-/** Replaces the data with made-up data. */
+/** Replaces the data with made-up data, as the main user, who alone may empty the tables and the history. */
 export async function fillDatabase(io, name) {
-  await runOnce(io, name, { what: "fill the database", command: ["node", "dist/seed.js"] });
+  await runOnce(io, name, { what: "fill the database", command: ["node", "dist/seed.js"], roleArn: migrateRole(io, name) });
   io.log(`The database of ${name} holds made-up data.`);
 }

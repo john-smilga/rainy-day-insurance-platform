@@ -537,15 +537,17 @@ for (const [name, answer] of [
   });
 }
 
-test("the first setup of production takes only the newest main, the one of staging any commit", async () => {
+test("the first setup of either environment takes only the newest main, before it registers anything", async () => {
   const branch = { "git rev-parse": (args) => (args.includes("--abbrev-ref") ? "feature/made-up" : full(NEW)) };
-  for (const answers of [branch, { "git ls-remote": () => `${full(OLD)}\trefs/heads/main` }]) {
-    const production = fakeIo(answers);
-    production.service = undefined;
-    await assert.rejects(release(production, { firstSetup: true, emptyAccount: true }), /only main|not the newest main/);
-    changedNothing(production);
+  for (const environment of ["production", "staging"]) {
+    for (const answers of [branch, { "git ls-remote": () => `${full(OLD)}\trefs/heads/main` }]) {
+      const io = fakeIo(answers, environment);
+      io.service = undefined;
+      await assert.rejects(release(io, { firstSetup: true, emptyAccount: true }), /only main|not the newest main/);
+      changedNothing(io);
+    }
   }
-  const staging = fakeIo(branch, "staging");
+  const staging = fakeIo({}, "staging");
   staging.service = undefined;
   await release(staging, { firstSetup: true, emptyAccount: true });
   assert.match(output(staging), /staging = "rainy-day-api-staging:6"/);
@@ -1096,12 +1098,13 @@ test("staging passes on what production needs, and reads nothing else of product
   );
 });
 
-test("staging takes any commit and never asks about the pause, also after a failure", async () => {
-  const io = fakeIo({ "git merge-base": fails("must not be asked") }, "staging");
+test("staging never asks about the pause, also after a failure", async () => {
+  const io = fakeIo({}, "staging");
   io.startedByMerge = true;
   io.history.push({ number: 9, containers: 1 });
   await release(io);
   assert.equal(runs(io), 6);
+  assert.equal(ran(io, "aws", "list-service-deployments").length, 0);
 
   const failing = fakeIo({ "docker push": fails("docker push failed") }, "staging");
   await assert.rejects(release(failing), /push failed/);
@@ -1127,4 +1130,34 @@ test("unexpected text in what AWS returns is never printed", async () => {
   await assert.rejects(release(io));
   assert.match(output(io), /Running now: unknown[\s\S]*Newest deployment: unknown, unknown/);
   assert.doesNotMatch(output(io), /made-up-private/);
+});
+
+test("staging never replaces newer code with older, on GitHub and on a computer, before any migration", async () => {
+  for (const onGitHub of [true, false]) {
+    const io = fakeIo({ "git merge-base": history([NEW, OLD]) }, "staging");
+    io.onGitHub = onGitHub;
+    await assert.rejects(release(io), /b+ does not contain the live commit a+/);
+    changedNothing(io);
+    assert.equal(ran(io, "aws", "run-task").length, 0);
+  }
+  const newer = fakeIo({ "git merge-base": history([OLD, NEW]) }, "staging");
+  await release(newer);
+  assert.equal(runs(newer), 6);
+});
+
+test("staging from a computer takes only the newest main, and points to the workflow", async () => {
+  const branch = fakeIo({ "git rev-parse": (args) => (args.includes("--abbrev-ref") ? "feature/made-up" : full(NEW)) }, "staging");
+  await assert.rejects(release(branch), /Staging from a computer takes only main[\s\S]*gh workflow run release-api\.yml/);
+  changedNothing(branch);
+
+  const behind = fakeIo({ "git ls-remote": () => `${full(OLD)}\trefs/heads/main` }, "staging");
+  await assert.rejects(release(behind), /not the newest main[\s\S]*gh workflow run release-api\.yml/);
+  changedNothing(behind);
+  assert.equal(ran(behind, "aws", "run-task").length, 0);
+
+  // GitHub runs the newest main itself, and asks git nothing about it.
+  const github = fakeIo({ "git ls-remote": fails("must not be asked") }, "staging");
+  github.onGitHub = true;
+  await release(github);
+  assert.equal(runs(github), 6);
 });

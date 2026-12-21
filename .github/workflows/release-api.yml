@@ -47,10 +47,12 @@ jobs:
       attempt: ${{ steps.release.outputs.attempt }}
       template: ${{ steps.release.outputs.template }}
     steps:
-      # The newest main, also when an old run is started again, so an old version never comes back.
+      # The newest main, also when an old run is started again, so an old version never comes back. With the whole
+      # history, to see that the live commit is part of it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

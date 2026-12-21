@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { createLogger, duringRequest, nameForLogs } from "./log.js";
+import { createLogger, currentRequestId, duringRequest, nameForLogs } from "./log.js";
 
 function collect(environment = "staging") {
   const lines: Record<string, unknown>[] = [];
@@ -27,4 +27,14 @@ test("only the image on AWS calls itself production", () => {
   expect(nameForLogs({})).toBe("local");
   expect(nameForLogs({ NODE_ENV: "production" })).toBe("production");
   expect(nameForLogs({ NODE_ENV: "production", ENVIRONMENT_NAME: "pr-25" })).toBe("pr-25");
+});
+
+test("the id of the request is known inside it, also after waiting, and nothing outside", async () => {
+  expect(currentRequestId()).toBeUndefined();
+  const inside = await duringRequest("made-up-request", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    return currentRequestId();
+  });
+  expect(inside).toBe("made-up-request");
+  expect(currentRequestId()).toBeUndefined();
 });

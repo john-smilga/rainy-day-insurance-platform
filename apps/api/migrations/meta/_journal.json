@@ -71,6 +71,13 @@
       "when": 1797826876484,
       "tag": "0009_claim_owners",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797863836515,
+      "tag": "0010_audit_log",
+      "breakpoints": true
     }
   ]
 }
