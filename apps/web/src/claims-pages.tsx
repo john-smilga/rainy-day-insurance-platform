@@ -741,7 +741,7 @@ export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canO
       <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
-      <HistorySection organisationId={organisationId} claimId={claim.id} loadedAt={decision.loadedAt} uploads={uploads} />
+      <HistorySection organisationId={organisationId} claimId={claim.id} loadedAt={decision.loadedAt} pending={pending} uploads={uploads} />
     </>
   );
 }

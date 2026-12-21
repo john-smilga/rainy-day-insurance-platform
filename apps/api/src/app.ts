@@ -3,7 +3,7 @@ import express, { type Express, type RequestHandler, type Response } from "expre
 import { answerAssignment, answerOwnerList, answerTaking } from "./assignments.js";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
 import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, type ClaimStore } from "./claims.js";
-import { type CheckDatabase, logError } from "./database.js";
+import { type CheckDatabase, errorCode, logError } from "./database.js";
 import {
   answerDocumentList,
   answerUpload,
@@ -17,8 +17,10 @@ import {
 import type { FileStore } from "./documents/file-store.js";
 import { readUpload } from "./documents/upload.js";
 import type { EnvironmentName } from "./environment-name.js";
-import { type ErrorAnswer, sendError } from "./errors.js";
+import { apiError, type ErrorAnswer, sendError } from "./errors.js";
 import { answerHistory, type HistoryStore } from "./history.js";
+import { HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile, prepareHistoryFile } from "./history-file.js";
+import { log } from "./log.js";
 import { answerOrganisationOverview, type FindOrganisation } from "./organisations.js";
 import type { LoadOrganisationOverview, LoadOverview } from "./overview.js";
 import { answerError, requestLog } from "./request-log.js";
@@ -73,6 +75,134 @@ async function sendDocument(res: Response, produce: () => Promise<OpenedDocument
   if (!("headers" in opened)) return void res.status(opened.status).json(opened.body);
   res.status(opened.status).set(opened.headers);
   await streamFile(opened.body, res);
+}
+
+/** The parts of an answer that sending a history file uses, so a test can give its own. */
+export interface FileAnswer {
+  readonly destroyed: boolean;
+  status(code: number): { json(body: unknown): unknown; set(headers: Record<string, string>): unknown };
+  write(chunk: string): boolean;
+  end(): unknown;
+  destroy(): unknown;
+  once(event: "drain" | "close", listener: () => void): unknown;
+  off(event: "drain" | "close", listener: () => void): unknown;
+}
+
+/** Settles on the first of: the answer can take more, the answer was closed, or the send was stopped. */
+function writable(res: FileAnswer, stopped: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      stopped.removeEventListener("abort", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    stopped.addEventListener("abort", done, { once: true });
+  });
+}
+
+const STOPPED = Symbol("stopped");
+
+/**
+ * The result of `work`, or `STOPPED` once the signal aborts, whichever comes first. The listener lives only as long as
+ * this one read, so many reads never pile up handlers on the signal.
+ */
+export function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T | typeof STOPPED> {
+  if (signal.aborted) {
+    void work.catch(() => undefined);
+    return Promise.resolve(STOPPED);
+  }
+  return new Promise((resolve, reject) => {
+    const stopped = () => resolve(STOPPED);
+    signal.addEventListener("abort", stopped, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", stopped);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", stopped);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Sends a history file batch by batch, or the error as JSON. The time limit counts from before the first read, and a
+ * visitor who leaves, even before the first byte, aborts the signal `produce` reads with, so no further query starts.
+ * Until the first byte, a failure or the time limit answers 503; after it, either can only end the connection, so the
+ * browser sees a failed download, never a short file. A failed read is a database error; a failed write and a visitor
+ * who left are logged apart from it.
+ */
+export async function sendHistoryFile(
+  res: FileAnswer,
+  produce: (signal: AbortSignal) => Promise<HistoryFile | ErrorAnswer>,
+  limitMs = HISTORY_FILE_TIME_LIMIT_MS,
+): Promise<void> {
+  // Aborted by the time limit, or by the visitor leaving.
+  const stop = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    log.error({ event: "history_download_timeout" }, "history download took too long");
+    stop.abort();
+  }, limitMs);
+  const onClose = () => stop.abort();
+  res.once("close", onClose);
+  const left = () => log.info({ event: "history_download_aborted" }, "history download ended by the visitor");
+  try {
+    const produced = produce(stop.signal);
+    let file: HistoryFile | ErrorAnswer | typeof STOPPED;
+    try {
+      file = await untilStopped(produced, stop.signal);
+    } catch (error) {
+      logError(error);
+      return void res.status(503).json(apiError("unavailable").body);
+    }
+    if (file === STOPPED) {
+      // A file made after the time limit or after the visitor left is dropped, and reads nothing more.
+      void produced.then((late) => ("rest" in late ? late.rest.return(undefined) : undefined)).catch(() => undefined);
+      if (!timedOut) return left();
+      return void res.status(503).json(apiError("unavailable").body);
+    }
+    if (!("rest" in file)) return void res.status(file.status).json(file.body);
+    const chunks = file.rest;
+    if (res.destroyed) {
+      void chunks.return(undefined).catch(() => undefined);
+      return left();
+    }
+    res.status(200).set(file.headers);
+    let chunk: string | undefined = file.head;
+    while (chunk !== undefined && !stop.signal.aborted) {
+      try {
+        if (!res.write(chunk)) await writable(res, stop.signal);
+      } catch (error) {
+        log.error({ event: "history_download_failed", code: errorCode(error) }, "history download could not be written");
+        return void res.destroy();
+      }
+      if (stop.signal.aborted) break;
+      let next: IteratorResult<string, void> | typeof STOPPED;
+      try {
+        next = await untilStopped(chunks.next(), stop.signal);
+      } catch (error) {
+        logError(error);
+        return void res.destroy();
+      }
+      chunk = next === STOPPED || next.done === true ? undefined : next.value;
+    }
+    if (stop.signal.aborted) {
+      void chunks.return(undefined).catch(() => undefined);
+      if (timedOut) return void res.destroy();
+      return left();
+    }
+    res.end();
+  } finally {
+    clearTimeout(timer);
+    res.off("close", onClose);
+  }
 }
 
 export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history }: AppParts): Express {
@@ -218,6 +348,11 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
     app.get(
       "/api/v1/organisations/:organisationId/claims/:claimId/history",
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerHistory(user.email, req.params.organisationId, req.params.claimId, req.query, parts))),
+    );
+    // The whole history as one CSV file. The query is ignored.
+    app.get(
+      "/api/v1/organisations/:organisationId/claims/:claimId/history/download",
+      auth.withPerson((req, res, user) => sendHistoryFile(res, (signal) => prepareHistoryFile(user.email, req.params.organisationId, req.params.claimId, parts, { signal }))),
     );
   }
 

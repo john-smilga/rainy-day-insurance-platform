@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendHistory,
   arrivedHistory,
+  createHistoryDownloader,
   describeEntry,
+  type DownloadOutcome,
+  downloadHistory,
+  downloadMessage,
+  historyFileName,
   exactTime,
   finishOlder,
   firstHistory,
@@ -299,5 +304,132 @@ describe("the view of the history", () => {
       expect(shownHistory(refreshed, "1 4", "6 0")).toMatchObject({ refreshing: false, more: "idle" });
       expect(refreshed.view !== "loading" && refreshed.view.kind === "loaded" && refreshed.view.entries.map(({ entry }) => entry.id)).toEqual(["13", "12", "11"]);
     });
+  });
+});
+
+describe("downloadHistory", () => {
+  const LAST = '"File","","","End of history",""\r\n';
+  const csv = (text: string, type = "text/csv; charset=utf-8", status = 200) => new Response(text, { status, headers: { "Content-Type": type } });
+
+  it("gives the file exactly as it arrived, with its byte order mark", async () => {
+    const text = `\uFEFF"Section","Time (UTC)","Person","Event","Detail"\r\n"Claim","","","Description","Zoë's roof ☔"\r\n${LAST}`;
+    const fetch = answering(csv(text));
+    const outcome = await downloadHistory(2, 7, new AbortController().signal);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/organisations/2/claims/7/history/download");
+    if (outcome.kind !== "file") throw new Error("no file");
+    const bytes = new Uint8Array(await outcome.blob.arrayBuffer());
+    expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(bytes).toEqual(new TextEncoder().encode(text));
+  });
+
+  it.each([
+    ["a file without its last row", csv('"Section"\r\n"File","","","Made at",""\r\n'), "failed"],
+    ["an empty file", csv(""), "failed"],
+    ["JSON", Response.json({ data: [] }), "failed"],
+    ["a sign-in that ended", new Response(null, { status: 401 }), "signed-out"],
+    ["the API's 404", Response.json({ error: { code: "not_found", message: "Not found." } }, { status: 404 }), "not-available"],
+    ["another 404", new Response("Not here", { status: 404 }), "not-available"],
+    ["a server error", csv(LAST, "text/csv", 500), "failed"],
+  ])("tells %s", async (_name, response, kind) => {
+    answering(response);
+    expect((await downloadHistory(2, 7, new AbortController().signal)).kind).toBe(kind);
+  });
+
+  it("fails when the request throws", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("made-up network failure"))));
+    expect(await downloadHistory(2, 7, new AbortController().signal)).toEqual({ kind: "failed" });
+  });
+
+  it("names the file as the API does, and says what came of a download", () => {
+    expect(historyFileName(42, new Date("2026-12-21T23:59:59.000-05:00"))).toBe("claim-42-history-2026-12-22.csv");
+    expect(downloadMessage({ kind: "signed-out" })).toBe("Sign in again to download the history.");
+    expect(downloadMessage({ kind: "not-available" })).toBe("Downloading the history is not available yet.");
+    expect(downloadMessage({ kind: "failed" })).toBe("The history cannot be downloaded right now. Try again.");
+    expect(downloadMessage({ kind: "file", blob: new Blob(["x"]) })).toBeUndefined();
+  });
+});
+
+describe("createHistoryDownloader", () => {
+  const FILE = new Blob(["made-up"]);
+  function setup() {
+    const signals: AbortSignal[] = [];
+    const arrivals: ((outcome: DownloadOutcome) => void)[] = [];
+    const saved: Blob[] = [];
+    const failed: string[] = [];
+    const downloader = createHistoryDownloader(
+      (signal) => {
+        signals.push(signal);
+        return new Promise((resolve) => arrivals.push(resolve));
+      },
+      (blob) => void saved.push(blob),
+      (outcome) => void failed.push(outcome.kind),
+    );
+    const arrive = (outcome: DownloadOutcome = { kind: "file", blob: FILE }) => arrivals.shift()?.(outcome);
+    return { downloader, signals, saved, failed, arrive };
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("saves a file, one download at a time", async () => {
+    const { downloader, saved, arrive, signals } = setup();
+    downloader.start();
+    expect(downloader.download()).toBe(true);
+    expect(downloader.download()).toBe(false);
+    arrive();
+    await settle();
+    expect([saved, signals.length]).toEqual([[FILE], 1]);
+    expect(downloader.download()).toBe(true);
+  });
+
+  it("starts nothing before the section is there", () => {
+    const { downloader, signals } = setup();
+    expect([downloader.download(), signals.length]).toEqual([false, 0]);
+  });
+
+  it("keeps a file that arrives while the session is checked again, and saves it once the same person is confirmed", async () => {
+    const { downloader, saved, arrive } = setup();
+    downloader.start();
+    downloader.download();
+    downloader.hold();
+    arrive();
+    await settle();
+    expect(saved).toEqual([]);
+    downloader.release();
+    expect(saved).toEqual([FILE]);
+  });
+
+  it("drops a held file when the section goes away", async () => {
+    const { downloader, saved, arrive } = setup();
+    downloader.start();
+    downloader.download();
+    downloader.hold();
+    arrive();
+    await settle();
+    downloader.stop();
+    downloader.release();
+    expect(saved).toEqual([]);
+  });
+
+  it("cancels the download when the section goes away, and never saves its late answer", async () => {
+    const { downloader, saved, failed, arrive, signals } = setup();
+    downloader.start();
+    downloader.download();
+    downloader.stop();
+    expect(signals[0]?.aborted).toBe(true);
+    arrive();
+    await settle();
+    expect([saved, failed]).toEqual([[], []]);
+  });
+
+  it("says when a download failed, and saves on the next try", async () => {
+    const { downloader, saved, failed, arrive } = setup();
+    downloader.start();
+    downloader.download();
+    arrive({ kind: "failed" });
+    await settle();
+    expect(failed).toEqual(["failed"]);
+    expect(downloader.download()).toBe(true);
+    arrive();
+    await settle();
+    expect(saved).toEqual([FILE]);
   });
 });

@@ -83,6 +83,12 @@ function fakes() {
     list: vi.fn(async () => [
       { id: "7", action: "claim.owner_changed", actorType: "person" as const, actorId: 1, oldValues: { ownerId: null }, newValues: { ownerId: 3 }, occurredAt: new Date("2026-12-20T09:00:00Z") },
     ]),
+    listForward: vi.fn(async () => [
+      { id: "7", action: "claim.owner_changed", actorType: "person" as const, actorId: 1, oldValues: { ownerId: null }, newValues: { ownerId: 3 }, occurredAt: new Date("2026-12-20T09:00:00Z") },
+    ]),
+    documents: vi.fn(async () => [
+      { id: DOCUMENT_ID, fileName: "made-up.pdf", contentType: "application/pdf" as const, sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000000Z", uploadedBy: "Avery Example" },
+    ]),
     names: vi.fn(async () => [
       { id: 1, name: "Jordan Example" },
       { id: 3, name: "Avery Example" },
@@ -171,6 +177,11 @@ const ROUTES: { method: "get" | "post"; path: string; call: (app: App, session: 
     call: (app, { cookie }) => request(app).get(`/api/v1/organisations/1/claims/4/documents/${DOCUMENT_ID}/content`).set("Cookie", cookie),
   },
   { method: "get", path: `${BASE}/claims/:claimId/history`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/history").set("Cookie", cookie) },
+  {
+    method: "get",
+    path: `${BASE}/claims/:claimId/history/download`,
+    call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/history/download").set("Cookie", cookie),
+  },
 ];
 
 const nameOf = (route: { method: string; path: string }) => `${route.method.toUpperCase()} ${route.path}`;
@@ -190,6 +201,7 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`POST ${DOCUMENTS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`GET ${BASE}/claims/:claimId/history`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
+  [`GET ${BASE}/claims/:claimId/history/download`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
 };
 
 /** The organisation routes `createApp` registers, as "METHOD path". */
@@ -233,8 +245,8 @@ describe("the read routes ask for claims.view", () => {
   // The list of possible owners asks for claims.assign instead, which the table above checks.
   const READS = ROUTES.filter((route) => route.method === "get" && !route.path.endsWith("/claim-owners"));
 
-  it("covers the six read routes", () => {
-    expect(READS).toHaveLength(6);
+  it("covers the seven read routes", () => {
+    expect(READS).toHaveLength(7);
   });
 
   for (const route of READS) {
@@ -245,7 +257,7 @@ describe("the read routes ask for claims.view", () => {
       const res = await route.call(app, session);
       expect([res.status, res.body]).toEqual([403, { error: { code: "not_permitted", message: "Your role does not allow this." } }]);
       expect(loadOverview).not.toHaveBeenCalled();
-      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.names]) {
+      for (const method of [claims.list, claims.find, claims.file, claims.decide, claims.owners, claims.take, claims.assign, documents.list, documents.find, documents.add, files.put, files.open, files.remove, history.list, history.listForward, history.documents, history.names]) {
         expect(method).not.toHaveBeenCalled();
       }
     });

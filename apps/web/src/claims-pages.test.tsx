@@ -527,12 +527,16 @@ describe("the decision on a claim", () => {
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
     // The history comes last, below the documents, and follows every load of the claim.
     expect(html.indexOf(">Documents<")).toBeLessThan(html.indexOf(">History<"));
-    expect(Array.isArray(children) && children.at(-1)?.props).toEqual({ organisationId: 2, claimId: OPEN.id, loadedAt: 0, uploads: 0 });
+    expect(Array.isArray(children) && children.at(-1)?.props).toEqual({ organisationId: 2, claimId: OPEN.id, loadedAt: 0, pending: false, uploads: 0 });
     // A confirmed upload counts one more, which the history follows.
     const onUploaded = () => undefined;
     const counted = SectionStack({ ...props, busy: false, onBusy: () => undefined, uploads: 2, onUploaded });
     const parts: unknown = counted.props.children;
     expect(Array.isArray(parts) && [parts.at(-2)?.props.onUploaded, parts.at(-1)?.props.uploads]).toEqual([onUploaded, 2]);
+    // The history holds a downloaded file while the session is checked again, as the documents do.
+    const checking = SectionStack({ ...props, pending: true, busy: false, onBusy: () => undefined });
+    const held: unknown = checking.props.children;
+    expect(Array.isArray(held) && [held.at(-2)?.props.pending, held.at(-1)?.props.pending]).toEqual([true, true]);
   });
 
   it("disables the decision while another change of the claim is on its way", () => {
