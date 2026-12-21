@@ -166,7 +166,7 @@ describe("describeEntry", () => {
 
   it("never shows a key or raw JSON", () => {
     const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
-    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "condition.added", "condition.status_changed", "condition.details_changed", "made.up"]) {
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "condition.added", "condition.status_changed", "condition.details_changed", "condition.document_linked", "condition.document_unlinked", "made.up"]) {
       const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 }, stage: { x: 1 } }, after: { ...strange, incidentPlace: ["x"], stage: ["x"] } });
       expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote|incidentPlace|cause:/);
     }
@@ -219,6 +219,26 @@ describe("the sentences of conditions, as the web app's", () => {
     });
     expect(changed({ dueOn: null }, { dueOn: "2027-01-04" })).toEqual({ text: 'Avery Made-up changed the condition "Police report".', detail: "Due: no due date to 2027-01-04." });
     expect(changed({}, {})).toEqual({ text: 'Avery Made-up changed the condition "Police report".' });
+  });
+
+  it("tell a link of a document and its removal, naming the file and the condition", () => {
+    const link = { linkId: 5, title: "Police report", documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-quote.pdf" };
+    expect(say({ action: "condition.document_linked", actor: { kind: "person", id: 3 }, before: null, after: link })).toEqual({
+      text: 'Avery Made-up linked the document "made-up-quote.pdf" to the condition "Police report".',
+    });
+    expect(say({ action: "condition.document_unlinked", actor: { kind: "person", id: 3 }, before: null, after: link })).toEqual({
+      text: 'Avery Made-up removed the document "made-up-quote.pdf" from the condition "Police report".',
+    });
+  });
+
+  it("say a document and a condition when the file name or the title is missing", () => {
+    expect(say({ action: "condition.document_linked", before: null, after: { linkId: 5, title: "Police report" } }).text).toBe(
+      'Jordan Made-up linked a document to the condition "Police report".',
+    );
+    expect(say({ action: "condition.document_unlinked", before: null, after: { linkId: 5, fileName: "made-up-quote.pdf" } }).text).toBe(
+      'Jordan Made-up removed the document "made-up-quote.pdf" from a condition.',
+    );
+    expect(say({ action: "condition.document_linked", before: null, after: null }).text).toBe("Jordan Made-up linked a document to a condition.");
   });
 
   it("say a condition when the title is missing", () => {

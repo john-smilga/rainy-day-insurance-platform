@@ -2,10 +2,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Claim } from "./claims";
 import type { ConditionTemplate } from "./condition-library";
-import { type Condition, CONDITION_CHANGED, CONDITIONS_NOT_AVAILABLE, type ConditionPermission, LIBRARY_REFUSED, TEMPLATE_TURNED_OFF } from "./conditions";
+import { type Condition, CONDITION_CHANGED, EVIDENCE_NOT_AVAILABLE, CONDITIONS_NOT_AVAILABLE, type ConditionPermission, LIBRARY_REFUSED, TEMPLATE_TURNED_OFF } from "./conditions";
+import type { ClaimDocument, DocumentList } from "./documents";
 import {
   addFormAfterAnswer,
   ALL_CLEARED,
+  ALL_LINKED,
+  asksDocumentsAgain,
   CONDITION_CHANGED_WHILE_EDITING,
   CONDITIONS_FAILED,
   CONDITIONS_NOT_AVAILABLE_YET,
@@ -13,6 +16,13 @@ import {
   CONDITIONS_OUTDATED,
   CONDITIONS_READ_ONLY,
   ConditionsArea,
+  DOCUMENTS_FAILED,
+  documentChoices,
+  fileDetails,
+  LINK_HINT,
+  linksAllowed,
+  NO_EVIDENCE,
+  UPLOAD_FIRST,
   type ConditionsAreaProps,
   conditionSummary,
   conditionWrites,
@@ -89,6 +99,8 @@ const draw = (props: Partial<ConditionsAreaProps> = {}) =>
       onSave={() => undefined}
       onMove={() => undefined}
       onWaive={() => undefined}
+      onLink={() => undefined}
+      onUnlink={() => undefined}
       {...props}
     />,
   );
@@ -370,5 +382,137 @@ describe("the library in the add form", () => {
     expect(html).toContain(LIBRARY_REFUSED);
     expect(buttons(html)).toEqual(["Mark received", "Change owner or due date", "Mark received", "Change owner or due date", "Add without the library link", "Add condition", "Cancel"]);
     expect(draw({ form: typed, templates: [ENTRY] })).not.toContain("Add without the library link");
+  });
+});
+
+const QUOTE: ClaimDocument = {
+  id: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+  claimId: 7,
+  fileName: "made-up-quote.pdf",
+  contentType: "application/pdf",
+  sizeBytes: 2_048,
+  createdAt: "2026-12-20T10:00:00.000Z",
+};
+const PHOTO: ClaimDocument = { ...QUOTE, id: "1c9a2d3e-4f5b-4c6d-9e7f-8091a2b3c4d5", fileName: "made-up-photo.webp", contentType: "image/webp" };
+const LINKED = { linkId: 5, documentId: QUOTE.id, fileName: QUOTE.fileName, linkedBy: "Avery Made-up", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 };
+const WITH_EVIDENCE: Condition = { ...CONDITION, documents: [LINKED] };
+const NO_LINKS: Condition = { ...CONDITION, documents: [] };
+const documentsOf = (documents: ClaimDocument[]): DocumentList => ({ kind: "loaded", documents, uploads: true });
+const linkOff = (html: string) =>
+  [...html.matchAll(/<button([^>]*)>(.*?)<\/button>/g)].some((match) => match[2]?.replace(/<[^>]*>/g, "") === "Link" && / disabled=""/.test(match[1] ?? ""));
+const linkForm = { kind: "link" as const, id: 9, version: 1, status: "open", documentId: "" };
+
+describe("the evidence of a condition", () => {
+  it("shows the linked documents, who linked them and when, only when the API lists them", () => {
+    const html = draw({ list: loaded([WITH_EVIDENCE]) });
+    for (const text of ["Evidence:", "made-up-quote.pdf", "Linked by Avery Made-up on 2026-12-21"]) expect(html).toContain(text);
+    expect(draw({ list: loaded([NO_LINKS]) })).toContain(NO_EVIDENCE);
+    expect(draw({ list: loaded([{ ...WITH_EVIDENCE, documents: [{ ...LINKED, linkedBy: null }] }]) })).toContain("Linked by Unknown on 2026-12-21");
+    const older = draw({ list: loaded([CONDITION]) });
+    expect(older).not.toContain("Evidence:");
+    expect(buttons(older)).not.toContain("Link a document");
+  });
+
+  it("gives a handler and a manager Link a document and Remove on an open or received condition, never an admin", () => {
+    expect(buttons(draw({ list: loaded([WITH_EVIDENCE]) }))).toEqual(["Remove", "Mark received", "Change owner or due date", "Link a document", "Add a condition"]);
+    expect(buttons(draw({ allows: manager, list: loaded([{ ...WITH_EVIDENCE, status: "received" }]) }))).toContain("Link a document");
+    const html = draw({ allows: admin, list: loaded([WITH_EVIDENCE]) });
+    expect(buttons(html)).toEqual([]);
+    expect(html).toContain("made-up-quote.pdf");
+  });
+
+  it("keeps the links of a cleared, waived or decided condition, without a button", () => {
+    for (const status of ["cleared", "waived"]) {
+      const html = draw({ allows: manager, list: loaded([{ ...WITH_EVIDENCE, status }]) });
+      expect(html).toContain("made-up-quote.pdf");
+      expect(buttons(html)).not.toContain("Remove");
+      expect(buttons(html)).not.toContain("Link a document");
+    }
+    const decided = draw({ allows: manager, claim: claimOf({ status: "approved", openBlockingConditions: 0 }), list: loaded([WITH_EVIDENCE]) });
+    expect(decided).toContain("made-up-quote.pdf");
+    expect(buttons(decided)).toEqual([]);
+    const outdated = draw({ outdated: true, list: loaded([WITH_EVIDENCE]), form: linkForm, documents: documentsOf([PHOTO]) });
+    expect(buttons(outdated)).toEqual([]);
+    expect(outdated).not.toContain('name="documentId"');
+  });
+
+  it("offers in the link form only the documents not linked yet, with the hint, and Link off until one is chosen", () => {
+    const html = draw({ list: loaded([WITH_EVIDENCE]), form: linkForm, documents: documentsOf([PHOTO, QUOTE]) });
+    expect(html).toContain("Choose a document");
+    expect(html).toContain(">made-up-photo.webp (uploaded");
+    expect(html).not.toContain(">made-up-quote.pdf (uploaded");
+    expect(html).toContain(LINK_HINT);
+    expect(buttons(html)).toContain("Link");
+    expect(linkOff(html)).toBe(true);
+    const chosen = draw({ list: loaded([WITH_EVIDENCE]), form: { ...linkForm, documentId: PHOTO.id }, documents: documentsOf([PHOTO, QUOTE]) });
+    expect(buttons(chosen)).toContain("Link");
+    expect(linkOff(chosen)).toBe(false);
+    expect(draw({ list: loaded([WITH_EVIDENCE]), form: { ...linkForm, documentId: PHOTO.id }, documents: documentsOf([PHOTO]), sending: 9 })).toContain("Linking…");
+  });
+
+  it("says to upload first, that everything is linked, that the documents are loading or failed, with only Cancel", () => {
+    const only = (documents: DocumentList | undefined, condition: Condition) => draw({ list: loaded([condition]), form: linkForm, documents });
+    expect(only(documentsOf([]), NO_LINKS)).toContain(UPLOAD_FIRST);
+    expect(only(documentsOf([QUOTE]), WITH_EVIDENCE)).toContain(ALL_LINKED);
+    expect(only(undefined, NO_LINKS)).toContain("Loading…");
+    expect(only({ kind: "failed" }, NO_LINKS)).toContain(DOCUMENTS_FAILED);
+    for (const documents of [documentsOf([]), undefined, { kind: "failed" as const }]) {
+      const html = only(documents, NO_LINKS);
+      expect(buttons(html).filter((text) => text !== "Remove")).toEqual(["Cancel", "Add a condition"]);
+      expect(html).not.toContain('name="documentId"');
+    }
+  });
+
+  it("allows links only where the API lists them, on an open or received condition, with the right permission", () => {
+    expect(linksAllowed(NO_LINKS, handler)).toBe(true);
+    expect(linksAllowed({ ...NO_LINKS, status: "received" }, manager)).toBe(true);
+    expect(linksAllowed(NO_LINKS, admin)).toBe(false);
+    expect(linksAllowed(CONDITION, manager)).toBe(false);
+    for (const status of ["cleared", "waived", "on_hold"]) expect(linksAllowed({ ...NO_LINKS, status }, manager)).toBe(false);
+    expect(formAllowed(linkForm, [NO_LINKS], handler, true)).toBe(true);
+    expect(formAllowed(linkForm, [NO_LINKS], admin, true)).toBe(false);
+    expect(formAllowed(linkForm, [NO_LINKS], handler, false)).toBe(false);
+    expect(formAllowed(linkForm, [{ ...NO_LINKS, status: "cleared" }], manager, true)).toBe(false);
+    expect(formAllowed(linkForm, [], handler, true)).toBe(false);
+  });
+
+  it("chooses from the claim's own documents only, leaving out the linked ones, and fails on another claim's", () => {
+    expect(documentChoices(undefined, 7, WITH_EVIDENCE)).toBe("loading");
+    for (const kind of ["failed", "signed-out", "not-available"] as const) expect(documentChoices({ kind }, 7, WITH_EVIDENCE)).toBe("failed");
+    expect(documentChoices(documentsOf([PHOTO, QUOTE]), 7, WITH_EVIDENCE)).toEqual([PHOTO]);
+    expect(documentChoices(documentsOf([PHOTO, QUOTE]), 7, NO_LINKS)).toEqual([PHOTO, QUOTE]);
+    expect(documentChoices(documentsOf([PHOTO, { ...QUOTE, claimId: 8 }]), 7, NO_LINKS)).toBe("failed");
+  });
+
+  it("tells apart files of one name by when each was uploaded and its size, in the list and in the choice", () => {
+    expect(fileDetails("2026-12-20T10:00:00.000Z", 2048)).toBe("uploaded 20 Dec 2026, 10:00 UTC, 2 KB");
+    expect(draw({ list: loaded([WITH_EVIDENCE]) })).toContain("uploaded 20 Dec 2026, 10:00 UTC, 2 KB. Linked by Avery Made-up on 2026-12-21");
+    const twin = { ...PHOTO, id: "2d0b3e4f-5a6c-4d7e-8f90-a1b2c3d4e5f6", fileName: QUOTE.fileName, createdAt: "2026-12-21T09:30:00.000Z", sizeBytes: 5 * 1024 * 1024 };
+    const html = draw({ list: loaded([NO_LINKS]), form: linkForm, documents: documentsOf([twin, QUOTE]) });
+    expect(html).toContain("made-up-quote.pdf (uploaded 21 Dec 2026, 09:30 UTC, 5.0 MB)</option>");
+    expect(html).toContain("made-up-quote.pdf (uploaded 20 Dec 2026, 10:00 UTC, 2 KB)</option>");
+  });
+
+  it("loads the documents to choose from again after an upload, only while a link form is open", () => {
+    expect(asksDocumentsAgain(linkForm, 0, 1)).toBe(true);
+    expect(asksDocumentsAgain(linkForm, 1, 1)).toBe(false);
+    expect(asksDocumentsAgain(undefined, 0, 1)).toBe(false);
+    expect(asksDocumentsAgain(NEW_ADD_FORM, 0, 1)).toBe(false);
+  });
+
+  it("takes away only the evidence's controls after a 404 of a link or removal, keeping the links and every other action", () => {
+    const result = { kind: "evidence-not-available" as const };
+    const html = draw({ list: loaded([WITH_EVIDENCE]), evidenceOff: true, result });
+    expect(buttons(html)).toEqual(["Mark received", "Change owner or due date", "Add a condition"]);
+    expect(html).toContain("made-up-quote.pdf");
+    expect(html).toContain(EVIDENCE_NOT_AVAILABLE);
+    expect(conditionWrites(claimOf(), result)).toBe(true);
+    const open = draw({ list: loaded([WITH_EVIDENCE]), evidenceOff: true, form: linkForm, documents: documentsOf([PHOTO]) });
+    expect(open).not.toContain('name="documentId"');
+  });
+
+  it("closes a link form whose condition changed version or status", () => {
+    expect(formAfterList(linkForm, [NO_LINKS])).toEqual({ form: linkForm, stale: false });
+    expect(formAfterList(linkForm, [{ ...NO_LINKS, version: 2 }])).toEqual({ form: undefined, stale: true });
   });
 });

@@ -32,6 +32,8 @@ const ERRORS = {
   template_title_taken: { status: 422, message: "Your library already has a condition with this title." },
   too_many_templates: { status: 422, message: "A library can hold up to 100 conditions." },
   unknown_template: { status: 422, message: "Choose an active condition of your organisation's library." },
+  unknown_document: { status: 422, message: "Choose a document of this claim." },
+  too_many_links: { status: 422, message: "A condition can have up to 20 linked documents." },
   too_many_tries: { status: 429, message: "Too many tries. Wait a few minutes, then try again." },
   busy: { status: 429, message: "Another file is being uploaded. Try again in a moment." },
   failed: { status: 500, message: "Something went wrong." },

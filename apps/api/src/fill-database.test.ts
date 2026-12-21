@@ -27,7 +27,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
     // claim's state, and every entry of the library.
     auditEntries: 20 + 18 + 24 + 8 + 20 + 20,
   });
-  expect(done.slice(0, 10)).toEqual([
+  expect(done.slice(0, 15)).toEqual([
     "BEGIN",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
@@ -37,9 +37,16 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE claim_conditions",
     "ALTER TABLE condition_templates",
     "ALTER TABLE condition_templates",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
     "TRUNCATE audit_log RESTART",
   ]);
-  expect(done.slice(10, 18)).toEqual([
+  // The links first: they point at documents and conditions.
+  expect(done.slice(15, 24)).toEqual([
+    "DELETE FROM condition_documents",
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
     "DELETE FROM claim_conditions",
@@ -70,11 +77,12 @@ test("fills the tables in one go, with the history off and on again, and counts 
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
   expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
   expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
-  expect(done.slice(-13)).toEqual([
+  expect(done.slice(-19)).toEqual([
     "ALTER SEQUENCE claims_id_seq",
     "ALTER SEQUENCE claim_assignments_id_seq",
     "ALTER SEQUENCE claim_conditions_id_seq",
     "ALTER SEQUENCE condition_templates_id_seq",
+    "ALTER SEQUENCE condition_documents_id_seq",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
     "ALTER TABLE documents",
@@ -83,6 +91,11 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE claim_conditions",
     "ALTER TABLE condition_templates",
     "ALTER TABLE condition_templates",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
+    "ALTER TABLE condition_documents",
     "COMMIT",
   ]);
   expect(done.some((sql) => sql.includes("setval"))).toBe(false);
@@ -107,6 +120,11 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE claim_conditions DISABLE TRIGGER claim_conditions_guard",
     "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_insert",
     "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_update",
+    "ALTER TABLE condition_documents DISABLE TRIGGER audit_condition_documents_insert",
+    "ALTER TABLE condition_documents DISABLE TRIGGER audit_condition_documents_update",
+    "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_guard",
+    "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_insert",
+    "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_update",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
@@ -115,6 +133,11 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE claim_conditions ENABLE TRIGGER claim_conditions_guard",
     "ALTER TABLE condition_templates ENABLE TRIGGER audit_condition_templates_insert",
     "ALTER TABLE condition_templates ENABLE TRIGGER audit_condition_templates_update",
+    "ALTER TABLE condition_documents ENABLE TRIGGER audit_condition_documents_insert",
+    "ALTER TABLE condition_documents ENABLE TRIGGER audit_condition_documents_update",
+    "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_guard",
+    "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_insert",
+    "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_update",
   ]);
   // The guard of approvals and the version of library entries stay on: the seed only inserts claims and entries.
   expect(triggers.join()).not.toContain("claims_approval_guard");
@@ -127,6 +150,8 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER SEQUENCE claim_conditions_id_seq RESTART WITH 117",
     // The library of the second organisation ends at 20.
     "ALTER SEQUENCE condition_templates_id_seq RESTART WITH 21",
+    // The seed makes no links.
+    "ALTER SEQUENCE condition_documents_id_seq RESTART WITH 1",
   ]);
   const start = said.find(({ sql }) => sql.startsWith("INSERT INTO audit_log_start"));
   expect(start?.sql).toContain("now()");
@@ -295,11 +320,13 @@ test("seeds the conditions with every column, their moment and version included,
   expect(inserts).toHaveLength(2);
   for (const { sql, rows } of inserts) {
     expect(sql).toMatch(
-      /INSERT INTO claim_conditions \(id, tenant_id, claim_id, title, reason, blocking, owner_id, due_on, status, status_note, created_by, created_at, version, template_id\)/,
+      /INSERT INTO claim_conditions \(id, tenant_id, claim_id, title, reason, blocking, owner_id, due_on, status, status_note, created_by, created_at, version, template_id, evidence_count\)/,
     );
     expect(sql).toContain("created_at timestamptz");
     expect(rows.length).toBeGreaterThan(0);
-    for (const row of rows) expect(Object.keys(row)).toHaveLength(14);
+    for (const row of rows) expect(Object.keys(row)).toHaveLength(15);
+    // No seeded condition has a linked document.
+    for (const row of rows) expect(row.evidence_count).toBe(0);
   }
 });
 

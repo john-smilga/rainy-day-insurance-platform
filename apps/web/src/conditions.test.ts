@@ -13,16 +13,20 @@ import {
   conditionResultAfterLoad,
   CONDITIONS_NOT_AVAILABLE,
   CONDITIONS_UNCONFIRMED,
+  EVIDENCE_NOT_AVAILABLE,
   conditionStatusColor,
   conditionStatusLabel,
   isCondition,
   isConditionList,
+  isLinkedDocument,
   isOverdue,
   LIBRARY_REFUSED,
+  linkDocument,
   loadConditions,
   moveCondition,
   movesFor,
   TEMPLATE_TURNED_OFF,
+  unlinkDocument,
   waiveNoteError,
 } from "./conditions";
 
@@ -134,6 +138,21 @@ describe("a condition from the API", () => {
     expect(isCondition({ ...CONDITION, templateId: 3 })).toBe(true);
     expect(isCondition({ ...CONDITION, templateId: null })).toBe(true);
     expect(isCondition(CONDITION)).toBe(true);
+  });
+
+  it("is read with its linked documents, none, or without the key from an older API", () => {
+    const linked = { linkId: 5, documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-quote.pdf", linkedBy: "Avery Made-up", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 };
+    expect(isLinkedDocument(linked)).toBe(true);
+    expect(isLinkedDocument({ ...linked, linkedBy: null })).toBe(true);
+    for (const wrong of [{ linkId: 0 }, { linkId: "5" }, { documentId: 3 }, { fileName: null }, { linkedBy: 4 }, { linkedOn: undefined }, { uploadedAt: undefined }, { sizeBytes: "2048" }, { sizeBytes: 1.5 }]) {
+      expect(isLinkedDocument({ ...linked, ...wrong })).toBe(false);
+    }
+    expect(isLinkedDocument(null)).toBe(false);
+    expect(isCondition({ ...CONDITION, documents: [linked] })).toBe(true);
+    expect(isCondition({ ...CONDITION, documents: [] })).toBe(true);
+    expect(isCondition({ ...CONDITION, documents: [{ ...linked, linkId: 0 }] })).toBe(false);
+    expect(isCondition({ ...CONDITION, documents: linked })).toBe(false);
+    expect(isCondition({ ...CONDITION, documents: null })).toBe(false);
   });
 
   it("comes in a list with the possible owners, both of which must be there", () => {
@@ -283,6 +302,52 @@ describe("the writes", () => {
       answering(async () => Response.json(body, { status }));
       expect(await send()).toEqual(result);
     }
+  });
+
+  it("link a document with exactly its id, confirmed by that condition listing it", async () => {
+    const documentId = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+    const linked = { ...CONDITION, status: "received", version: 2, documents: [{ linkId: 5, documentId, fileName: "made-up-quote.pdf", linkedBy: "Avery Made-up", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 }] };
+    const fetch = answering(async () => Response.json(linked, { status: 201 }));
+    expect(await linkDocument(2, 7, 9, documentId)).toEqual({ kind: "changed", condition: linked });
+    const init = fetch.mock.calls[0]?.[1];
+    expect([fetch.mock.calls[0]?.[0], init?.method, init?.body]).toEqual(["/api/v1/organisations/2/claims/7/conditions/9/documents", "POST", JSON.stringify({ documentId })]);
+    // Already linked: the API answers 200 with the condition as it is.
+    answering(async () => Response.json(linked));
+    expect(await linkDocument(2, 7, 9, documentId)).toMatchObject({ kind: "changed" });
+    for (const answer of [{ ...linked, documents: [] }, { ...linked, id: 10 }, { ...linked, claimId: 8 }, CONDITION]) {
+      answering(async () => Response.json(answer, { status: 201 }));
+      expect(await linkDocument(2, 7, 9, documentId)).toEqual({ kind: "unconfirmed" });
+    }
+    answering(async () => Response.json(errorOf("too_many_links", "A condition can have up to 20 linked documents."), { status: 422 }));
+    expect(await linkDocument(2, 7, 9, documentId)).toEqual({ kind: "refused", message: "A condition can have up to 20 linked documents." });
+    answering(async () => Response.json(errorOf("unknown_document", "Choose a document of this claim.", "documentId"), { status: 422 }));
+    expect(await linkDocument(2, 7, 9, documentId)).toEqual({ kind: "refused", message: "Choose a document of this claim.", field: "documentId" });
+  });
+
+  it("say the evidence is not available on a 404 of a link or a removal, never that the conditions went", async () => {
+    for (const send of [() => linkDocument(2, 7, 9, "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4"), () => unlinkDocument(2, 7, 9, 5)]) {
+      answering(async () => Response.json(errorOf("not_found", "Not found."), { status: 404 }));
+      expect(await send()).toEqual({ kind: "evidence-not-available" });
+    }
+    expect(conditionMessage({ kind: "evidence-not-available" })).toBe(EVIDENCE_NOT_AVAILABLE);
+  });
+
+  it("remove a link with a DELETE and no body, confirmed by that condition without the link", async () => {
+    const without = { ...CONDITION, documents: [] };
+    const fetch = answering(async () => Response.json(without));
+    expect(await unlinkDocument(2, 7, 9, 5)).toEqual({ kind: "changed", condition: without });
+    const init = fetch.mock.calls[0]?.[1];
+    expect([fetch.mock.calls[0]?.[0], init?.method, init?.body]).toEqual(["/api/v1/organisations/2/claims/7/conditions/9/documents/5", "DELETE", undefined]);
+    expect(new Headers(init?.headers).get("content-type")).toBeNull();
+    const still = { ...CONDITION, documents: [{ linkId: 5, documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-quote.pdf", linkedBy: null, linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 }] };
+    for (const answer of [still, CONDITION, { ...without, id: 10 }, { ...without, claimId: 8 }]) {
+      answering(async () => Response.json(answer));
+      expect(await unlinkDocument(2, 7, 9, 5)).toEqual({ kind: "unconfirmed" });
+    }
+    answering(async () => Response.json(errorOf("condition_changed", "Made up."), { status: 409 }));
+    expect(await unlinkDocument(2, 7, 9, 5)).toEqual({ kind: "condition-changed" });
+    answering(async () => Response.json(errorOf("not_found", "Not found."), { status: 404 }));
+    expect(await unlinkDocument(2, 7, 9, 5)).toEqual({ kind: "evidence-not-available" });
   });
 
   it("are unconfirmed when no answer comes", async () => {

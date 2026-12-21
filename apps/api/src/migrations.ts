@@ -25,7 +25,9 @@ type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly 
  * migrations, so none of them is here. A claim starts at the stage of the column's default; a trigger allows only the
  * listed moves of the stage. The status and version of a new condition are the database's: it starts open at version 1,
  * at the moment of the database, and only its status, note, owner and due day change. A new library entry is active at
- * version 1 with the moment of the database; what it holds and whether it is active change.
+ * version 1 with the moment of the database; what it holds and whether it is active change. A link of a document to a
+ * condition gets its moments from the database, and is only ever marked removed; the number of a condition's links is
+ * moved by a trigger that runs as its owner.
  */
 export const API_WRITES: readonly Write[] = [
   {
@@ -48,10 +50,12 @@ export const API_WRITES: readonly Write[] = [
   { privilege: "UPDATE", table: "claim_conditions", columns: ["status", "status_note", "owner_id", "due_on"] },
   { privilege: "INSERT", table: "condition_templates", columns: ["tenant_id", "title", "reason", "blocking", "due_in_days"] },
   { privilege: "UPDATE", table: "condition_templates", columns: ["title", "reason", "blocking", "due_in_days", "active"] },
+  { privilege: "INSERT", table: "condition_documents", columns: ["tenant_id", "claim_id", "condition_id", "document_id", "linked_by"] },
+  { privilege: "UPDATE", table: "condition_documents", columns: ["unlinked_by"] },
 ];
 
 /** The sequences of the identity columns the API's user fills: enough to number a new row, not to move the numbers. */
-export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq", "condition_templates_id_seq"] as const;
+export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq", "condition_templates_id_seq", "condition_documents_id_seq"] as const;
 
 const AUDIT_FUNCTIONS = [
   "public.audit_write(integer, text, text, text, integer, jsonb, jsonb)",
@@ -94,6 +98,22 @@ const LIBRARY_TRIGGERS = [
 
 /** The version of a library entry is moved by a trigger that runs as the caller, so it is only checked to be on. */
 const LIBRARY_GUARD = [["condition_templates", "condition_templates_version"]] as const;
+
+/**
+ * The functions and triggers of the links' history and of the evidence step, held to the same rules, once the table of
+ * the links is there.
+ */
+const EVIDENCE_FUNCTIONS = ["public.audit_condition_document_insert()", "public.audit_condition_document_update()", "public.condition_document_evidence()"] as const;
+
+const EVIDENCE_TRIGGERS = [
+  ["condition_documents", "audit_condition_documents_insert"],
+  ["condition_documents", "audit_condition_documents_update"],
+  ["condition_documents", "condition_documents_step_insert"],
+  ["condition_documents", "condition_documents_step_update"],
+] as const;
+
+/** The guard of the links runs as the caller, so it is only checked to be on: without it, the locks and rules are gone. */
+const EVIDENCE_GUARD = [["condition_documents", "condition_documents_guard"]] as const;
 
 const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
 
@@ -259,6 +279,27 @@ const LIBRARY_SETUP = `
     ${allOn(LIBRARY_GUARD)} AS "guardOn"
 `;
 
+const evidencePresence = z.object({ evidenceTable: z.boolean(), countColumn: z.boolean(), functions: z.boolean(), evidenceRan: z.boolean() });
+
+// Whether the evidence's migration ran comes from its moment in the journal ($1), nothing when the journal lacks it.
+const EVIDENCE_PRESENCE = `
+  SELECT
+    to_regclass('public.condition_documents') IS NOT NULL AS "evidenceTable",
+    EXISTS (
+      SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'claim_conditions' AND column_name = 'evidence_count'
+    ) AS "countColumn",
+    ${allThere(EVIDENCE_FUNCTIONS)} AS functions,
+    $1::bigint IS NOT NULL AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS "evidenceRan"
+`;
+
+const EVIDENCE_SETUP = `
+  SELECT
+    ${callsAny(EVIDENCE_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(EVIDENCE_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(EVIDENCE_TRIGGERS)} AS "triggersOn",
+    ${allOn(EVIDENCE_GUARD)} AS "guardOn"
+`;
+
 const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
 
 /**
@@ -267,10 +308,17 @@ const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean
  * Whether each must be there comes from the migrations the database ran: once the one that makes the history has run
  * (`auditMigration`, its moment in the journal), anything of the history missing is refused, and once the one of the
  * conditions has run (`conditionMigration`), anything of the conditions too. Before that, nothing more is asked of
- * them. Those of the library are asked for once its table is there. Throws naming the first rule that fails, never a
- * value.
+ * them. Those of the library are asked for once its table is there. Once the migration of the links of documents to
+ * conditions has run (`evidenceMigration`), their table and the count of a condition's links must be there; before
+ * that, they are asked for once their table is. Throws naming the first rule that fails, never a value.
  */
-export async function checkAuditSetup(query: Query, user: string, auditMigration: number | undefined, conditionMigration: number | undefined): Promise<void> {
+export async function checkAuditSetup(
+  query: Query,
+  user: string,
+  auditMigration: number | undefined,
+  conditionMigration: number | undefined,
+  evidenceMigration: number | undefined,
+): Promise<void> {
   if (auditMigration === undefined) return;
   const { rows } = await query(
     `SELECT
@@ -316,13 +364,25 @@ export async function checkAuditSetup(query: Query, user: string, auditMigration
   if (!guarded.guardOn) fail("the guard of the conditions is missing or off");
   // A database migrated up to a migration before the library has none of these yet.
   const library = libraryPresence.parse((await query(LIBRARY_PRESENCE)).rows[0]);
-  if (!library.libraryTable) return;
-  if (!library.functions) fail("a function of the library is missing");
-  const kept = conditionAnswers.parse((await query(LIBRARY_SETUP, [user])).rows[0]);
-  if (kept.callsFunction) fail("the API's user can call a function of the library");
-  if (!kept.functionsSafe) fail("a function of the library is not owned by the main user with a fixed search path");
-  if (!kept.triggersOn) fail("a trigger of the library is missing or off");
-  if (!kept.guardOn) fail("the version of the library is missing or off");
+  if (library.libraryTable) {
+    if (!library.functions) fail("a function of the library is missing");
+    const kept = conditionAnswers.parse((await query(LIBRARY_SETUP, [user])).rows[0]);
+    if (kept.callsFunction) fail("the API's user can call a function of the library");
+    if (!kept.functionsSafe) fail("a function of the library is not owned by the main user with a fixed search path");
+    if (!kept.triggersOn) fail("a trigger of the library is missing or off");
+    if (!kept.guardOn) fail("the version of the library is missing or off");
+  }
+  // A database migrated up to a migration before the links has none of these yet; one that ran it has both.
+  const evidence = evidencePresence.parse((await query(EVIDENCE_PRESENCE, [evidenceMigration ?? null])).rows[0]);
+  if (evidence.evidenceRan && !evidence.evidenceTable) fail("the table of the evidence is missing");
+  if (evidence.evidenceRan && !evidence.countColumn) fail("the count of the evidence is missing");
+  if (!evidence.evidenceTable) return;
+  if (!evidence.functions) fail("a function of the evidence is missing");
+  const linked = conditionAnswers.parse((await query(EVIDENCE_SETUP, [user])).rows[0]);
+  if (linked.callsFunction) fail("the API's user can call a function of the evidence");
+  if (!linked.functionsSafe) fail("a function of the evidence is not owned by the main user with a fixed search path");
+  if (!linked.triggersOn) fail("a trigger of the evidence is missing or off");
+  if (!linked.guardOn) fail("the guard of the evidence is missing or off");
 }
 
 const auditEntry = z.object({ tag: z.string(), when: z.int().min(0) });
@@ -340,11 +400,17 @@ export const AUDIT_MIGRATION = "0010_audit_log";
 /** The migration that makes the conditions. */
 export const CONDITION_MIGRATION = "0013_claim_conditions";
 
+/** The migration that links documents to conditions. */
+export const EVIDENCE_MIGRATION = "0015_condition_evidence";
+
 /** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
 export const auditMigrationMoment = (contents: unknown) => migrationMoment(contents, AUDIT_MIGRATION);
 
 /** The moment of the migration that makes the conditions, from Drizzle's journal, or nothing when the journal lacks it. */
 export const conditionMigrationMoment = (contents: unknown) => migrationMoment(contents, CONDITION_MIGRATION);
+
+/** The moment of the migration that links documents to conditions, from Drizzle's journal, or nothing when it lacks it. */
+export const evidenceMigrationMoment = (contents: unknown) => migrationMoment(contents, EVIDENCE_MIGRATION);
 
 const sameList = (first: readonly string[], second: readonly string[]) => JSON.stringify(first.toSorted()) === JSON.stringify(second.toSorted());
 

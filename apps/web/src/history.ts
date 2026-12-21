@@ -182,6 +182,10 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       const note = textOf(after, "statusNote");
       return note === undefined ? { text } : { text, detail: `Note: ${note}` };
     }
+    case "condition.document_linked":
+      return { text: `${actor} linked ${documentNamed(after)} to ${conditionNamed(after)}.` };
+    case "condition.document_unlinked":
+      return { text: `${actor} removed ${documentNamed(after)} from ${conditionNamed(after)}.` };
     case "condition.details_changed": {
       const text = `${actor} changed ${conditionNamed(after, before)}.`;
       const detail = conditionChanges(before, after, name);
@@ -221,6 +225,12 @@ function changedFacts(before: Record<string, unknown> | null, after: Record<stri
 const conditionNamed = (after: Record<string, unknown> | null, before: Record<string, unknown> | null = null) => {
   const title = textOf(after, "title") ?? textOf(before, "title");
   return title === undefined ? "a condition" : `the condition "${title}"`;
+};
+
+/** The document an entry is about, by its file name in quotes, or "a document". */
+const documentNamed = (after: Record<string, unknown> | null) => {
+  const fileName = textOf(after, "fileName");
+  return fileName === undefined ? "a document" : `the document "${fileName}"`;
 };
 
 /** An owner of a condition in words: a name, or "Unassigned" for nobody. */

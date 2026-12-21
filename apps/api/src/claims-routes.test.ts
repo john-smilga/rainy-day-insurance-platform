@@ -143,9 +143,17 @@ const CONDITION: Condition = {
   createdOn: "2026-12-20",
   version: 1,
   templateId: null,
+  documents: [],
 };
 
-/** Conditions of claim 4 of organisation 1: version 1 of condition 9 changes, any other version changes nothing. */
+/** A made-up document of claim 4, linked to condition 9 by link 5. */
+const DOCUMENT_ID = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+const LINKED = { linkId: 5, documentId: DOCUMENT_ID, fileName: "made-up-quote.pdf", linkedBy: "Avery Made-up", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 };
+
+/**
+ * Conditions of claim 4 of organisation 1: version 1 of condition 9 changes, any other version changes nothing. The
+ * claim's one document links to it, and link 5 is removed from it.
+ */
 function someConditions(): ConditionStore {
   const onClaim = (tenant: number, claimId: number) => tenant === 1 && claimId === CLAIM.id;
   return {
@@ -161,6 +169,16 @@ function someConditions(): ConditionStore {
     move: vi.fn(async (tenant: number, claimId: number, id: number, move: ConditionMove, version: number) =>
       onClaim(tenant, claimId) && id === CONDITION.id && version === CONDITION.version && move.from === CONDITION.status ? { ...CONDITION, status: move.to, version: 2 } : undefined,
     ),
+    link: vi.fn(async (tenant: number, claimId: number, id: number, documentId: string) =>
+      onClaim(tenant, claimId) && id === CONDITION.id && documentId === DOCUMENT_ID ? { ...CONDITION, status: "received", version: 2, documents: [LINKED] } : undefined,
+    ),
+    unlink: vi.fn(async (tenant: number, claimId: number, id: number, linkId: number) =>
+      onClaim(tenant, claimId) && id === CONDITION.id && linkId === LINKED.linkId ? { ...CONDITION, version: 2 } : undefined,
+    ),
+    findLink: vi.fn(async (tenant: number, claimId: number, id: number, linkId: number) =>
+      onClaim(tenant, claimId) && id === CONDITION.id && linkId === LINKED.linkId ? { removed: false } : undefined,
+    ),
+    hasDocument: vi.fn(async (tenant: number, claimId: number, documentId: string) => onClaim(tenant, claimId) && documentId === DOCUMENT_ID),
   };
 }
 
@@ -881,6 +899,93 @@ describe("the condition routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app, "avery@example.com");
     expect((await request(app).get(CONDITIONS).set("Cookie", cookie)).status).toBe(404);
+  });
+});
+
+describe("the evidence routes", () => {
+  const LINKS = `${LIST}/4/conditions/9/documents`;
+  const WRITES = [
+    { name: "a link", method: "post", path: LINKS, body: { documentId: DOCUMENT_ID }, store: "link" },
+    { name: "a removal", method: "delete", path: `${LINKS}/5`, body: undefined, store: "unlink" },
+  ] as const;
+  const send = (app: ReturnType<typeof appWith>, write: (typeof WRITES)[number]) => (write.method === "post" ? request(app).post(write.path) : request(app).delete(write.path));
+
+  it("links with 201 and removes with 200, each answering the whole condition, never kept", async () => {
+    for (const [write, status, body] of [
+      [WRITES[0], 201, { ...CONDITION, status: "received", version: 2, documents: [LINKED] }],
+      [WRITES[1], 200, { ...CONDITION, version: 2 }],
+    ] as const) {
+      const conditions = someConditions();
+      const app = appWith(oneClaim(), undefined, conditions);
+      const { cookie, csrf } = await signIn(app, "avery@example.com");
+      const sent = send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf);
+      const res = write.body === undefined ? await sent : await sent.send(write.body);
+      expect([res.status, res.headers["cache-control"], res.body]).toEqual([status, "no-store", body]);
+    }
+  });
+
+  it("answers a document linked already with 200 and the condition", async () => {
+    const conditions = someConditions();
+    const stored = { ...CONDITION, status: "received", documents: [LINKED] };
+    conditions.link = vi.fn(async () => undefined);
+    conditions.find = vi.fn(async () => stored);
+    const app = appWith(oneClaim(), undefined, conditions);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).post(LINKS).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ documentId: DOCUMENT_ID });
+    expect([res.status, res.body]).toEqual([200, stored]);
+  });
+
+  it("answers a decided claim with 409 and a document of another claim with 422, in exactly the error shape", async () => {
+    const decided = oneClaim();
+    decided.find = vi.fn(async () => ({ ...CLAIM, status: "rejected" as const }));
+    const app = appWith(decided, undefined, someConditions());
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const late = await request(app).post(LINKS).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ documentId: "6f1c2e3d-4a5b-4c6d-8e7f-8091a2b3c4d5" });
+    expect([late.status, late.body]).toEqual([409, { error: { code: "already_decided", message: "Someone already decided this claim." } }]);
+    const other = appWith(oneClaim(), undefined, someConditions());
+    const signed = await signIn(other, "avery@example.com");
+    const unknown = await request(other).post(LINKS).set("Cookie", signed.cookie).set("X-CSRF-Token", signed.csrf).send({ documentId: "6f1c2e3d-4a5b-4c6d-8e7f-8091a2b3c4d5" });
+    expect([unknown.status, unknown.body]).toEqual([422, { error: { code: "unknown_document", message: "Choose a document of this claim.", field: "documentId" } }]);
+  });
+
+  for (const write of WRITES) {
+    it(`refuses ${write.name} without the CSRF token, without a session, and as a form, and writes nothing`, async () => {
+      const conditions = someConditions();
+      const app = appWith(oneClaim(), undefined, conditions);
+      const { cookie, csrf } = await signIn(app, "avery@example.com");
+      const noToken = await send(app, write).set("Cookie", cookie);
+      expect(noToken.status).toBe(403);
+      expectErrorShape(noToken.body, "csrf_failed");
+      const noSession = await send(app, write).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf);
+      expect(noSession.status).toBe(401);
+      expectErrorShape(noSession.body, "not_signed_in");
+      const form = await send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("documentId=made-up");
+      expect(form.status).toBe(415);
+      expectErrorShape(form.body, "unsupported_body");
+      expect(conditions[write.store]).not.toHaveBeenCalled();
+    });
+  }
+
+  it("refuses a removal that carries a JSON body, and removes nothing", async () => {
+    const conditions = someConditions();
+    const app = appWith(oneClaim(), undefined, conditions);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    for (const body of [{ linkId: 6 }, {}]) {
+      const res = await request(app).delete(`${LINKS}/5`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(body);
+      expect([res.status, res.body]).toEqual([400, { error: { code: "bad_request", message: "This request takes no body." } }]);
+    }
+    expect(conditions.unlink).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 for a link that is not on the condition, and for another organisation, and writes nothing", async () => {
+    const conditions = someConditions();
+    const app = appWith(oneClaim(), undefined, conditions);
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    expect((await request(app).delete(`${LINKS}/6`).set("Cookie", cookie).set("X-CSRF-Token", csrf)).status).toBe(404);
+    const riley = await signIn(app, "riley@example.com");
+    const res = await request(app).post(LINKS).set("Cookie", riley.cookie).set("X-CSRF-Token", riley.csrf).send({ documentId: DOCUMENT_ID });
+    expect(res.status).toBe(404);
+    expect(conditions.link).not.toHaveBeenCalled();
   });
 });
 

@@ -23,6 +23,9 @@ export const CONDITION_LIMIT = 50;
 export const TITLE_LIMIT = 120;
 export const REASON_LIMIT = 1_000;
 
+/** The most documents linked to one condition at once. */
+export const LINK_LIMIT = 20;
+
 /** The latest due day this API takes. */
 export const LATEST_DUE = "2100-12-31";
 
@@ -53,6 +56,21 @@ export const CONDITION_MOVES: readonly ConditionMove[] = [
 export const moveFor = (from: ConditionStatus, to: ConditionStatus): ConditionMove | undefined =>
   CONDITION_MOVES.find((move) => move.from === from && move.to === to);
 
+/** A document linked to a condition as evidence, by the link that holds it. */
+export type LinkedDocument = {
+  /** The link's own id: a removal names it, so it never removes a newer link of the same document. */
+  linkId: number;
+  documentId: string;
+  fileName: string;
+  /** The name of the person who linked it. */
+  linkedBy: string | null;
+  /** The day it was linked, in UTC. */
+  linkedOn: string;
+  /** When the document was uploaded, as the document list gives it, and its size: they tell apart files of one name. */
+  uploadedAt: string;
+  sizeBytes: number;
+};
+
 /** A condition as the API gives it. People are named, never by email. */
 export type Condition = {
   id: number;
@@ -76,6 +94,8 @@ export type Condition = {
   version: number;
   /** The library entry it started from, whose values were copied, or nothing for one typed by hand. */
   templateId: number | null;
+  /** The documents linked to it now, oldest first. */
+  documents: LinkedDocument[];
 };
 
 /** A person who may own a condition. */
@@ -162,6 +182,8 @@ const changeBody = z.strictObject({ version, ownerId: personId.optional(), dueOn
 
 const moveBody = z.strictObject({ status, currentStatus: status, version, note: note.optional() });
 
+const linkBody = z.strictObject({ documentId: z.uuid() });
+
 /** A due day from today to the latest one, or none. */
 const dueInRange = (day: string | null | undefined, today: string) => day === undefined || day === null || (day >= today && day <= LATEST_DUE);
 
@@ -199,6 +221,17 @@ export function readConditionMove(
   const written = parsed.data.note || null;
   if (move.needsNote && written === null) return { ok: false, answer: badInput("note", "Say why the condition is waived.") };
   return { ok: true, move, version: parsed.data.version, note: written };
+}
+
+/**
+ * The body of a link, checked: the id of a document, in lowercase, as the database writes a uuid as text. So the store
+ * and the comparison with the links already there never miss a document sent in capitals.
+ */
+export function readLink(body: unknown): { ok: true; documentId: string } | { ok: false; answer: ErrorAnswer } {
+  const parsed = linkBody.safeParse(body);
+  if (parsed.success) return { ok: true, documentId: parsed.data.documentId.toLowerCase() };
+  if (parsed.error.issues.some((issue) => issue.code === "unrecognized_keys")) return { ok: false, answer: badInput() };
+  return { ok: false, answer: apiError("bad_request", { field: "documentId", message: "Choose a document of this claim." }) };
 }
 
 const todayOf = (now: () => Date) => now().toISOString().slice(0, 10);
@@ -343,4 +376,85 @@ export async function answerConditionMove(
   if (!again.ok) return again.answer;
   // Still allowed, so the condition moved away and back while this move waited.
   return apiError("condition_changed");
+}
+
+/**
+ * Links a document of the claim to one of its conditions, by the signed-in person, while the condition is open or
+ * received and the claim undecided. The database moves an open condition to received in the same transaction. It is
+ * linked first; only when nothing was linked are the reasons looked up, in this order: no such condition on that claim,
+ * a decided claim, a condition cleared or waived, a document not of this claim, a document linked already (answered
+ * 200 with the condition), a condition with the most links, and a person removed or without the permission a moment ago.
+ */
+export async function answerLinking(
+  email: string,
+  organisationId: unknown,
+  claimId: unknown,
+  conditionId: unknown,
+  body: unknown,
+  { find, claims, conditions }: ConditionParts,
+): Promise<Answer<Condition>> {
+  const checked = await checkOrganisation(email, organisationId, find, "conditions.manage");
+  if (!checked.ok) return checked.answer;
+  const id = readId(claimId);
+  const condition = readId(conditionId);
+  if (id === undefined || condition === undefined) return apiError("not_found");
+  const read = readLink(body);
+  if (!read.ok) return read.answer;
+  const actor = { kind: "person" as const, personId: checked.personId };
+  const linked = await conditions.link(checked.id, id, condition, read.documentId, email, rolesWith("conditions.manage"), actor);
+  if (linked !== undefined) return { status: 201, body: linked };
+  const stored = await conditions.find(checked.id, id, condition);
+  if (stored === undefined) return apiError("not_found");
+  const claim = await claims.find(checked.id, id);
+  if (claim === undefined) return apiError("not_found");
+  if (!UNDECIDED.includes(claim.status)) return apiError("already_decided");
+  if (!OPEN_STATUSES.some((open) => open === stored.status)) return apiError("condition_changed");
+  if (!(await conditions.hasDocument(checked.id, id, read.documentId))) return apiError("unknown_document", { field: "documentId" });
+  // The membership and role are read again, so someone removed or without the permission a moment ago never sees the
+  // condition, not even when the document was linked already.
+  if (stored.documents.some((document) => document.documentId === read.documentId)) {
+    const again = await checkOrganisation(email, organisationId, find, "conditions.manage");
+    return again.ok ? { status: 200, body: stored } : again.answer;
+  }
+  if (stored.documents.length >= LINK_LIMIT) return apiError("too_many_links");
+  const again = await checkOrganisation(email, organisationId, find, "conditions.manage");
+  return again.ok ? apiError("no_organisation") : again.answer;
+}
+
+/**
+ * Removes one link of a document from a condition, named by its id inside the organisation, claim and condition of the
+ * address, by the signed-in person, while the condition is open or received and the claim undecided. The link stays,
+ * marked removed, and the status stays as it is. Only when nothing was removed are the reasons looked up, in this order:
+ * no such condition on that claim, no link of that id on that condition, a decided claim, a condition cleared or
+ * waived, a link removed already (answered 200 with the condition), and a person removed or without the permission a
+ * moment ago.
+ */
+export async function answerUnlinking(
+  email: string,
+  organisationId: unknown,
+  claimId: unknown,
+  conditionId: unknown,
+  linkId: unknown,
+  { find, claims, conditions }: ConditionParts,
+): Promise<Answer<Condition>> {
+  const checked = await checkOrganisation(email, organisationId, find, "conditions.manage");
+  if (!checked.ok) return checked.answer;
+  const id = readId(claimId);
+  const condition = readId(conditionId);
+  const link = readId(linkId);
+  if (id === undefined || condition === undefined || link === undefined) return apiError("not_found");
+  const actor = { kind: "person" as const, personId: checked.personId };
+  const unlinked = await conditions.unlink(checked.id, id, condition, link, email, rolesWith("conditions.manage"), actor);
+  if (unlinked !== undefined) return { status: 200, body: unlinked };
+  const stored = await conditions.find(checked.id, id, condition);
+  if (stored === undefined) return apiError("not_found");
+  const found = await conditions.findLink(checked.id, id, condition, link);
+  if (found === undefined) return apiError("not_found");
+  const claim = await claims.find(checked.id, id);
+  if (claim === undefined) return apiError("not_found");
+  if (!UNDECIDED.includes(claim.status)) return apiError("already_decided");
+  if (!OPEN_STATUSES.some((open) => open === stored.status)) return apiError("condition_changed");
+  const again = await checkOrganisation(email, organisationId, find, "conditions.manage");
+  if (!again.ok) return again.answer;
+  return found.removed ? { status: 200, body: stored } : apiError("no_organisation");
 }

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { audited, type AuditActor } from "./audit.js";
 import { isRefusal } from "./claims.js";
-import { type Condition, CONDITION_LIMIT, type ConditionChange, type ConditionMove, type ConditionOwner, type NewCondition } from "./conditions.js";
+import { type Condition, CONDITION_LIMIT, type ConditionChange, type ConditionMove, type ConditionOwner, LINK_LIMIT, type NewCondition } from "./conditions.js";
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 import { currentRequestId } from "./log.js";
@@ -59,15 +59,60 @@ export type ConditionStore = {
     roles: readonly Role[],
     actor: AuditActor,
   ): Promise<Condition | undefined>;
+  /**
+   * Links a document of the claim to a condition of it that is open or received, on an undecided claim, by a person of
+   * the organisation with one of `roles`, while the condition has fewer than the most links. Nothing when nothing was
+   * linked, also when the pair is linked already.
+   */
+  link(
+    organisationId: number,
+    claimId: number,
+    conditionId: number,
+    documentId: string,
+    linkerEmail: string,
+    roles: readonly Role[],
+    actor: AuditActor,
+  ): Promise<Condition | undefined>;
+  /**
+   * Marks the link of this id removed, when it is a live link of that condition, claim and organisation, the condition
+   * is open or received and the claim undecided, by a person of the organisation with one of `roles`. Nothing when
+   * nothing was removed.
+   */
+  unlink(
+    organisationId: number,
+    claimId: number,
+    conditionId: number,
+    linkId: number,
+    unlinkerEmail: string,
+    roles: readonly Role[],
+    actor: AuditActor,
+  ): Promise<Condition | undefined>;
+  /** The link of this id, only on that condition, claim and organisation, with whether it was removed. */
+  findLink(organisationId: number, claimId: number, conditionId: number, linkId: number): Promise<{ removed: boolean } | undefined>;
+  /** Whether the claim of the organisation has a document of this id. */
+  hasDocument(organisationId: number, claimId: number, documentId: string): Promise<boolean>;
 };
 
-// Every read names the organisation and the claim, and the people are looked up inside the same organisation.
+// Every read names the organisation and the claim, and the people are looked up inside the same organisation. A
+// condition comes with its live links, oldest first.
 const SELECT = `
   SELECT claim_conditions.id, claim_conditions.claim_id AS "claimId", claim_conditions.title, claim_conditions.reason, claim_conditions.blocking,
     claim_conditions.status, claim_conditions.status_note AS "statusNote", claim_conditions.owner_id AS "ownerId", owners.name AS owner,
     claim_conditions.due_on::text AS "dueOn", creators.name AS "createdBy",
     to_char(claim_conditions.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "createdOn", claim_conditions.version,
-    claim_conditions.template_id AS "templateId"
+    claim_conditions.template_id AS "templateId",
+    (
+      SELECT coalesce(json_agg(json_build_object(
+        'linkId', links.id, 'documentId', links.document_id, 'fileName', linked.file_name, 'linkedBy', linkers.name,
+        'linkedOn', to_char(links.linked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
+        'uploadedAt', to_char(linked.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'sizeBytes', linked.size_bytes
+      ) ORDER BY links.linked_at, links.id), '[]')
+      FROM condition_documents AS links
+      JOIN documents AS linked ON linked.tenant_id = links.tenant_id AND linked.claim_id = links.claim_id AND linked.id = links.document_id
+      LEFT JOIN people AS linkers ON linkers.tenant_id = links.tenant_id AND linkers.id = links.linked_by
+      WHERE links.tenant_id = claim_conditions.tenant_id AND links.claim_id = claim_conditions.claim_id AND links.condition_id = claim_conditions.id
+        AND links.unlinked_at IS NULL
+    ) AS documents
   FROM claim_conditions
   LEFT JOIN people AS owners ON owners.tenant_id = claim_conditions.tenant_id AND owners.id = claim_conditions.owner_id
   LEFT JOIN people AS creators ON creators.tenant_id = claim_conditions.tenant_id AND creators.id = claim_conditions.created_by
@@ -149,6 +194,61 @@ const MOVE = `
   RETURNING claim_conditions.id
 `;
 
+// One statement: the condition, its claim, the document and the person who links are all looked up inside the
+// organisation and the claim, and only a condition that is open or received, of an undecided claim, with fewer than the
+// most links takes one. The guard of the database locks the condition, checks all this again, skips a pair linked
+// already and counts again; a trigger then moves the condition and the history records both. A pair linked at the same
+// moment by someone else adds nothing.
+const LINK = `
+  INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by)
+  SELECT claim_conditions.tenant_id, claim_conditions.claim_id, claim_conditions.id, documents.id, linkers.id
+  FROM claim_conditions
+  JOIN claims ON claims.tenant_id = claim_conditions.tenant_id AND claims.id = claim_conditions.claim_id
+  JOIN documents ON documents.tenant_id = $1 AND documents.claim_id = $2 AND documents.id = $4::uuid
+  JOIN people AS linkers ON linkers.tenant_id = $1 AND linkers.email = $5 AND linkers.role = ANY($6::text[])
+  WHERE claim_conditions.tenant_id = $1 AND claim_conditions.claim_id = $2 AND claim_conditions.id = $3
+    AND claim_conditions.status IN ('open', 'received') AND claims.status IN ('open', 'in review')
+    AND (SELECT count(*) FROM condition_documents AS live WHERE live.tenant_id = $1 AND live.condition_id = $3 AND live.unlinked_at IS NULL) < ${LINK_LIMIT}
+  ON CONFLICT (tenant_id, condition_id, document_id) WHERE unlinked_at IS NULL DO NOTHING
+  RETURNING id
+`;
+
+// One statement: the link of this id is looked up inside the organisation, the claim and the condition of the address,
+// so a removal never reaches a newer link of the same document. Only a live link of a condition that is open or
+// received, of an undecided claim, is marked removed. The database sets the moment and moves the condition.
+const UNLINK = `
+  UPDATE condition_documents
+  SET unlinked_by = unlinkers.id
+  FROM claim_conditions, claims, people AS unlinkers
+  WHERE condition_documents.id = $4 AND condition_documents.tenant_id = $1 AND condition_documents.claim_id = $2
+    AND condition_documents.condition_id = $3 AND condition_documents.unlinked_at IS NULL
+    AND claim_conditions.tenant_id = $1 AND claim_conditions.claim_id = $2 AND claim_conditions.id = $3
+    AND claim_conditions.status IN ('open', 'received')
+    AND claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')
+    AND unlinkers.tenant_id = $1 AND unlinkers.email = $5 AND unlinkers.role = ANY($6::text[])
+  RETURNING condition_documents.id
+`;
+
+const FIND_LINK = `
+  SELECT unlinked_at IS NOT NULL AS removed
+  FROM condition_documents
+  WHERE tenant_id = $1 AND claim_id = $2 AND condition_id = $3 AND id = $4
+`;
+
+const HAS_DOCUMENT = `
+  SELECT EXISTS (SELECT 1 FROM documents WHERE tenant_id = $1 AND claim_id = $2 AND id = $3::uuid) AS found
+`;
+
+const linkedRow = z.object({
+  linkId: z.int(),
+  documentId: z.string(),
+  fileName: z.string(),
+  linkedBy: z.string().nullable(),
+  linkedOn: z.string(),
+  uploadedAt: z.string(),
+  sizeBytes: z.int(),
+});
+
 const conditionRow = z.object({
   id: z.int(),
   claimId: z.int(),
@@ -165,6 +265,7 @@ const conditionRow = z.object({
   createdOn: z.string(),
   version: z.int().min(1),
   templateId: z.int().nullable(),
+  documents: z.array(linkedRow),
 });
 
 const ownerRow = z.object({ id: z.int(), name: z.string(), role: z.enum(ROLES) });
@@ -172,23 +273,29 @@ const ownerRow = z.object({ id: z.int(), name: z.string(), role: z.enum(ROLES) }
 const readRows = (rows: unknown[]): Condition[] => rows.map((row) => conditionRow.parse(row));
 
 /**
+ * The refusals of the guards when a write waited for a lock and then found the claim decided, the condition no longer
+ * open or received, or the most links reached. Each gives nothing, as when the statement found it so itself.
+ */
+const REFUSALS = ["claim_conditions_claim_undecided", "condition_documents_claim_undecided", "condition_documents_condition_open", "condition_documents_limit"];
+
+/**
  * The conditions in the database. Every write runs in a transaction of its own, which tells the triggers who writes and
- * in which request, and reads its answer on the same connection. A claim decided while the write waited for its lock
- * is refused by the database, which gives nothing, as when the statement found it decided.
+ * in which request, and reads its answer on the same connection.
  */
 export function createConditionStore(query: Query, transaction: Transaction, requestId: () => string | undefined = currentRequestId): ConditionStore {
-  const write = async (organisationId: number, claimId: number, actor: AuditActor, sql: string, values: unknown[], lockClaim = false) => {
+  // The answer is the condition the statement wrote, or, for a link, the condition given.
+  const write = async (organisationId: number, claimId: number, actor: AuditActor, sql: string, values: unknown[], lockClaim = false, conditionId?: number) => {
     try {
       return await audited(transaction, actor, requestId(), async (inside) => {
         if (lockClaim) await inside(LOCK_CLAIM, [organisationId, claimId]);
         const { rows } = await inside(sql, values);
         const written = z.array(z.object({ id: z.int() })).parse(rows)[0];
         if (written === undefined) return undefined;
-        const { rows: fresh } = await inside(FIND, [organisationId, claimId, written.id]);
+        const { rows: fresh } = await inside(FIND, [organisationId, claimId, conditionId ?? written.id]);
         return readRows(fresh)[0];
       });
     } catch (error) {
-      if (isRefusal(error, "claim_conditions_claim_undecided")) return undefined;
+      if (REFUSALS.some((constraint) => isRefusal(error, constraint))) return undefined;
       throw error;
     }
   };
@@ -228,6 +335,21 @@ export function createConditionStore(query: Query, transaction: Transaction, req
     move(organisationId, claimId, conditionId, { from, to }, version, note, moverEmail, roles, actor) {
       const values = [organisationId, claimId, conditionId, version, to, note, from, moverEmail.trim().toLowerCase(), roles];
       return write(organisationId, claimId, actor, MOVE, values);
+    },
+    link(organisationId, claimId, conditionId, documentId, linkerEmail, roles, actor) {
+      return write(organisationId, claimId, actor, LINK, [organisationId, claimId, conditionId, documentId, linkerEmail.trim().toLowerCase(), roles], false, conditionId);
+    },
+    unlink(organisationId, claimId, conditionId, linkId, unlinkerEmail, roles, actor) {
+      return write(organisationId, claimId, actor, UNLINK, [organisationId, claimId, conditionId, linkId, unlinkerEmail.trim().toLowerCase(), roles], false, conditionId);
+    },
+    async findLink(organisationId, claimId, conditionId, linkId) {
+      const { rows } = await query(FIND_LINK, [organisationId, claimId, conditionId, linkId]);
+      const found = z.array(z.object({ removed: z.boolean() })).parse(rows)[0];
+      return found === undefined ? undefined : { removed: found.removed };
+    },
+    async hasDocument(organisationId, claimId, documentId) {
+      const { rows } = await query(HAS_DOCUMENT, [organisationId, claimId, documentId]);
+      return z.object({ found: z.boolean() }).parse(rows[0]).found;
     },
   };
 }

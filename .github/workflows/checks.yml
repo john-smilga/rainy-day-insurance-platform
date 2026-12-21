@@ -259,7 +259,7 @@ jobs:
           # The rows of the seed. The moment of the seed itself is left out: its own history rows and its start.
           rows() {
             {
-              for table in tenants people policies claims claim_assignments condition_templates claim_conditions; do query "SELECT * FROM $table ORDER BY id"; done
+              for table in tenants people policies claims claim_assignments condition_templates claim_conditions condition_documents; do query "SELECT * FROM $table ORDER BY id"; done
               query "SELECT id, tenant_id, actor_type, actor_id, action, entity_type, entity_id, claim_id, old_values, new_values, request_id, CASE WHEN actor_type = 'system' THEN NULL ELSE occurred_at END FROM audit_log ORDER BY id"
               query 'SELECT last_claim_before, last_audit_before FROM audit_log_start'
             } | sha256sum
@@ -386,12 +386,49 @@ jobs:
             ) AS latest ON true
             WHERE latest.value IS DISTINCT FROM CASE facts.key WHEN 'status' THEN c.status WHEN 'statusNote' THEN c.status_note WHEN 'ownerId' THEN c.owner_id::text ELSE c.due_on::text END
             UNION ALL
-            -- Each condition starts at version 1, and every change of it, which writes exactly one row, moves it by one.
+            -- Each condition starts at version 1, and every change of it, which writes exactly one row, moves it by one. A link
+            -- to an open condition also moves it to received: that move shares the one step of the link, as both rows come
+            -- from one statement, so they have the same request and moment.
             SELECT 'condition whose version differs from its history', count(*) FROM claim_conditions AS c
             WHERE c.version <> 1 + (
               SELECT count(*) FROM audit_log AS a
-              WHERE a.action IN ('condition.status_changed', 'condition.details_changed') AND a.tenant_id = c.tenant_id AND a.claim_id = c.claim_id
-                AND a.entity_type = 'condition' AND a.entity_id = c.id::text
+              WHERE a.action IN ('condition.status_changed', 'condition.details_changed', 'condition.document_linked', 'condition.document_unlinked')
+                AND a.tenant_id = c.tenant_id AND a.claim_id = c.claim_id AND a.entity_type = 'condition' AND a.entity_id = c.id::text
+                AND NOT (
+                  a.action = 'condition.status_changed' AND (a.old_values ->> 'status') = 'open' AND (a.new_values ->> 'status') = 'received'
+                  AND EXISTS (
+                    SELECT 1 FROM audit_log AS linked
+                    WHERE linked.action = 'condition.document_linked' AND linked.tenant_id = a.tenant_id AND linked.claim_id = a.claim_id
+                      AND linked.entity_id = a.entity_id AND linked.request_id IS NOT DISTINCT FROM a.request_id AND linked.occurred_at = a.occurred_at
+                  )
+                )
+            )
+            UNION ALL
+            -- Each link has exactly one row of its linking, naming it and its document, and once removed exactly one of its
+            -- removal; a live one has none.
+            SELECT 'link without its row', count(*) FROM condition_documents AS d
+            WHERE (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action = 'condition.document_linked' AND a.tenant_id = d.tenant_id AND a.claim_id = d.claim_id AND a.entity_type = 'condition'
+                AND a.entity_id = d.condition_id::text AND (a.new_values ->> 'linkId') = d.id::text AND (a.new_values ->> 'documentId') = d.document_id::text
+            ) <> 1
+              OR (
+                SELECT count(*) FROM audit_log AS a
+                WHERE a.action = 'condition.document_unlinked' AND a.tenant_id = d.tenant_id AND a.claim_id = d.claim_id AND a.entity_type = 'condition'
+                  AND a.entity_id = d.condition_id::text AND (a.new_values ->> 'linkId') = d.id::text
+              ) <> CASE WHEN d.unlinked_at IS NULL THEN 0 ELSE 1 END
+            UNION ALL
+            SELECT 'row of a link without its link', count(*) FROM audit_log AS a
+            WHERE a.action IN ('condition.document_linked', 'condition.document_unlinked')
+              AND NOT EXISTS (
+                SELECT 1 FROM condition_documents AS d
+                WHERE d.tenant_id = a.tenant_id AND d.claim_id = a.claim_id AND d.condition_id::text = a.entity_id
+                  AND d.id::text = (a.new_values ->> 'linkId') AND d.document_id::text = (a.new_values ->> 'documentId')
+              )
+            UNION ALL
+            SELECT 'condition whose evidence count differs from its links', count(*) FROM claim_conditions AS c
+            WHERE c.evidence_count <> (
+              SELECT count(*) FROM condition_documents AS d WHERE d.tenant_id = c.tenant_id AND d.condition_id = c.id AND d.unlinked_at IS NULL
             )
             UNION ALL
             SELECT 'condition whose template differs from its history', count(*) FROM claim_conditions AS c
@@ -573,7 +610,7 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE actor_type = 'unknown' OR request_id IS NOT NULL")" = 0
           test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
           test "$(query 'SELECT last_audit_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM audit_log')"
 
@@ -594,6 +631,10 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'template.added' AND actor_type = 'system' AND claim_id IS NULL")" = 20
           test "$(query 'SELECT count(*) FROM claim_conditions AS c LEFT JOIN condition_templates AS t ON t.tenant_id = c.tenant_id AND t.id = c.template_id AND t.title = c.title WHERE t.id IS NULL')" = 0
           test "$(query "SELECT tgname || ' ' || tgenabled::text FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = 'condition_templates_version O'
+          # The seed links no document, and the guard and both steps of the evidence are on again after it.
+          test "$(query 'SELECT count(*) FROM condition_documents')" = 0
+          test "$(query 'SELECT count(*) FROM claim_conditions WHERE evidence_count <> 0')" = 0
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'condition_documents_%'")" = 'condition_documents_guard O,condition_documents_step_insert O,condition_documents_step_update O'
           # The rules about conditions bite, each undone at once: a condition without its adding, a status changed with its
           # guard and its history both off, and an approved claim whose blocking condition is open again.
           added=$(query "SELECT min(id) FROM audit_log WHERE action = 'condition.added'")
@@ -609,6 +650,16 @@ jobs:
           audit_problems_after "DELETE FROM audit_log WHERE id = $entry_added" | grep -Fxq 'template without its adding: 1'
           audit_problems_after "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_update; UPDATE condition_templates SET title = 'Made-up renamed entry' WHERE id = (SELECT min(id) FROM condition_templates)" |
             grep -Fxq 'template whose state differs from its history: 1'
+          # And about the evidence: one pair linked, removed, linked and removed again in one transaction keeps every rule;
+          # without one of its two rows of linking, the rules name the link.
+          evidence_claim=$(query "SELECT claim_id FROM claim_conditions WHERE id = $waiting")
+          evidence_document=0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4
+          evidence_link="INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by) VALUES (1, $evidence_claim, $waiting, '$evidence_document', 3)"
+          evidence_unlink="UPDATE condition_documents SET unlinked_by = 3 WHERE condition_id = $waiting AND unlinked_at IS NULL"
+          evidence_twice="INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('$evidence_document', 1, $evidence_claim, 'made-up-quote.pdf', 'application/pdf', 100, 3); $evidence_link; $evidence_unlink; $evidence_link; $evidence_unlink"
+          test -z "$(audit_problems_after "$evidence_twice")"
+          audit_problems_after "$evidence_twice; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'condition.document_linked')" |
+            grep -Fxq 'link without its row: 1'
           test -z "$(audit_problems)"
           test "$(rows)" = "$first"
           # The main user is refused too: a claim, owner or adder of another company, an empty title, a waiver without a
@@ -1265,6 +1316,198 @@ jobs:
           # 8. Gone again.
           rm -rf "$older"
           query "DROP DATABASE $database"
+      - name: The condition-evidence migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_condition_evidence_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          as_main_verbose() { docker compose exec -T database psql -U rainy_day -d "$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for this user with this error code and, when named, on this constraint, with no row of history written.
+          refused() {
+            local answer before
+            before=$(as_main 'SELECT count(*) FROM audit_log')
+            if answer=$("$1" "$2"); then echo "Taken: $2" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $3: "
+            if [ -n "${4:-}" ]; then printf '%s\n' "$answer" | grep -q "^CONSTRAINT NAME:  $4\$"; fi
+            test "$(as_main 'SELECT count(*) FROM audit_log')" = "$before"
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          # A write of the API naming a person and a request, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true), set_config('rainy_day.request_id', '${3:-}', true); $2; COMMIT"; }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0014, as part A's API left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 14 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 14))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 15
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.tables WHERE table_name = 'condition_documents'")" = 0
+
+          # 2. Made-up rows: two companies, four people, a policy each, two claims, two conditions and three documents (rows
+          # only, with no file), written as part A's API writes them.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 1500, '2026-01-02')"
+          file() { as_api "$(named "${1:-3}" "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause) VALUES (${2:-1}, ${2:-1}, 'open', 'Made-up claim', 5000, '2026-03-01', 'web', ${1:-3}, '2026-02-28', 'Made-up Lane 1, Drizzleton', 'theft') RETURNING id")" | tail -n 1; }
+          add() { as_api "$(named 3 "INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, created_by) VALUES (1, $1, '$2', 'Made-up reason', ${3:-true}, 3) RETURNING id")" | tail -n 1; }
+          upload() { as_api "$(named "${4:-3}" "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES (gen_random_uuid(), ${3:-1}, $1, '$2', 'application/pdf', 100, ${4:-3}) RETURNING id")" | tail -n 1; }
+          claim=$(file)
+          other_claim=$(file)
+          police=$(add "$claim" 'Police report')
+          estimate=$(add "$claim" 'Repair estimate')
+          quote=$(upload "$claim" made-up-quote.pdf)
+          photo=$(upload "$claim" made-up-photo.pdf)
+          elsewhere=$(upload "$other_claim" made-up-other.pdf)
+          history_before=$(as_main 'SELECT count(*) FROM audit_log')
+
+          # 3. The image's full migration: no history written, no link, every count at nought, plan 35's index replaced by
+          # the two unique keys the links point at.
+          migrate_with
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = "$history_before"
+          test "$(as_main 'SELECT count(*) FROM condition_documents')" = 0
+          test "$(as_main "SELECT string_agg(evidence_count::text, ',' ORDER BY id) FROM claim_conditions")" = '0,0'
+          test "$(as_main "SELECT count(*) FROM pg_indexes WHERE indexname = 'claim_conditions_tenant_id_claim_id_id'")" = 0
+          test "$(as_main "SELECT string_agg(conname || ' ' || contype::text, ',' ORDER BY conname) FROM pg_constraint WHERE conname IN ('claim_conditions_tenant_id_claim_id_id_unique', 'documents_tenant_id_claim_id_id')")" = 'claim_conditions_tenant_id_claim_id_id_unique u,documents_tenant_id_claim_id_id u'
+          test -z "$(audit_problems "$database")"
+
+          # 4. As the API's user, a link to an open condition: one link, the condition received one version up with its
+          # note, and two rows in this order, both by the person in the request: the move, as the step runs before the
+          # link's row is written, then the link with exactly its four values.
+          link() { echo "INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by) VALUES (1, ${4:-$claim}, $1, '$2', ${3:-3})"; }
+          state_of() { as_main "SELECT status || ' ' || version || ' ' || evidence_count || ' ' || coalesce(status_note, '-') FROM claim_conditions WHERE id = $1"; }
+          request=6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "$(link "$police" "$quote")" "$request")" > /dev/null
+          first_link=$(as_main "SELECT id FROM condition_documents WHERE condition_id = $police")
+          test "$(state_of "$police")" = 'received 2 1 A document was linked.'
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_type || ' ' || actor_id || ' ' || entity_id || ' ' || request_id, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = "condition.status_changed person 3 $police $request,condition.document_linked person 3 $police $request"
+          test "$(as_main "SELECT new_values = jsonb_build_object('linkId', $first_link, 'title', 'Police report', 'documentId', '$quote', 'fileName', 'made-up-quote.pdf') AND old_values IS NULL FROM audit_log WHERE id > $last AND action = 'condition.document_linked'")" = t
+          test "$(as_main "SELECT linked_at IS NOT NULL AND unlinked_at IS NULL FROM condition_documents WHERE id = $first_link")" = t
+
+          # 5. A second document linked to the received condition: one link, the status kept, one version up, two links.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "$(link "$police" "$photo")")" > /dev/null
+          test "$(state_of "$police")" = 'received 3 2 A document was linked.'
+          test "$(as_main "SELECT string_agg(action, ',') FROM audit_log WHERE id > $last")" = condition.document_linked
+
+          # 6. The same pair again: the guard skips the row, so nothing is added, moved or written, and nothing is raised.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          test "$(as_api "$(named 3 "$(link "$police" "$photo") RETURNING id")" | tail -n 1)" = 'person|3|'
+          test "$(state_of "$police")" = 'received 3 2 A document was linked.'
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE id > $last")" = 0
+          test "$(as_main "SELECT count(*) FROM condition_documents")" = 2
+
+          # 7. Several rows in one statement: two links to an open condition move it twice, with one move to received; one
+          # removal of both moves it twice more and back to no link. Two rows of the same pair in one insert add one link.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by) VALUES (1, $claim, $estimate, '$quote', 3), (1, $claim, $estimate, '$photo', 3)")" > /dev/null
+          test "$(state_of "$estimate")" = 'received 3 2 A document was linked.'
+          test "$(as_main "SELECT string_agg(action, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = 'condition.status_changed,condition.document_linked,condition.document_linked'
+          test -z "$(audit_problems "$database")"
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "UPDATE condition_documents SET unlinked_by = 3 WHERE condition_id = $estimate AND unlinked_at IS NULL")" > /dev/null
+          test "$(state_of "$estimate")" = 'received 5 0 A document was linked.'
+          test "$(as_main "SELECT string_agg(action, ',' ORDER BY id) FROM audit_log WHERE id > $last")" = 'condition.document_unlinked,condition.document_unlinked'
+          test -z "$(audit_problems "$database")"
+          as_api "$(named 3 "INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by) VALUES (1, $claim, $estimate, '$quote', 3), (1, $claim, $estimate, '$quote', 3)")" > /dev/null
+          test "$(state_of "$estimate")" = 'received 6 1 A document was linked.'
+          test -z "$(audit_problems "$database")"
+
+          # 8. A removal: one row naming the link, the condition kept received one version up, the moment set by the
+          # database. Linked again, the document gets a new link, whose removal names that one.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 3 "UPDATE condition_documents SET unlinked_by = 3 WHERE id = $first_link")" > /dev/null
+          test "$(state_of "$police")" = 'received 4 1 A document was linked.'
+          test "$(as_main "SELECT string_agg(action || ' ' || (new_values ->> 'linkId') || ' ' || (new_values ->> 'documentId'), ',') FROM audit_log WHERE id > $last")" = "condition.document_unlinked $first_link $quote"
+          test "$(as_main "SELECT unlinked_by || ' ' || (unlinked_at IS NOT NULL) FROM condition_documents WHERE id = $first_link")" = '3 true'
+          second_link=$(as_api "$(named 3 "$(link "$police" "$quote") RETURNING id")" | tail -n 1)
+          test "$second_link" -gt "$first_link"
+          as_api "$(named 3 "UPDATE condition_documents SET unlinked_by = 3 WHERE id = $second_link")" > /dev/null
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE action = 'condition.document_unlinked' AND (new_values ->> 'linkId') = '$second_link'")" = 1
+          test "$(state_of "$police")" = 'received 6 1 A document was linked.'
+          test -z "$(audit_problems "$database")"
+
+          # 9. Refused: a document of another claim or company, a condition of another claim, a moment, the count, a step of
+          # two, a linker or remover of the other company, a 21st live link, a delete, a change of what a link is, and a
+          # second removal.
+          other_condition=$(add "$other_claim" 'Made-up other condition')
+          riley_claim=$(file 2 2)
+          foreign=$(upload "$riley_claim" made-up-foreign.pdf 2 2)
+          refused as_api_verbose "$(named 3 "$(link "$police" "$elsewhere")")" 23503 condition_documents_document
+          refused as_api_verbose "$(named 3 "$(link "$police" "$foreign")")" 23503 condition_documents_document
+          refused as_api_verbose "$(named 3 "$(link "$other_condition" "$quote")")" 23503 condition_documents_condition
+          refused as_api_verbose "INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by, linked_at) VALUES (1, $claim, $police, '$quote', 3, now())" 42501
+          refused as_api_verbose "UPDATE claim_conditions SET evidence_count = evidence_count + 1 WHERE id = $police" 42501
+          refused as_main_verbose "UPDATE claim_conditions SET evidence_count = evidence_count + 2 WHERE id = $police" 23514 claim_conditions_evidence_step
+          refused as_api_verbose "$(named 3 "$(link "$police" "$quote" 2)")" 23503 condition_documents_linked_by
+          live=$(as_main "SELECT id FROM condition_documents WHERE condition_id = $police AND unlinked_at IS NULL")
+          refused as_api_verbose "$(named 3 "UPDATE condition_documents SET unlinked_by = 2 WHERE id = $live")" 23503 condition_documents_unlinked_by
+          refused as_api_verbose "DELETE FROM condition_documents WHERE id = $live" 42501
+          refused as_main_verbose "UPDATE condition_documents SET document_id = '$quote' WHERE id = $live" 23514 condition_documents_fixed
+          refused as_api_verbose "$(named 3 "UPDATE condition_documents SET unlinked_by = 3 WHERE id = $first_link")" 23514 condition_documents_fixed
+          full=$(add "$claim" 'Photos of the damage')
+          as_api "$(named 3 "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) SELECT gen_random_uuid(), 1, $claim, 'made-up-' || n || '.pdf', 'application/pdf', 100, 3 FROM generate_series(1, 21) AS n")" > /dev/null
+          as_api "$(named 3 "INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by) SELECT 1, $claim, $full, id, 3 FROM documents WHERE file_name IN (SELECT 'made-up-' || n || '.pdf' FROM generate_series(1, 20) AS n)")" > /dev/null
+          test "$(state_of "$full")" = 'received 21 20 A document was linked.'
+          refused as_api_verbose "$(named 3 "$(link "$full" "$(as_main "SELECT id FROM documents WHERE file_name = 'made-up-21.pdf'")")")" 23514 condition_documents_limit
+          test -z "$(audit_problems "$database")"
+
+          # 10. A direct approval as the API's user, without the filter of the API, of a claim whose only blocking condition
+          # is received through a link: the guard of the database refuses it.
+          held=$(file)
+          blocker=$(add "$held" 'Made-up survey')
+          as_api "$(named 3 "$(link "$blocker" "$(upload "$held" made-up-survey.pdf)" 3 "$held")")" > /dev/null
+          test "$(state_of "$blocker")" = 'received 2 1 A document was linked.'
+          refused as_api_verbose "$(named 4 "UPDATE claims SET status = 'approved', decided_on = current_date, decided_by = 4 WHERE id = $held")" 23514 claims_conditions_cleared
+
+          # 11. A cleared condition takes no link, and on a decided claim no link is added or removed.
+          as_api "$(named 4 "UPDATE claim_conditions SET status = 'cleared' WHERE id = $estimate")" > /dev/null
+          refused as_api_verbose "$(named 3 "$(link "$estimate" "$photo")")" 23514 condition_documents_condition_open
+          spare=$(upload "$held" made-up-spare.pdf)
+          as_api "$(named 4 "UPDATE claims SET status = 'rejected', decided_on = current_date, decided_by = 4 WHERE id = $held")" > /dev/null
+          refused as_api_verbose "$(named 3 "$(link "$blocker" "$spare" 3 "$held")")" 23514 condition_documents_claim_undecided
+          refused as_api_verbose "$(named 3 "UPDATE condition_documents SET unlinked_by = 3 WHERE condition_id = $blocker")" 23514 condition_documents_claim_undecided
+          test "$(state_of "$blocker")" = 'received 2 1 A document was linked.'
+          test -z "$(audit_problems "$database")"
+
+          # 12. Running the migration again changes nothing, and its checks of the triggers and their owner still pass.
+          everything() { for table in tenants claims claim_conditions documents condition_documents audit_log; do as_main "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          before=$(everything)
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 12a. Once this migration is in its journal, a release refuses a database without the table of the links or the
+          # count of a condition's links, naming what is missing. Each is put back after.
+          refuses_setup() {
+            local answer
+            if answer=$(migrate_with 2>&1); then echo "The migration passed without: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "$1"
+          }
+          as_main 'ALTER TABLE condition_documents RENAME TO made_up_links'
+          refuses_setup 'the table of the evidence is missing'
+          as_main 'ALTER TABLE made_up_links RENAME TO condition_documents'
+          as_main 'ALTER TABLE claim_conditions RENAME COLUMN evidence_count TO made_up_count'
+          refuses_setup 'the count of the evidence is missing'
+          as_main 'ALTER TABLE claim_conditions RENAME COLUMN made_up_count TO evidence_count'
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 13. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
         run: |
           # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
@@ -1617,7 +1860,7 @@ jobs:
           import { answerTemplateAdding, answerTemplateChange, answerTemplateList } from "/app/dist/condition-library.js";
           import { createTemplateStore } from "/app/dist/condition-library-store.js";
           import { createConditionStore } from "/app/dist/condition-store.js";
-          import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove } from "/app/dist/conditions.js";
+          import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove, answerLinking, answerUnlinking } from "/app/dist/conditions.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
@@ -1715,11 +1958,13 @@ jobs:
               ensure((await stageOf(claim)) === "filed", `the stage ${key} tried to move stays`);
             }
 
-            // 2d. Conditions: every role reads them; every role that works claims adds one, changes its due day and marks it
-            // received; an admin does none of these, and nothing of the attempt is written.
+            // 2d. Conditions: every role reads them; every role that works claims adds one, changes its due day, marks it
+            // received, links a document to it and removes the link; an admin does none of these, and nothing of the attempt
+            // is written.
             const condition = { title: "Made-up inspection report", reason: "Made-up reason", blocking: true };
             const conditionOf = async (id) => (await query("SELECT status, due_on::text AS due, version FROM claim_conditions WHERE id = $1", [id])).rows[0];
             const conditionCount = async () => Number((await query("SELECT count(*) AS n FROM claim_conditions")).rows[0].n);
+            const links = async () => JSON.stringify((await query("SELECT * FROM condition_documents ORDER BY id")).rows);
             const added = {};
             for (const key of ["avery", "morgan", "jordan", "taylor", "casey", "riley"]) {
               const claim = String((await answerFiling(person[key].email, own(person[key]), newClaim(person[key]), parts)).body.id);
@@ -1730,16 +1975,24 @@ jobs:
               ensure(changed.status === 200 && changed.body.dueOn === "2099-12-31", `${key} changes its due day`);
               const moved = await answerConditionMove(person[key].email, own(person[key]), claim, String(made.body.id), { status: "received", currentStatus: "open", version: 2 }, conditionParts);
               ensure(moved.status === 200 && moved.body.status === "received", `${key} marks it received`);
-              added[key] = { claim, id: String(made.body.id) };
+              const document = (await answerUpload(person[key].email, own(person[key]), claim, recordingRead(), documentParts)).body.id;
+              const linked = await answerLinking(person[key].email, own(person[key]), claim, String(made.body.id), { documentId: document }, conditionParts);
+              ensure(linked.status === 201 && linked.body.documents.length === 1, `${key} links a document to it`);
+              const unlinked = await answerUnlinking(person[key].email, own(person[key]), claim, String(made.body.id), String(linked.body.documents[0]?.linkId), conditionParts);
+              ensure(unlinked.status === 200 && unlinked.body.documents.length === 0, `${key} removes the link`);
+              const relinked = await answerLinking(person[key].email, own(person[key]), claim, String(made.body.id), { documentId: document }, conditionParts);
+              added[key] = { claim, id: String(made.body.id), document, linkId: String(relinked.body.documents[0]?.linkId) };
             }
             for (const [key, colleague] of [["quinn", "jordan"], ["drew", "riley"]]) {
-              const { claim, id } = added[colleague];
+              const { claim, id, document, linkId } = added[colleague];
               ensure((await answerConditionList(person[key].email, own(person[key]), claim, conditionParts)).status === 200, `${key} lists the conditions`);
-              const before = [await conditionCount(), await conditionOf(id)];
+              const before = [await conditionCount(), await conditionOf(id), await links()];
               ensure(refused(await answerConditionAdding(person[key].email, own(person[key]), claim, condition, conditionParts), "not_permitted"), `${key} cannot add a condition`);
               ensure(refused(await answerConditionChange(person[key].email, own(person[key]), claim, id, { version: 3, dueOn: null }, conditionParts), "not_permitted"), `${key} cannot change one`);
               ensure(refused(await answerConditionMove(person[key].email, own(person[key]), claim, id, { status: "open", currentStatus: "received", version: 3 }, conditionParts), "not_permitted"), `${key} cannot move one`);
-              ensure(JSON.stringify([await conditionCount(), await conditionOf(id)]) === JSON.stringify(before), `nothing of ${key}'s attempts is written`);
+              ensure(refused(await answerLinking(person[key].email, own(person[key]), claim, id, { documentId: document }, conditionParts), "not_permitted"), `${key} cannot link a document`);
+              ensure(refused(await answerUnlinking(person[key].email, own(person[key]), claim, id, linkId, conditionParts), "not_permitted"), `${key} cannot remove a link`);
+              ensure(JSON.stringify([await conditionCount(), await conditionOf(id), await links()]) === JSON.stringify(before), `nothing of ${key}'s attempts is written`);
             }
 
             // 2e. The condition library: every role reads it; a manager and an admin add an entry and change it; a handler and
@@ -1826,6 +2079,8 @@ jobs:
                 await answerConditionAdding(item.email, organisation, claim, condition, conditionParts),
                 await answerConditionChange(item.email, organisation, claim, "1", { version: 1, dueOn: null }, conditionParts),
                 await answerConditionMove(item.email, organisation, claim, "1", { status: "received", currentStatus: "open", version: 1 }, conditionParts),
+                await answerLinking(item.email, organisation, claim, "1", { documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4" }, conditionParts),
+                await answerUnlinking(item.email, organisation, claim, "1", "1", conditionParts),
                 await answerTemplateList(item.email, organisation, libraryParts),
                 await answerTemplateAdding(item.email, organisation, { title: "Made-up entry", reason: "Made-up reason", blocking: true, dueInDays: null }, libraryParts),
                 await answerTemplateChange(item.email, organisation, "1", { version: 1, active: false }, libraryParts),
@@ -3267,6 +3522,260 @@ jobs:
           # 9. A new seed leaves nothing of the above.
           seed
           test "$(rows)" = "$SEEDED"
+      - name: "Condition evidence: link and remove documents by role, the move to received, races and history, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
+          # request of its own.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { createConditionStore } from "/app/dist/condition-store.js";
+          import { answerConditionAdding, answerConditionMove, answerLinking, answerUnlinking, moveFor } from "/app/dist/conditions.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerUpload, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { answerHistory, createHistoryStore } from "/app/dist/history.js";
+          import { prepareHistoryFile } from "/app/dist/history-file.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const parts = { find, store };
+          const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction) };
+          const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const historyParts = { find, claims: store, history: createHistoryStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const today = new Date().toISOString().slice(0, 10);
+          const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
+          const add = (person, claim, body) => inRequest(() => answerConditionAdding(person.email, "1", String(claim), body, conditionParts));
+          const move = (person, claim, id, body) => inRequest(() => answerConditionMove(person.email, "1", String(claim), String(id), body, conditionParts));
+          const link = (person, claim, id, body, organisation = "1") => inRequest(() => answerLinking(person.email, organisation, String(claim), String(id), body, conditionParts));
+          const unlink = (person, claim, id, linkId) => inRequest(() => answerUnlinking(person.email, "1", String(claim), String(id), String(linkId), conditionParts));
+          const decide = (person, claim, status) => inRequest(() => answerDecision(person.email, "1", String(claim), status, {}, parts));
+          const historyRows = async () => Number((await query("SELECT count(*) AS n FROM audit_log")).rows[0].n);
+          const state = async () => [
+            (await query("SELECT * FROM claim_conditions ORDER BY id")).rows,
+            (await query("SELECT * FROM condition_documents ORDER BY id")).rows,
+            await historyRows(),
+          ];
+          const liveLinks = async (id) => Number((await query("SELECT count(*) AS n FROM condition_documents WHERE condition_id = $1 AND unlinked_at IS NULL", [id])).rows[0].n);
+          const blocking = (title) => ({ title, reason: `Made-up reason for the ${title.toLowerCase()}`, blocking: true });
+          const actorOf = (item) => ({ kind: "person", personId: item.id });
+          const manages = rolesWith("conditions.manage");
+          /** A change held open on its own connection, while another waits behind it on its lock. */
+          async function heldOpen(change, waiting, marker) {
+            const held = await pool.connect();
+            try {
+              await held.query("BEGIN");
+              const onHeld = (sql, values) => held.query(sql, values);
+              const inside = (work) => work(onHeld);
+              const made = await change({ claims: createClaimStore(onHeld, inside), conditions: createConditionStore(onHeld, inside) });
+              const answer = waiting();
+              let waits = false;
+              for (let tries = 0; tries < 40 && !waits; tries += 1) {
+                const { rows } = await query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1", [`%${marker}%`]);
+                waits = rows[0].n > 0;
+                if (!waits) await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+              await held.query("COMMIT");
+              return { made, waits, answer: await answer };
+            } finally {
+              held.release();
+            }
+          }
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+            const newClaim = async (at) =>
+              (await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[at].policyNumber, description: "Made-up flood in the made-up cellar", amountCents: 5_300 }, parts))).body.id;
+            const upload = async (claim, name) => (await inRequest(() => answerUpload(avery.email, "1", String(claim), async () => ({ name, bytes: pdf }), documentParts))).body.id;
+
+            // 1. Avery links a document to an open blocking condition: received at version 2, the link in its list. The
+            // same again changes nothing; a second document keeps it received at version 3. Quinn may not; Riley never
+            // finds the claim; nothing of theirs is written.
+            const claim = await newClaim(60);
+            const police = (await add(avery, claim, blocking("Police report"))).body.id;
+            const quote = await upload(claim, "made-up-quote.pdf");
+            const photo = await upload(claim, "made-up-photo.pdf");
+            const first = await link(avery, claim, police, { documentId: quote });
+            const firstLink = first.body.documents?.[0]?.linkId;
+            ensure(first.status === 201 && first.body.status === "received" && first.body.version === 2, "avery's link marks the condition received at version 2");
+            ensure(first.body.documents.length === 1 && first.body.documents[0].documentId === quote && first.body.documents[0].fileName === "made-up-quote.pdf" && Number.isInteger(firstLink), "the condition lists the link");
+            const uploaded = (await query("SELECT created_at FROM documents WHERE id = $1", [quote])).rows[0].created_at.toISOString();
+            ensure(first.body.documents[0].uploadedAt === uploaded && first.body.documents[0].sizeBytes === pdf.length, "the link gives the upload moment and size of its document");
+            const capitals = await link(avery, claim, police, { documentId: quote.toUpperCase() });
+            ensure(capitals.status === 200 && capitals.body.documents.length === 1, "the same document in capitals is found linked already");
+            let before = await state();
+            const again = await link(avery, claim, police, { documentId: quote });
+            ensure(again.status === 200 && again.body.version === 2, "the same link again answers 200 at the same version");
+            ensure(isDeepStrictEqual(await state(), before), "nothing of the same link again is written");
+            const second = await link(avery, claim, police, { documentId: photo });
+            ensure(second.status === 201 && second.body.status === "received" && second.body.version === 3 && second.body.documents.length === 2, "a second link keeps it received at version 3");
+            before = await state();
+            const byAdmin = await link(quinn, claim, police, { documentId: photo });
+            ensure(byAdmin.status === 403 && codeOf(byAdmin) === "not_permitted", "quinn may not link");
+            ensure((await link(riley, claim, police, { documentId: photo })).status === 404, "riley gets 404 under organisation 1");
+            ensure(isDeepStrictEqual(await state(), before), "nothing of the refused links is written");
+
+            // 2. A received blocker still holds up the approval, answered at once.
+            const approval = await decide(morgan, claim, "approved");
+            ensure(approval.status === 403 && codeOf(approval) === "conditions_open", "morgan's approval is refused while the linked condition is received");
+
+            // 2a. A screen from before the second link: morgan clears at version 2, and is told someone came first.
+            const stale = await move(morgan, claim, police, { status: "cleared", currentStatus: "received", version: 2 });
+            ensure(stale.status === 409 && codeOf(stale) === "condition_changed", "a clear at the version before the second link is refused");
+            ensure(isDeepStrictEqual(await state(), before), "nothing of the stale clear is written");
+
+            // 3. A document of another claim, one that is no document, and bodies that are wrong.
+            const otherClaim = await newClaim(61);
+            const foreign = await upload(otherClaim, "made-up-other.pdf");
+            before = await state();
+            for (const documentId of [foreign, randomUUID()]) {
+              const refused = await link(avery, claim, police, { documentId });
+              ensure(refused.status === 422 && codeOf(refused) === "unknown_document" && refused.body.error.field === "documentId", `the document ${documentId} is refused next to the choice`);
+            }
+            for (const wrong of [{ documentId: quote, colour: "made-up" }, { documentId: "made-up" }, {}]) {
+              ensure((await link(avery, claim, police, wrong)).status === 400, `the body ${JSON.stringify(wrong)} is refused`);
+            }
+            ensure(isDeepStrictEqual(await state(), before), "nothing of the refused bodies is written");
+
+            // 4. Avery removes the first link: still received, one version up, one row. The same removal again changes
+            // nothing. Jordan links the document again under a new link, which the old removal sent once more leaves alone.
+            // A link of another condition is not found under this one.
+            let rows = await historyRows();
+            const removed = await unlink(avery, claim, police, firstLink);
+            ensure(removed.status === 200 && removed.body.status === "received" && removed.body.version === 4, "avery removes the link, the condition stays received at version 4");
+            ensure(!removed.body.documents.some((item) => item.linkId === firstLink) && (await historyRows()) === rows + 1, "the link is gone from the list, with one row");
+            before = await state();
+            ensure((await unlink(avery, claim, police, firstLink)).status === 200 && isDeepStrictEqual(await state(), before), "the same removal again answers 200 and writes nothing");
+            const relinked = await link(jordan, claim, police, { documentId: quote });
+            const newLink = relinked.body.documents?.find((item) => item.documentId === quote)?.linkId;
+            ensure(relinked.status === 201 && newLink !== firstLink, "jordan links the document again under a new link");
+            const resent = await unlink(avery, claim, police, firstLink);
+            ensure(resent.status === 200 && resent.body.documents.some((item) => item.linkId === newLink), "the old removal sent again leaves the new link");
+            const bank = (await add(avery, claim, { title: "Bank details for the payment", reason: "Made-up reason: needed to pay.", blocking: false })).body.id;
+            const bankLink = (await link(avery, claim, bank, { documentId: photo })).body.documents?.[0]?.linkId;
+            const elsewhere = await unlink(avery, claim, police, bankLink);
+            ensure(elsewhere.status === 404 && (await liveLinks(bank)) === 1, "a link of another condition is not found, and stays");
+
+            // 5. Morgan clears the condition; a link to it is told someone came first. Morgan approves; a link to the other
+            // condition of the decided claim is refused, and nothing is written.
+            const cleared = await move(morgan, claim, police, { status: "cleared", currentStatus: "received", version: relinked.body.version });
+            ensure(cleared.status === 200 && cleared.body.status === "cleared", "morgan clears the condition");
+            const receipt = await upload(claim, "made-up-receipt.pdf");
+            const late = await link(avery, claim, police, { documentId: receipt });
+            ensure(late.status === 409 && codeOf(late) === "condition_changed", "a cleared condition takes no link");
+            ensure((await decide(morgan, claim, "approved")).status === 200, "morgan approves the claim");
+            before = await state();
+            const decided = await link(avery, claim, bank, { documentId: receipt });
+            ensure(decided.status === 409 && codeOf(decided) === "already_decided", "a decided claim's conditions take no link");
+            ensure(isDeepStrictEqual(await state(), before), "nothing is written after the decision");
+
+            // 6. The most links a condition may have. With 19, two links at once: the second waits for the first's lock of the
+            // condition, then counts its link, so the condition holds 20 and no more. A pair linked already still answers 200.
+            const full = await newClaim(62);
+            const estimate = (await add(avery, full, blocking("Repair estimate"))).body.id;
+            const documents = [];
+            for (let index = 0; index < 22; index += 1) documents.push(await upload(full, `made-up-page-${index + 1}.pdf`));
+            for (const documentId of documents.slice(0, 19)) await link(avery, full, estimate, { documentId });
+            ensure((await liveLinks(estimate)) === 19, "the condition holds 19 links");
+            const lastPlace = await heldOpen(
+              (held) => held.conditions.link(1, full, estimate, documents[19], avery.email, manages, actorOf(avery)),
+              () => link(morgan, full, estimate, { documentId: documents[20] }),
+              "INSERT INTO condition_documents",
+            );
+            ensure(lastPlace.made?.documents.length === 20 && lastPlace.waits, "the first link takes the last place and the second waits for it");
+            ensure(lastPlace.answer.status === 422 && codeOf(lastPlace.answer) === "too_many_links", "the second link finds the condition full");
+            ensure((await liveLinks(estimate)) === 20, "the condition holds 20 links, never 21");
+            const tooMany = await link(avery, full, estimate, { documentId: documents[21] });
+            ensure(tooMany.status === 422 && codeOf(tooMany) === "too_many_links", "a 21st link is refused");
+            ensure((await link(avery, full, estimate, { documentId: documents[0] })).status === 200, "a pair linked already still answers 200");
+
+            // 7. Races, each with the second really waiting. A link behind a clear is told someone came first. A clear from the
+            // screen before a link, behind that link, is too; cleared again from the new screen, it goes through. A link
+            // behind an approval finds the claim decided. Two of the same link at once make one link.
+            const raced = await newClaim(63);
+            const report = (await add(avery, raced, blocking("Fire service report"))).body.id;
+            const scan = await upload(raced, "made-up-scan.pdf");
+            const linkBehindClear = await heldOpen(
+              (held) => held.conditions.move(1, raced, report, moveFor("open", "cleared"), 1, null, morgan.email, rolesWith("conditions.clear"), actorOf(morgan)),
+              () => link(avery, raced, report, { documentId: scan }),
+              "INSERT INTO condition_documents",
+            );
+            ensure(linkBehindClear.made?.status === "cleared" && linkBehindClear.waits, "the clear is made and the link waits for it");
+            ensure(linkBehindClear.answer.status === 409 && codeOf(linkBehindClear.answer) === "condition_changed", "a link behind a clear is told someone came first");
+            const survey = (await add(avery, raced, blocking("Made-up survey"))).body.id;
+            const clearBehindLink = await heldOpen(
+              (held) => held.conditions.link(1, raced, survey, scan, avery.email, manages, actorOf(avery)),
+              () => move(morgan, raced, survey, { status: "cleared", currentStatus: "open", version: 1 }),
+              "UPDATE claim_conditions",
+            );
+            ensure(clearBehindLink.made?.status === "received" && clearBehindLink.waits, "the link is made and the clear waits for it");
+            ensure(clearBehindLink.answer.status === 409 && codeOf(clearBehindLink.answer) === "condition_changed", "a clear from before the link is told someone came first");
+            const reloaded = await move(morgan, raced, survey, { status: "cleared", currentStatus: "received", version: 2 });
+            ensure(reloaded.status === 200 && reloaded.body.status === "cleared", "morgan clears it from the new screen");
+            const approvedRace = await newClaim(64);
+            const optional = (await add(avery, approvedRace, { title: "Made-up photos", reason: "Made-up reason", blocking: false })).body.id;
+            const photos = await upload(approvedRace, "made-up-photos.pdf");
+            const linkBehindApproval = await heldOpen(
+              (held) => held.claims.decide(1, approvedRace, { status: "approved", note: null, detailsVersion: null }, morgan.email, today, actorOf(morgan)),
+              () => link(avery, approvedRace, optional, { documentId: photos }),
+              "INSERT INTO condition_documents",
+            );
+            ensure(linkBehindApproval.made?.status === "approved" && linkBehindApproval.waits, "the approval is made and the link waits for it");
+            ensure(linkBehindApproval.answer.status === 409 && codeOf(linkBehindApproval.answer) === "already_decided", "a link behind an approval finds the claim decided");
+            const twice = await newClaim(65);
+            const twiceCondition = (await add(avery, twice, blocking("Made-up twice"))).body.id;
+            const twiceDocument = await upload(twice, "made-up-twice.pdf");
+            const both = await Promise.all([0, 1].map(() => link(avery, twice, twiceCondition, { documentId: twiceDocument })));
+            ensure(both.map((answer) => answer.status).sort().join() === "200,201", "of two same links at once, one links and one finds it linked");
+            ensure((await liveLinks(twiceCondition)) === 1, "two same links at once make one link");
+
+            // 8. The claim's history tells the link with the move it made, and the removal, in the panel and in the file.
+            const page = await inRequest(() => answerHistory(avery.email, "1", String(claim), {}, historyParts));
+            const actions = page.body.data.map((item) => item.action);
+            ensure(actions.filter((action) => action === "condition.document_linked").length === 4 && actions.filter((action) => action === "condition.document_unlinked").length === 1, "the panel holds the four links and the removal");
+            const file = await inRequest(() => prepareHistoryFile(avery.email, "1", String(claim), historyParts));
+            let text = file.head;
+            for await (const chunk of file.rest) text += chunk;
+            for (const line of [
+              `"${avery.name} linked the document ""made-up-quote.pdf"" to the condition ""Police report"".",""`,
+              `"${avery.name} marked the condition ""Police report"" as received.","Note: A document was linked."`,
+              `"${avery.name} removed the document ""made-up-quote.pdf"" from the condition ""Police report"".",""`,
+            ]) {
+              ensure(text.includes(line), `the file holds ${line}`);
+            }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test -z "$(audit_problems)"
+          # 9. A new seed leaves nothing of the above.
+          seed
+          test "$(query 'SELECT count(*) FROM condition_documents')" = 0
+          test "$(rows)" = "$SEEDED"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -3281,7 +3790,7 @@ jobs:
           import { answerTemplateAdding, answerTemplateChange } from "/app/dist/condition-library.js";
           import { createTemplateStore } from "/app/dist/condition-library-store.js";
           import { createConditionStore } from "/app/dist/condition-store.js";
-          import { answerConditionAdding, answerConditionChange, answerConditionMove } from "/app/dist/conditions.js";
+          import { answerConditionAdding, answerConditionChange, answerConditionMove, answerLinking, answerUnlinking } from "/app/dist/conditions.js";
           import { readDatabaseConfig, readMainDatabaseConfig } from "/app/dist/database-config.js";
           import { createTransaction, poolSettings } from "/app/dist/database.js";
           import { answerUpload, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
@@ -3469,7 +3978,55 @@ jobs:
             ensure(afterDecision.every((answer) => answer.status === 409 && codeOf(answer) === "already_decided"), "a decided claim's conditions do not change");
             ensure((await lastId()) === total, "refused changes of a condition write no row");
 
-            // 7b. A library entry added and changed: one row each, by the person, in that request, with no claim. Refused ones
+            // 7b. Evidence: a link to an open condition writes two rows in its request, its move to received and the link,
+            // and moves the version by one; a link to a received one writes one row and one step; a removal one row and one
+            // step. Refused ones, and ones that change nothing, write none.
+            const evidenceClaim = await freshClaim();
+            const evidenceAdd = await inRequest(() => answerConditionAdding(avery.email, "1", String(evidenceClaim), { title: "Made-up evidence", reason: "Made-up reason", blocking: true }, conditionParts));
+            const evidence = String(evidenceAdd.answer.body.id);
+            const evidenceUpload = async (name) => (await inRequest(() => answerUpload(avery.email, "1", String(evidenceClaim), async () => ({ name, bytes: pdf }), documentParts))).answer.body.id;
+            const firstDocument = await evidenceUpload("made-up-first.pdf");
+            const secondDocument = await evidenceUpload("made-up-second.pdf");
+            const versionOf = async () => (await asMain("SELECT version FROM claim_conditions WHERE id = $1", [evidence]))[0].version;
+            const linkOf = (person, documentId) => inRequest(() => answerLinking(person.email, "1", String(evidenceClaim), evidence, { documentId }, conditionParts));
+            const unlinkOf = (person, linkId) => inRequest(() => answerUnlinking(person.email, "1", String(evidenceClaim), evidence, String(linkId), conditionParts));
+            const traceOf = (row) => [row.action, row.entity_type, row.entity_id, row.claim_id, row.actor_id, row.request_id];
+            before = await lastId();
+            const openLink = await linkOf(avery, firstDocument);
+            rows = await rowsAfter(before);
+            const firstLink = openLink.answer.body.documents?.[0]?.linkId;
+            ensure(openLink.answer.status === 201 && (await versionOf()) === 2, "a link to an open condition moves its version by one");
+            ensure(
+              isDeepStrictEqual(rows.map(traceOf), ["condition.status_changed", "condition.document_linked"].map((action) => [action, "condition", evidence, evidenceClaim, avery.id, openLink.id])),
+              "a link to an open condition writes its move and the link, by avery, in its request",
+            );
+            ensure(rows[0]?.occurred_at.getTime() === rows[1]?.occurred_at.getTime(), "the move and the link have one moment");
+            ensure(
+              rows[1]?.old_values === null && isDeepStrictEqual(rows[1]?.new_values, { linkId: firstLink, title: "Made-up evidence", documentId: firstDocument, fileName: "made-up-first.pdf" }),
+              "the link keeps exactly its four values",
+            );
+            before = await lastId();
+            const receivedLink = await linkOf(morgan, secondDocument);
+            rows = await rowsAfter(before);
+            ensure(receivedLink.answer.status === 201 && (await versionOf()) === 3, "a link to a received condition moves its version by one");
+            ensure(isDeepStrictEqual(rows.map(traceOf), [["condition.document_linked", "condition", evidence, evidenceClaim, morgan.id, receivedLink.id]]), "a link to a received condition writes one row");
+            before = await lastId();
+            const removal = await unlinkOf(avery, firstLink);
+            rows = await rowsAfter(before);
+            ensure(removal.answer.status === 200 && (await versionOf()) === 4, "a removal moves the version by one");
+            ensure(isDeepStrictEqual(rows.map(traceOf), [["condition.document_unlinked", "condition", evidence, evidenceClaim, avery.id, removal.id]]), "a removal writes one row");
+            ensure(isDeepStrictEqual(rows[0]?.new_values, { linkId: firstLink, title: "Made-up evidence", documentId: firstDocument, fileName: "made-up-first.pdf" }), "the removal names the link");
+            total = await lastId();
+            const unchanged = [
+              [(await linkOf(morgan, secondDocument)).answer, 200, undefined],
+              [(await unlinkOf(avery, firstLink)).answer, 200, undefined],
+              [(await linkOf(person.quinn, firstDocument)).answer, 403, "not_permitted"],
+              [(await linkOf(avery, randomUUID())).answer, 422, "unknown_document"],
+            ];
+            for (const [answer, status, code] of unchanged) ensure(answer.status === status && codeOf(answer) === code, `answered ${status} ${code ?? ""}`);
+            ensure((await lastId()) === total && (await versionOf()) === 4, "links that change nothing and refused ones write no row");
+
+            // 7c. A library entry added and changed: one row each, by the person, in that request, with no claim. Refused ones
             // write none: an old version, and a title the library already has.
             before = await lastId();
             const entryAdded = await inRequest(() => answerTemplateAdding(jordan.email, "1", { title: "Made-up audit entry", reason: "Made-up reason", blocking: false, dueInDays: 5 }, libraryParts));
@@ -3580,7 +4137,8 @@ jobs:
           }
           after_start="id > (SELECT last_audit_before FROM audit_log_start)"
           for pair in 'claim.filed|claim without its filing' 'claim.decided|claim whose decision differs from its history' \
-            'document.uploaded|document without exactly one row' 'claim.owner_changed|change of owner without exactly one row'; do
+            'document.uploaded|document without exactly one row' 'claim.owner_changed|change of owner without exactly one row' \
+            'condition.document_linked|link without its row' 'condition.document_unlinked|link without its row'; do
             action=${pair%%|*}
             rule=${pair#*|}
             ids=$(query "SELECT id FROM audit_log WHERE action = '$action' AND $after_start ORDER BY id")
@@ -3604,7 +4162,7 @@ jobs:
           broken "UPDATE audit_log SET new_values = new_values || '{\"madeUp\": 1}' WHERE id = $filing" 'row with a key outside its action'
 
           # 14. A seed that fails at its very end changes nothing: not the rows, not the history, not the numbers.
-          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq condition_templates_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
+          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq condition_templates_id_seq condition_documents_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
           numbers_before=$(numbers)
           rows_before=$(rows)
           start_before=$(query 'SELECT started_at FROM audit_log_start')
@@ -3616,9 +4174,10 @@ jobs:
           test "$(query 'SELECT started_at FROM audit_log_start')" = "$start_before"
           query 'DROP TRIGGER made_up_refuse ON audit_log_start'
           query 'DROP FUNCTION made_up_refuse()'
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'claim_conditions_guard'")" = O
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = O
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'condition_documents_%'")" = 'condition_documents_guard O,condition_documents_step_insert O,condition_documents_step_update O'
 
           # 15. A new seed leaves nothing of the above.
           seed

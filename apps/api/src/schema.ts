@@ -235,6 +235,9 @@ export const claimConditions = pgTable(
     version: integer().notNull().default(1),
     // The library entry it started from; its values were copied. Empty for a condition typed by hand.
     templateId: integer("template_id"),
+    // The number of documents linked to it now. Only the database moves it, by the triggers of 0015_condition_evidence.sql,
+    // so its version moves with every link and removal.
+    evidenceCount: integer("evidence_count").notNull().default(0),
   },
   (table) => [
     // Each row names its tenant, and the database checks it against the claim and every person. A seed of an older API
@@ -244,8 +247,9 @@ export const claimConditions = pgTable(
     foreignKey({ name: "claim_conditions_created_by", columns: [table.tenantId, table.createdBy], foreignColumns: [people.tenantId, people.id] }),
     // Only an entry of the condition's own organisation.
     foreignKey({ name: "claim_conditions_template", columns: [table.tenantId, table.templateId], foreignColumns: [conditionTemplates.tenantId, conditionTemplates.id] }),
-    // The conditions of one claim, and the count of its open blocking ones.
-    index("claim_conditions_tenant_id_claim_id_id").on(table.tenantId, table.claimId, table.id),
+    // The conditions of one claim, and the count of its open blocking ones. Unique, so a linked document can name its
+    // condition together with the claim and the tenant, which the database then checks.
+    unique("claim_conditions_tenant_id_claim_id_id_unique").on(table.tenantId, table.claimId, table.id),
     // Counted in code points, as the API counts them.
     check("claim_conditions_title", sql`char_length(${table.title}) BETWEEN 1 AND 120`),
     check("claim_conditions_reason", sql`char_length(${table.reason}) BETWEEN 1 AND 1000`),
@@ -256,6 +260,7 @@ export const claimConditions = pgTable(
     check("claim_conditions_waive_note", sql`${table.status} <> 'waived' OR coalesce(${table.statusNote}, '') ~ '[^[:space:]]'`),
     check("claim_conditions_due_on", sql`${table.dueOn} >= '2000-01-01'`),
     check("claim_conditions_version", sql`${table.version} >= 1`),
+    check("claim_conditions_evidence_count", sql`${table.evidenceCount} >= 0`),
   ],
 );
 
@@ -278,11 +283,62 @@ export const documents = pgTable(
   (table) => [
     // A document names its tenant too, and the database checks that it is the tenant of the claim.
     foreignKey({ name: "documents_claim", columns: [table.tenantId, table.claimId], foreignColumns: [claims.tenantId, claims.id] }),
+    // Lets a link to a condition name the document together with its claim and tenant, which the database then checks.
+    unique("documents_tenant_id_claim_id_id").on(table.tenantId, table.claimId, table.id),
     // The list of a claim's documents, newest first.
     index("documents_tenant_id_claim_id_created_at").on(table.tenantId, table.claimId, table.createdAt.desc()),
     check("documents_content_type", sql`${table.contentType} IN ('application/pdf', 'image/webp')`),
     check("documents_size_bytes", sql`${table.sizeBytes} > 0 AND ${table.sizeBytes} <= 10485760`),
     check("documents_file_name", sql`char_length(${table.fileName}) BETWEEN 1 AND 200`),
+  ],
+);
+
+/**
+ * Which documents of a claim answer one of its conditions. A removed link stays, with who removed it and when, so the
+ * evidence keeps its trail; linking the same document again makes a new row. The rules every writer keeps are in
+ * 0015_condition_evidence.sql.
+ */
+export const conditionDocuments = pgTable(
+  "condition_documents",
+  {
+    id: integer().primaryKey().generatedByDefaultAsIdentity({ name: "condition_documents_id_seq" }),
+    tenantId: integer("tenant_id").notNull(),
+    claimId: integer("claim_id").notNull(),
+    conditionId: integer("condition_id").notNull(),
+    documentId: uuid("document_id").notNull(),
+    linkedBy: integer("linked_by").notNull(),
+    // Set by the database.
+    linkedAt: timestamp("linked_at", { withTimezone: true }).notNull().defaultNow(),
+    // Who removed the link and when, both empty while it holds. The moment is set by the database.
+    unlinkedBy: integer("unlinked_by"),
+    unlinkedAt: timestamp("unlinked_at", { withTimezone: true }),
+  },
+  (table) => [
+    // The condition and the document name the same claim and tenant as the link, so the database itself refuses a link
+    // across claims or organisations. A seed of an older API deletes documents and claims without knowing this table, so
+    // the links go with them.
+    foreignKey({
+      name: "condition_documents_condition",
+      columns: [table.tenantId, table.claimId, table.conditionId],
+      foreignColumns: [claimConditions.tenantId, claimConditions.claimId, claimConditions.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "condition_documents_document",
+      columns: [table.tenantId, table.claimId, table.documentId],
+      foreignColumns: [documents.tenantId, documents.claimId, documents.id],
+    }).onDelete("cascade"),
+    // Who linked and who removed it are of the link's organisation.
+    foreignKey({ name: "condition_documents_linked_by", columns: [table.tenantId, table.linkedBy], foreignColumns: [people.tenantId, people.id] }),
+    foreignKey({ name: "condition_documents_unlinked_by", columns: [table.tenantId, table.unlinkedBy], foreignColumns: [people.tenantId, people.id] }),
+    // Removed by someone at a moment, or neither. Each side says NOT NULL itself, as a check that comes out unknown passes.
+    check(
+      "condition_documents_unlinked",
+      sql`(${table.unlinkedBy} IS NULL AND ${table.unlinkedAt} IS NULL) OR (${table.unlinkedBy} IS NOT NULL AND ${table.unlinkedAt} IS NOT NULL)`,
+    ),
+    // One live link per condition and document; a link removed and made again is a new row.
+    uniqueIndex("condition_documents_live").on(table.tenantId, table.conditionId, table.documentId).where(sql`${table.unlinkedAt} IS NULL`),
+    // The links of one condition.
+    index("condition_documents_tenant_id_claim_id_condition_id").on(table.tenantId, table.claimId, table.conditionId),
   ],
 );
 

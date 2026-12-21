@@ -221,6 +221,15 @@ describe("pickFields", () => {
     expect(pickFields("template.changed", { dueInDays: 366, active: "yes" })).toEqual({});
   });
 
+  it("reads the keys of a link of a document and its removal, and only those, each checked", () => {
+    const link = { linkId: 5, title: "Police report", documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-quote.pdf" };
+    for (const action of ["condition.document_linked", "condition.document_unlinked"] as const) {
+      expect(Object.keys(HISTORY_FIELDS[action])).toEqual(["linkId", "title", "documentId", "fileName"]);
+      expect(pickFields(action, { ...link, uploadedById: 3 })).toEqual(link);
+      expect(pickFields(action, { linkId: 0, title: "", documentId: "made-up", fileName: "x".repeat(201) })).toEqual({});
+    }
+  });
+
   it("keeps a status of a condition of the right form even when it is not known yet, and drops any other, and a title past 120", () => {
     for (const status of ["cleared", "on_hold"]) expect(pickFields("condition.status_changed", { status })).toEqual({ status });
     for (const status of ["Cleared", "on hold", "_x", "x".repeat(41), null, 7]) expect(pickFields("condition.status_changed", { status })).toEqual({});

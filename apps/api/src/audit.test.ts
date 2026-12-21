@@ -12,6 +12,7 @@ const CLAIM_FILE = readFileSync(new URL("../migrations/0011_claim_file.sql", imp
 const CLAIM_STAGES = readFileSync(new URL("../migrations/0012_claim_stages.sql", import.meta.url), "utf8");
 const CLAIM_CONDITIONS = readFileSync(new URL("../migrations/0013_claim_conditions.sql", import.meta.url), "utf8");
 const CONDITION_LIBRARY = readFileSync(new URL("../migrations/0014_condition_library.sql", import.meta.url), "utf8");
+const CONDITION_EVIDENCE = readFileSync(new URL("../migrations/0015_condition_evidence.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
@@ -66,6 +67,8 @@ describe("the fields of the history", () => {
       "condition.details_changed": ["title", "ownerId", "dueOn"],
       "template.added": ["title", "reason", "blocking", "dueInDays", "active"],
       "template.changed": ["title", "reason", "blocking", "dueInDays", "active"],
+      "condition.document_linked": ["linkId", "title", "documentId", "fileName"],
+      "condition.document_unlinked": ["linkId", "title", "documentId", "fileName"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
     expect(AUDIT_ACTIONS).toEqual([
@@ -82,6 +85,8 @@ describe("the fields of the history", () => {
       "condition.details_changed",
       "template.added",
       "template.changed",
+      "condition.document_linked",
+      "condition.document_unlinked",
     ]);
     expect(ENTITY_TYPES).toEqual(["claim", "document", "condition", "template"]);
   });
@@ -525,5 +530,153 @@ describe("the condition library migration", () => {
   it("writes no rows and never builds a whole row", () => {
     expect(CONDITION_LIBRARY).not.toMatch(/INSERT INTO "?(audit_log|condition_templates)/);
     expect(CONDITION_LIBRARY).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
+  });
+});
+
+describe("the condition evidence migration", () => {
+  const made = functionsOf(CONDITION_EVIDENCE);
+  const guard = made.condition_document_guard ?? "";
+  const evidence = made.condition_document_evidence ?? "";
+  const conditionGuard = made.claim_condition_guard ?? "";
+  const tablesOf = (text: string) => [...text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN|UPDATE)\s+([\w.]+)/g)].flatMap(([, table]) => table ?? []);
+  const at = (text: string, part: string) => text.indexOf(part);
+
+  it("makes the guard, the evidence step and the two functions of the history, and replaces the guard of a condition", () => {
+    expect(Object.keys(made).toSorted()).toEqual([
+      "audit_condition_document_insert",
+      "audit_condition_document_update",
+      "claim_condition_guard",
+      "condition_document_evidence",
+      "condition_document_guard",
+    ]);
+    expect(CONDITION_EVIDENCE).toContain("CREATE OR REPLACE FUNCTION public.claim_condition_guard()");
+    for (const name of ["condition_document_guard", "condition_document_evidence", "audit_condition_document_insert", "audit_condition_document_update"]) {
+      expect(CONDITION_EVIDENCE).toContain(`CREATE FUNCTION public.${name}()`);
+    }
+  });
+
+  it.each(["audit_condition_document_insert", "audit_condition_document_update", "condition_document_evidence"])(
+    "runs %s as its owner with a fixed search path, schema names and no caller",
+    (name) => {
+      const text = made[name] ?? "";
+      expect(text).toContain("SECURITY DEFINER");
+      expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+      for (const table of tablesOf(text).filter((table) => !/^(condition_title|document_name)$/.test(table))) expect(table).toMatch(/^public\./);
+      expect(CONDITION_EVIDENCE).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+    },
+  );
+
+  it.each(["condition_document_guard", "claim_condition_guard"])("runs %s as the caller, with a fixed search path and no caller", (name) => {
+    const text = made[name] ?? "";
+    expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(text).not.toContain("SECURITY DEFINER");
+    for (const table of tablesOf(text).filter((table) => !/^(condition_status|claim_status)$/.test(table))) expect(table).toMatch(/^public\./);
+    expect(CONDITION_EVIDENCE).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+  });
+
+  it("locks the condition for update before the claim for share, before any other rule", () => {
+    expect(at(guard, "FOR UPDATE")).toBeGreaterThan(0);
+    expect(at(guard, "FOR UPDATE")).toBeLessThan(at(guard, "FOR SHARE"));
+    expect(at(guard, "FROM public.claim_conditions")).toBeLessThan(at(guard, "FOR UPDATE"));
+    expect(at(guard, "FROM public.claims")).toBeLessThan(at(guard, "FOR SHARE"));
+    for (const rule of ["condition_documents_claim_undecided", "condition_documents_starts_linked", "condition_documents_limit", "condition_documents_fixed"]) {
+      expect(at(guard, "FOR SHARE")).toBeLessThan(at(guard, rule));
+    }
+    expect(at(guard, "FOR UPDATE")).toBeLessThan(at(guard, "condition_documents_condition_open"));
+    expect(guard).toContain("IF FOUND AND condition_status NOT IN ('open', 'received') THEN");
+    expect(guard).toContain("IF claim_status IN ('approved', 'rejected') THEN");
+  });
+
+  it("skips a pair linked already, after the lock, then counts the live links of the condition, refusing the 21st", () => {
+    const insert = guard.slice(at(guard, "IF TG_OP = 'INSERT'"), at(guard, "condition_documents_fixed"));
+    expect(insert).toContain("NEW.linked_at := now();");
+    const skip = insert.indexOf("RETURN NULL;");
+    expect(skip).toBeGreaterThan(insert.indexOf("live.document_id = NEW.document_id AND live.unlinked_at IS NULL"));
+    expect(skip).toBeLessThan(insert.indexOf("count(*)"));
+    expect(insert).toContain("live.tenant_id = NEW.tenant_id AND live.condition_id = NEW.condition_id AND live.unlinked_at IS NULL\n    ) >= 20 THEN");
+    expect(insert).toContain("CONSTRAINT = 'condition_documents_limit'");
+  });
+
+  it("lets a removal only name who removed the link, once, and sets its moment", () => {
+    const update = guard.slice(at(guard, "condition_documents_limit"));
+    for (const column of ["id", "tenant_id", "claim_id", "condition_id", "document_id", "linked_by", "linked_at"]) {
+      expect(update).toContain(`NEW.${column}`);
+      expect(update).toContain(`OLD.${column}`);
+    }
+    expect(update).toContain("OR OLD.unlinked_by IS NOT NULL OR NEW.unlinked_by IS NULL THEN");
+    expect(update).toContain("NEW.unlinked_at := now();");
+  });
+
+  it("steps the evidence by one per row, moving only an open condition to received, and returns the row", () => {
+    expect(evidence).toContain("SET evidence_count = claim_conditions.evidence_count + (CASE WHEN TG_OP = 'INSERT' THEN 1 ELSE -1 END)");
+    expect(evidence).toContain("status = CASE WHEN TG_OP = 'INSERT' AND claim_conditions.status = 'open' THEN 'received' ELSE claim_conditions.status END");
+    expect(evidence).toContain("status_note = CASE WHEN TG_OP = 'INSERT' AND claim_conditions.status = 'open' THEN 'A document was linked.' ELSE claim_conditions.status_note END");
+    expect(evidence).toContain("WHERE claim_conditions.tenant_id = NEW.tenant_id AND claim_conditions.claim_id = NEW.claim_id AND claim_conditions.id = NEW.condition_id;");
+    expect(evidence).toContain("RETURN NEW;");
+    expect(evidence).not.toContain("count(*)");
+  });
+
+  it("runs the guard, then the steps, before each row, and the history after", () => {
+    const triggers = [...CONDITION_EVIDENCE.matchAll(/CREATE TRIGGER "(\w+)" (BEFORE|AFTER) ([A-Z ]+?) ON "condition_documents" FOR EACH ROW (WHEN \([^)]*\) )?EXECUTE FUNCTION public\.(\w+)\(\);/g)].map(
+      ([, name, when, events, condition, fn]) => [name, when, events, condition?.trim() ?? null, fn],
+    );
+    const removal = "WHEN (OLD.unlinked_by IS DISTINCT FROM NEW.unlinked_by)";
+    expect(triggers).toEqual([
+      ["condition_documents_guard", "BEFORE", "INSERT OR UPDATE", null, "condition_document_guard"],
+      ["audit_condition_documents_insert", "AFTER", "INSERT", null, "audit_condition_document_insert"],
+      ["audit_condition_documents_update", "AFTER", "UPDATE", removal, "audit_condition_document_update"],
+      ["condition_documents_step_insert", "BEFORE", "INSERT", null, "condition_document_evidence"],
+      ["condition_documents_step_update", "BEFORE", "UPDATE", removal, "condition_document_evidence"],
+    ]);
+    // BEFORE triggers fire in the order of their names.
+    const before = triggers.filter(([, when]) => when === "BEFORE").map(([name]) => String(name));
+    expect(before.toSorted()).toEqual(["condition_documents_guard", "condition_documents_step_insert", "condition_documents_step_update"]);
+    expect(before.toSorted()[0]).toBe("condition_documents_guard");
+  });
+
+  it("writes the keys of the history of a link and its removal, the link's id included", () => {
+    for (const [name, action] of [
+      ["audit_condition_document_insert", "condition.document_linked"],
+      ["audit_condition_document_update", "condition.document_unlinked"],
+    ] as const) {
+      const text = made[name] ?? "";
+      expect(callsOf("jsonb_build_object", text).map((call) => keysOf(call))).toEqual([[...AUDIT_FIELDS[action]]]);
+      expect(text).toContain(`'${action}', 'condition', NEW.condition_id::text, NEW.claim_id, NULL,`);
+      expect(text).toContain("'linkId', NEW.id");
+    }
+  });
+
+  it("keeps the guard of 0014, with the evidence moving the version by one step, never with the owner or due day", () => {
+    const before = functionsOf(CONDITION_LIBRARY).claim_condition_guard ?? "";
+    const body = (text: string) => text.slice(text.indexOf("RETURNS trigger"));
+    const added = [
+      "  IF NEW.evidence_count IS DISTINCT FROM OLD.evidence_count AND (NEW.owner_id, NEW.due_on) IS DISTINCT FROM (OLD.owner_id, OLD.due_on) THEN\n    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'claim_conditions_one_change', MESSAGE = 'claim_conditions: a change of the evidence changes nothing else';\n  END IF;\n",
+      "  IF NEW.evidence_count IS DISTINCT FROM OLD.evidence_count AND abs(NEW.evidence_count - OLD.evidence_count) <> 1 THEN\n    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'claim_conditions_evidence_step', MESSAGE = 'claim_conditions: the evidence moves by one link at a time';\n  END IF;\n",
+    ].join("");
+    const expected = body(before)
+      .replace("  IF NEW.status IS DISTINCT FROM OLD.status AND NOT EXISTS (", `${added}  IF NEW.status IS DISTINCT FROM OLD.status AND NOT EXISTS (`)
+      .replace(
+        "IF (NEW.status, NEW.status_note, NEW.owner_id, NEW.due_on) IS DISTINCT FROM (OLD.status, OLD.status_note, OLD.owner_id, OLD.due_on) THEN",
+        "IF (NEW.status, NEW.status_note, NEW.owner_id, NEW.due_on, NEW.evidence_count)\n    IS DISTINCT FROM (OLD.status, OLD.status_note, OLD.owner_id, OLD.due_on, OLD.evidence_count) THEN",
+      );
+    expect(body(conditionGuard)).toBe(expected);
+    const list = conditionGuard.slice(conditionGuard.indexOf("FROM (VALUES"), conditionGuard.indexOf(") AS moves"));
+    const moves = [...list.matchAll(/\('(\w+)', '(\w+)'\)/g)].map(([, from, to]) => ({ from, to }));
+    expect(moves).toEqual(CONDITION_MOVES.map(({ from, to }) => ({ from, to })));
+  });
+
+  it("adds the unique keys before the foreign keys that need them, and replaces the plain index of the conditions", () => {
+    expect(CONDITION_EVIDENCE).toContain('DROP INDEX "claim_conditions_tenant_id_claim_id_id";');
+    for (const key of ["claim_conditions_tenant_id_claim_id_id_unique", "documents_tenant_id_claim_id_id"]) {
+      expect(at(CONDITION_EVIDENCE, `ADD CONSTRAINT "${key}" UNIQUE`)).toBeGreaterThan(0);
+      for (const foreign of ["condition_documents_condition", "condition_documents_document"]) {
+        expect(at(CONDITION_EVIDENCE, `ADD CONSTRAINT "${key}" UNIQUE`)).toBeLessThan(at(CONDITION_EVIDENCE, `ADD CONSTRAINT "${foreign}" FOREIGN KEY`));
+      }
+    }
+  });
+
+  it("writes no rows and never builds a whole row", () => {
+    expect(CONDITION_EVIDENCE).not.toMatch(/INSERT INTO "?(audit_log|condition_documents)/);
+    expect(CONDITION_EVIDENCE).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
   });
 });

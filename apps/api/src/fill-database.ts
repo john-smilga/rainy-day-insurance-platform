@@ -41,9 +41,10 @@ export interface Counts {
 }
 
 /**
- * The triggers that write the history, and the guard of the conditions. The seed turns them off and writes its own
- * rows: seeded conditions of decided claims are already in their end state, and the seed writes their history itself.
- * The triggers that set the deadlines, the version of the incident facts and the stage, the guard of approvals and the
+ * The triggers that write the history, and the guards of the conditions and of the links of documents. The seed turns
+ * them off and writes its own rows: seeded conditions of decided claims are already in their end state, and the seed
+ * writes their history itself. It makes no links, as it has no documents, so the evidence steps are off with them. The
+ * triggers that set the deadlines, the version of the incident facts and the stage, the guard of approvals and the
  * version of library entries stay on: the seed only inserts claims and entries.
  */
 const AUDIT_TRIGGERS = [
@@ -55,6 +56,11 @@ const AUDIT_TRIGGERS = [
   ["claim_conditions", "claim_conditions_guard"],
   ["condition_templates", "audit_condition_templates_insert"],
   ["condition_templates", "audit_condition_templates_update"],
+  ["condition_documents", "audit_condition_documents_insert"],
+  ["condition_documents", "audit_condition_documents_update"],
+  ["condition_documents", "condition_documents_guard"],
+  ["condition_documents", "condition_documents_step_insert"],
+  ["condition_documents", "condition_documents_step_update"],
 ] as const;
 
 async function insertAuditEntries(query: Query, entries: readonly AuditEntry[], timed: boolean): Promise<void> {
@@ -100,10 +106,10 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
   try {
     for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
     await query("TRUNCATE audit_log RESTART IDENTITY");
-    // The seed signs in as the main user, the only one who may empty tables and the history. Documents, changes of owner
-    // and conditions first: they point at claims, people and library entries. The files stay in the store, as made-up
-    // uploads nothing points at any more.
-    for (const table of ["documents", "claim_assignments", "claim_conditions", "condition_templates", "claims", "policies", "people", "tenants"]) {
+    // The seed signs in as the main user, the only one who may empty tables and the history. Links of documents first,
+    // then documents, changes of owner and conditions: they point at claims, people and library entries. The files stay
+    // in the store, as made-up uploads nothing points at any more.
+    for (const table of ["condition_documents", "documents", "claim_assignments", "claim_conditions", "condition_templates", "claims", "policies", "people", "tenants"]) {
       await query(`DELETE FROM ${table}`);
     }
     const tenants = makeTenants(size);
@@ -252,6 +258,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           created_at: "timestamptz",
           version: "integer",
           template_id: "integer",
+          evidence_count: "integer",
         },
         conditions.map((condition) => ({
           id: condition.id,
@@ -268,6 +275,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           created_at: condition.createdAt,
           version: condition.version,
           template_id: condition.templateId,
+          // The seed links no documents.
+          evidence_count: 0,
         })),
       );
       counts.policies += policies.length;
@@ -299,6 +308,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     await query(`ALTER SEQUENCE claim_assignments_id_seq RESTART WITH ${lastAssignment + 1}`);
     await query(`ALTER SEQUENCE claim_conditions_id_seq RESTART WITH ${lastCondition + 1}`);
     await query(`ALTER SEQUENCE condition_templates_id_seq RESTART WITH ${lastTemplate + 1}`);
+    await query("ALTER SEQUENCE condition_documents_id_seq RESTART WITH 1");
     for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`);
     await query("COMMIT");
   } catch (error) {
