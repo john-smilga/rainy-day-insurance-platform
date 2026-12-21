@@ -39,6 +39,14 @@ const claimOf = (ownerId: number | null): Claim => ({
   ownerId,
   assignedBy: ownerId === null ? null : "Riley Example",
   assignedOn: ownerId === null ? null : "2026-12-20",
+  incidentOn: null,
+  incidentPlace: null,
+  cause: null,
+  detailsVersion: 1,
+  coverLimitCents: null,
+  deductibleCents: null,
+  assignBy: null,
+  decideBy: null,
 });
 
 /** A store whose change gives `changed`, and whose claim 4 of organisation 2 is `shown` when asked again. */
@@ -59,6 +67,7 @@ function storeOf({ changed, shown, owner }: { changed?: Claim; shown?: Claim; ow
     findOwner: vi.fn(noted("findOwner", owner)),
     take: vi.fn(noted("take", changed)),
     assign: vi.fn(noted("assign", changed)),
+    editDetails: vi.fn(noted("editDetails", undefined)),
   };
   return { store, order };
 }

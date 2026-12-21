@@ -49,8 +49,8 @@ test("takes everything away first, then grants reading, and writing only of the 
     'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "made_up"',
     'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "made_up"',
     'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "made_up"',
-    'GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel", "filed_by") ON "claims" TO "made_up"',
-    'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id") ON "claims" TO "made_up"',
+    'GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel", "filed_by", "incident_on", "incident_place", "cause") ON "claims" TO "made_up"',
+    'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause") ON "claims" TO "made_up"',
     'GRANT INSERT ("id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by") ON "documents" TO "made_up"',
     'GRANT INSERT ("tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by") ON "claim_assignments" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claims_id_seq" TO "made_up"',
@@ -59,16 +59,21 @@ test("takes everything away first, then grants reading, and writing only of the 
   ]);
   // Never a write on the history, a delete, or a move of the numbers.
   expect(done.join("\n")).not.toMatch(/audit_log|DELETE|TRUNCATE|GRANT USAGE, UPDATE|GRANT ALL/);
+  // The version, the deadlines, the cover and the organisations' settings are never the API's to write.
+  expect(changes.filter((sql) => sql.startsWith("GRANT INSERT") || sql.startsWith("GRANT UPDATE")).join("\n")).not.toMatch(
+    /details_version|assign_by|decide_by|"policies"|"tenants"|cover_limit|deductible|within_days/,
+  );
 });
 
 test("on an older database, grants only the columns and sequences that exist", async () => {
-  const older = ALL_COLUMNS.filter(({ table, column }) => table !== "claim_assignments" && !(table === "claims" && ["owner_id", "filed_by"].includes(column)));
+  const later = ["owner_id", "filed_by", "incident_on", "incident_place", "cause"];
+  const older = ALL_COLUMNS.filter(({ table, column }) => table !== "claim_assignments" && !(table === "claims" && later.includes(column)));
   const { done, query } = fakeDatabase(["made_up"], older, ["claims_id_seq"]);
   await prepareApiUser(query, "made_up", async () => "unused");
   const grants = done.filter((sql) => sql.startsWith("GRANT"));
   expect(grants).toContain('GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel") ON "claims" TO "made_up"');
   expect(grants).toContain('GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by") ON "claims" TO "made_up"');
-  expect(grants.join()).not.toMatch(/claim_assignments|owner_id|filed_by/);
+  expect(grants.join()).not.toMatch(/claim_assignments|owner_id|filed_by|incident|cause/);
 });
 
 test("undoes everything when a statement fails, so the user never keeps half of it", async () => {

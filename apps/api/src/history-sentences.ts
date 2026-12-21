@@ -1,6 +1,7 @@
 // The sentences of a claim's history, as the web app's history panel words them, for the history file. The web app
 // keeps its own copy; both test files check the same examples, so the two stay alike.
 
+import type { Cause } from "./claims.js";
 import type { HistoryEntry } from "./history.js";
 
 export const UNKNOWN = "Unknown";
@@ -19,6 +20,26 @@ export function fileSize(bytes: number): string {
 
 /** The kind of a document in plain words. */
 export const kindOf = (contentType: string) => (contentType === "application/pdf" ? "PDF" : contentType.startsWith("image/") ? "Image" : "File");
+
+/** The words of each cause. */
+export const CAUSE_LABELS: Record<Cause, string> = {
+  storm: "Storm, wind or hail",
+  flood: "Flood",
+  water_leak: "Water leak",
+  fire: "Fire or smoke",
+  theft: "Theft or break-in",
+  collision: "Collision",
+  accidental_damage: "Accidental damage",
+  illness_or_injury: "Illness or injury",
+  travel_disruption: "Travel disruption",
+  lost_luggage: "Lost or delayed luggage",
+  other: "Something else",
+};
+
+const isCause = (value: string): value is Cause => Object.hasOwn(CAUSE_LABELS, value);
+
+/** A cause in words. One this code does not know, as one added later, shows as its value with spaces. */
+export const causeLabel = (value: string) => (isCause(value) ? CAUSE_LABELS[value] : value.replaceAll("_", " "));
 
 /** Who made the change: a person's name, "System", or "Unknown". */
 export function actorName({ actor }: Pick<HistoryEntry, "actor">, name: (id: number) => string): string {
@@ -46,6 +67,31 @@ const ownerOf = (values: Record<string, unknown> | null): number | null | undefi
   return value === null || isPositiveId(value) ? value : undefined;
 };
 
+/** The recorded incident facts of a filing, in the order day, place, cause, each only when it is there. */
+function filedFacts(after: Record<string, unknown> | null): string {
+  const day = textOf(after, "incidentOn");
+  const place = textOf(after, "incidentPlace");
+  const cause = textOf(after, "cause");
+  return [day && ` Incident on ${day}.`, place && ` Place: ${place}.`, cause && ` Cause: ${causeLabel(cause)}.`].filter(Boolean).join("");
+}
+
+const NOT_RECORDED = "not recorded";
+
+/** One part for each incident fact that changed, in the order day, place, cause. */
+function changedFacts(before: Record<string, unknown> | null, after: Record<string, unknown> | null): string {
+  const changed = (key: string) => valueOf(before, key) !== undefined || valueOf(after, key) !== undefined;
+  const word = (values: Record<string, unknown> | null, key: string, label: (text: string) => string = (text) => text) => {
+    const text = textOf(values, key);
+    return text === undefined ? NOT_RECORDED : label(text);
+  };
+  const parts = [
+    changed("incidentOn") ? `Date of the incident: ${word(before, "incidentOn")} to ${word(after, "incidentOn")}.` : undefined,
+    changed("incidentPlace") ? `Place: ${word(before, "incidentPlace")} to ${word(after, "incidentPlace")}.` : undefined,
+    changed("cause") ? `Cause: ${word(before, "cause", causeLabel)} to ${word(after, "cause", causeLabel)}.` : undefined,
+  ];
+  return parts.filter((part) => part !== undefined).join(" ");
+}
+
 function ownerSentence(entry: HistoryEntry, actor: string, previous: number | null | undefined, next: number | null | undefined, name: (id: number) => string): string {
   if (previous === undefined || next === undefined) return `${actor} changed the owner.`;
   if (previous === null && next !== null) {
@@ -66,7 +112,14 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       const reportedOn = textOf(after, "reportedOn");
       const channel = textOf(after, "channel");
       const text = `${actor} filed the claim.`;
-      return amount !== undefined && reportedOn !== undefined && channel !== undefined ? { text, detail: `${money(amount)}, reported on ${reportedOn} through ${channel}.` } : { text };
+      const base = amount !== undefined && reportedOn !== undefined && channel !== undefined ? `${money(amount)}, reported on ${reportedOn} through ${channel}.` : "";
+      const detail = `${base}${filedFacts(after)}`.trim();
+      return detail === "" ? { text } : { text, detail };
+    }
+    case "claim.details_changed": {
+      const text = `${actor} changed the incident details.`;
+      const detail = changedFacts(before, after);
+      return detail === "" ? { text } : { text, detail };
     }
     case "claim.decided": {
       const status = textOf(after, "status");

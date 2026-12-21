@@ -1,12 +1,16 @@
 /** Made-up insurance companies with their policies and claims. The same size always gives the same data. */
 
 import { AUDIT_FIELDS, type AuditAction } from "./audit.js";
+import type { Cause } from "./claims.js";
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
 import { can, isRole, type Role } from "./roles.js";
 
 export interface Tenant {
   id: number;
   name: string;
+  /** The organisation's handling deadlines in days, or nothing for the defaults. */
+  assignWithinDays: number | null;
+  decideWithinDays: number | null;
 }
 
 export interface Policy {
@@ -17,6 +21,8 @@ export interface Policy {
   holderName: string;
   monthlyPremiumCents: number;
   startsOn: string;
+  coverLimitCents: number;
+  deductibleCents: number;
 }
 
 export interface Claim {
@@ -33,6 +39,9 @@ export interface Claim {
   filedBy: number | null;
   /** The id of the person who owns it, or nothing while unassigned. */
   ownerId: number | null;
+  incidentOn: string;
+  incidentPlace: string;
+  cause: Cause;
 }
 
 /** A change of a claim's owner. The seed gives each owned claim one, from nobody to its owner. */
@@ -72,6 +81,28 @@ const DAMAGES = {
   travel: ["The flight was cancelled by a storm", "The luggage got lost", "The ferry did not sail"],
   pet: ["The dog ate an umbrella", "The cat slipped on wet tiles", "The rabbit caught a cold"],
 } as const;
+// The cause beside each damage above, in the same order.
+const CAUSES_OF = {
+  home: ["storm", "storm", "flood"],
+  auto: ["storm", "collision", "accidental_damage"],
+  travel: ["travel_disruption", "lost_luggage", "travel_disruption"],
+  pet: ["illness_or_injury", "illness_or_injury", "illness_or_injury"],
+} as const satisfies Record<(typeof PRODUCTS)[number], readonly [Cause, Cause, Cause]>;
+// Made-up places, picked with the same index as the damage.
+const PLACES = {
+  home: ["14 Puddle Lane, Drizzleton", "3 Cloud Row, Mistford", "Cellar of 9 Brook Street, Rainport"],
+  auto: ["Car park on Gale Street, Mistford", "Ring road near Drizzleton", "Forest road outside Rainport"],
+  travel: ["Rainport airport", "Drizzleton station", "Rainport ferry terminal"],
+  pet: ["At home", "Kitchen at home", "Garden hutch at home"],
+} as const;
+
+/** The made-up cover of each product, in cents. The migration 0011_claim_file.sql gives policies that are already there the same. */
+export const COVER = {
+  home: { coverLimitCents: 25_000_000, deductibleCents: 100_000 },
+  auto: { coverLimitCents: 5_000_000, deductibleCents: 50_000 },
+  travel: { coverLimitCents: 1_000_000, deductibleCents: 10_000 },
+  pet: { coverLimitCents: 750_000, deductibleCents: 25_000 },
+} as const;
 
 const DAY_MS = 24 * 60 * 60_000;
 const FIRST_DAY = Date.UTC(2026, 0, 1);
@@ -87,7 +118,9 @@ export function makeTenants({ tenants }: Size): Tenant[] {
   return Array.from({ length: tenants }, (_, index) => {
     const round = Math.floor(index / COMPANIES.length);
     const name = COMPANIES[index % COMPANIES.length] ?? "Company";
-    return { id: index + 1, name: round === 0 ? name : `${name} ${round + 1}` };
+    // Only the first organisation has deadlines of its own; the others use the defaults.
+    const days = index === 0 ? { assignWithinDays: 2, decideWithinDays: 21 } : { assignWithinDays: null, decideWithinDays: null };
+    return { id: index + 1, name: round === 0 ? name : `${name} ${round + 1}`, ...days };
   });
 }
 
@@ -138,6 +171,7 @@ export function makePolicies(
       holderName: `${FIRST_NAMES[id % FIRST_NAMES.length]} ${LAST_NAMES[id % LAST_NAMES.length]}`,
       monthlyPremiumCents: 1_500 + ((id * 137) % 12_000),
       startsOn: day(id % 180),
+      ...COVER[product],
     });
     if (index % 3 !== 0) continue;
     const status = pick(STATUSES, Math.floor(index / 3));
@@ -147,19 +181,23 @@ export function makePolicies(
       // The claim's own id, so filling twice gives the same rows.
       assignments.push({ id, tenantId: tenant.id, claimId: id, ownerId: owner.id, assignedBy: assigner.id, assignedAt: `${day(reported)}T12:00:00.000Z` });
     }
+    const damage = Math.floor(id / 4);
     claims.push({
       // Every policy has room for one claim, so the numbers never meet.
       id,
       tenantId: tenant.id,
       policyId: id,
       status,
-      description: pick(DAMAGES[product], Math.floor(id / 4)),
+      description: pick(DAMAGES[product], damage),
       amountCents: 10_000 + ((id * 7_919) % 900_000),
       reportedOn: day(reported),
       channel: pick(CHANNELS, Math.floor(index / 3)),
       decidedOn: status === "approved" || status === "rejected" ? day(reported + 3 + (id % 20)) : null,
       filedBy: filerAt(filers, claims.length)?.id ?? null,
       ownerId: owner?.id ?? null,
+      incidentOn: day(reported - (id % 6)),
+      incidentPlace: pick(PLACES[product], damage),
+      cause: pick(CAUSES_OF[product], damage),
     });
   }
   return { policies, claims, assignments };
@@ -241,6 +279,9 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
               reportedOn: claim.reportedOn,
               channel: claim.channel,
               filedById: claim.filedBy,
+              incidentOn: claim.incidentOn,
+              incidentPlace: claim.incidentPlace,
+              cause: claim.cause,
             }),
             occurredAt: `${claim.reportedOn}T09:00:00.000Z`,
           },

@@ -14,6 +14,7 @@ const ERRORS = {
   own_claim: { status: 403, message: "You filed this claim, so someone else must decide it." },
   not_found: { status: 404, message: "Not found." },
   already_decided: { status: 409, message: "Someone already decided this claim." },
+  details_changed: { status: 409, message: "Someone changed the details of this claim first. Reload it to see them." },
   owner_changed: { status: 409, message: "Someone changed the owner of this claim. Reload it to see who owns it now." },
   file_too_large: { status: 413, message: "Choose a file of up to 10 MB." },
   unsupported_file: { status: 415, message: "Choose a PDF, JPEG or PNG file." },

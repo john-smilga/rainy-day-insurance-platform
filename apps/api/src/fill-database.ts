@@ -26,7 +26,10 @@ export interface Counts {
   auditEntries: number;
 }
 
-/** The triggers that write the history. The seed turns them off and writes its own rows. */
+/**
+ * The triggers that write the history. The seed turns them off and writes its own rows. The triggers that set the
+ * deadlines and the version of the incident facts stay on.
+ */
 const AUDIT_TRIGGERS = [
   ["claims", "audit_claims_insert"],
   ["claims", "audit_claims_update"],
@@ -81,7 +84,12 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
     // any more.
     for (const table of ["documents", "claim_assignments", "claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
-    await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
+    await insert(
+      query,
+      "tenants",
+      { id: "integer", name: "text", assign_within_days: "integer", decide_within_days: "integer" },
+      tenants.map((tenant) => ({ id: tenant.id, name: tenant.name, assign_within_days: tenant.assignWithinDays, decide_within_days: tenant.decideWithinDays })),
+    );
     const people = makePeople(tenants);
     await insert(
       query,
@@ -106,6 +114,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           holder_name: "text",
           monthly_premium_cents: "integer",
           starts_on: "date",
+          cover_limit_cents: "integer",
+          deductible_cents: "integer",
         },
         policies.map((policy) => ({
           id: policy.id,
@@ -115,6 +125,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           holder_name: policy.holderName,
           monthly_premium_cents: policy.monthlyPremiumCents,
           starts_on: policy.startsOn,
+          cover_limit_cents: policy.coverLimitCents,
+          deductible_cents: policy.deductibleCents,
         })),
       );
       await insert(
@@ -132,6 +144,9 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           decided_on: "date",
           filed_by: "integer",
           owner_id: "integer",
+          incident_on: "date",
+          incident_place: "text",
+          cause: "text",
         },
         claims.map((claim) => ({
           id: claim.id,
@@ -145,6 +160,9 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           decided_on: claim.decidedOn,
           filed_by: claim.filedBy,
           owner_id: claim.ownerId,
+          incident_on: claim.incidentOn,
+          incident_place: claim.incidentPlace,
+          cause: claim.cause,
         })),
       );
       await insert(

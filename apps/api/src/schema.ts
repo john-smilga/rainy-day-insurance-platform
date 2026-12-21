@@ -3,10 +3,20 @@
 import { sql } from "drizzle-orm";
 import { bigint, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
-export const tenants = pgTable("tenants", {
-  id: integer().primaryKey(),
-  name: text().notNull().unique(),
-});
+export const tenants = pgTable(
+  "tenants",
+  {
+    id: integer().primaryKey(),
+    name: text().notNull().unique(),
+    // The organisation's handling deadlines in days from the report day. Empty for the defaults of 0011_claim_file.sql.
+    assignWithinDays: integer("assign_within_days"),
+    decideWithinDays: integer("decide_within_days"),
+  },
+  (table) => [
+    check("tenants_assign_within_days", sql`${table.assignWithinDays} BETWEEN 1 AND 365`),
+    check("tenants_decide_within_days", sql`${table.decideWithinDays} BETWEEN 1 AND 365`),
+  ],
+);
 
 export const policies = pgTable(
   "policies",
@@ -20,11 +30,20 @@ export const policies = pgTable(
     holderName: text("holder_name").notNull(),
     monthlyPremiumCents: integer("monthly_premium_cents").notNull(),
     startsOn: date("starts_on").notNull(),
+    // What the policy pays at most for one claim, and what the holder pays first.
+    coverLimitCents: integer("cover_limit_cents"),
+    deductibleCents: integer("deductible_cents"),
   },
   (table) => [
     unique("policies_tenant_id_id").on(table.tenantId, table.id),
     check("policies_product", sql`${table.product} IN ('home', 'auto', 'travel', 'pet')`),
     check("policies_monthly_premium_cents", sql`${table.monthlyPremiumCents} > 0`),
+    // Both empty or both set, with a deductible below the limit.
+    check(
+      "policies_cover",
+      // Each side says NOT NULL itself: a comparison with an empty value is unknown, which a check lets through.
+      sql`(${table.coverLimitCents} IS NULL AND ${table.deductibleCents} IS NULL) OR (${table.coverLimitCents} IS NOT NULL AND ${table.deductibleCents} IS NOT NULL AND ${table.coverLimitCents} > 0 AND ${table.deductibleCents} >= 0 AND ${table.deductibleCents} < ${table.coverLimitCents})`,
+    ),
   ],
 );
 
@@ -71,6 +90,15 @@ export const claims = pgTable(
     filedBy: integer("filed_by"),
     // The person who owns the claim now, a claims handler or adjuster of the same organisation. Empty while unassigned.
     ownerId: integer("owner_id"),
+    // The facts of the loss: its day, its place and its cause. Empty for claims from before them.
+    incidentOn: date("incident_on"),
+    incidentPlace: text("incident_place"),
+    cause: text(),
+    // Counts the changes of the three facts above. Only the database moves it, by the trigger of 0011_claim_file.sql.
+    detailsVersion: integer("details_version").notNull().default(1),
+    // The day by which the claim should have an owner, and a decision. Set by the database when the claim is filed.
+    assignBy: date("assign_by"),
+    decideBy: date("decide_by"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
@@ -91,6 +119,13 @@ export const claims = pgTable(
     check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
     check("claims_decision_note", sql`char_length(${table.decisionNote}) <= 1000`),
+    check("claims_incident_on", sql`${table.incidentOn} <= ${table.reportedOn}`),
+    check("claims_incident_place", sql`char_length(${table.incidentPlace}) BETWEEN 1 AND 200`),
+    check(
+      "claims_cause",
+      sql`${table.cause} IN ('storm', 'flood', 'water_leak', 'fire', 'theft', 'collision', 'accidental_damage', 'illness_or_injury', 'travel_disruption', 'lost_luggage', 'other')`,
+    ),
+    check("claims_details_version", sql`${table.detailsVersion} >= 1`),
   ],
 );
 

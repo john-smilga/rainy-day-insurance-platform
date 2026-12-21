@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, test } from "vitest";
 import { AUDIT_FIELDS } from "./audit.js";
-import { assignersOf, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
+import { CAUSES } from "./claims.js";
+import { assignersOf, COVER, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
 
 const size = { tenants: 7, policiesPerTenant: 20 };
@@ -41,6 +42,38 @@ test("exactly the approved and rejected claims have a day of decision, after the
       if (decidedOn) expect(decidedOn > reportedOn).toBe(true);
     }
   }
+});
+
+test("every claim has a day of the loss on or before its report, a cause of the list and a place of 1 to 200 characters", () => {
+  for (const { claims } of everything()) {
+    for (const { incidentOn, reportedOn, cause, incidentPlace } of claims) {
+      expect(incidentOn <= reportedOn).toBe(true);
+      expect(CAUSES).toContain(cause);
+      expect([...incidentPlace].length).toBeGreaterThanOrEqual(1);
+      expect([...incidentPlace].length).toBeLessThanOrEqual(200);
+    }
+  }
+  const causes = new Set(everything().flatMap(({ claims }) => claims.map(({ cause }) => cause)));
+  expect(causes.size).toBeGreaterThan(3);
+});
+
+test("every policy has the made-up cover of its product", () => {
+  expect(COVER).toEqual({
+    home: { coverLimitCents: 25_000_000, deductibleCents: 100_000 },
+    auto: { coverLimitCents: 5_000_000, deductibleCents: 50_000 },
+    travel: { coverLimitCents: 1_000_000, deductibleCents: 10_000 },
+    pet: { coverLimitCents: 750_000, deductibleCents: 25_000 },
+  });
+  for (const { policies } of everything()) {
+    for (const policy of policies) expect([policy.coverLimitCents, policy.deductibleCents]).toEqual([COVER[policy.product].coverLimitCents, COVER[policy.product].deductibleCents]);
+  }
+});
+
+test("only the first organisation has deadlines of its own: 2 days to assign and 21 to decide", () => {
+  expect(makeTenants(size).map(({ assignWithinDays, decideWithinDays }) => [assignWithinDays, decideWithinDays])).toEqual([
+    [2, 21],
+    ...Array.from({ length: 6 }, () => [null, null]),
+  ]);
 });
 
 test("four made-up people belong to each of the first two organisations", () => {
@@ -231,6 +264,11 @@ describe("the history of the seed", () => {
     );
     expect(entries.map((entry) => entry.action)).toEqual([...filings, ...changes, ...states].map((entry) => entry.action));
     expect(entries.some((entry) => entry.action === "claim.decided")).toBe(false);
+    expect(filings.map((entry) => entry.newValues)).toEqual(
+      claims
+        .filter((claim) => claim.filedBy !== null)
+        .map((claim) => expect.objectContaining({ incidentOn: claim.incidentOn, incidentPlace: claim.incidentPlace, cause: claim.cause })),
+    );
   });
 
   it("names each claim and its tenant, keeps only the keys of each action, and never an email", () => {

@@ -2,7 +2,8 @@ import cookieParser from "cookie-parser";
 import express, { type Express, type RequestHandler, type Response } from "express";
 import { answerAssignment, answerOwnerList, answerTaking } from "./assignments.js";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
-import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, type ClaimStore } from "./claims.js";
+import { answerDetailsChange } from "./claim-details.js";
+import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, answerIncidentFiling, type ClaimStore } from "./claims.js";
 import { type CheckDatabase, errorCode, logError } from "./database.js";
 import {
   answerDocumentList,
@@ -278,6 +279,22 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       auth.requireCsrf,
       express.json({ limit: "16kb" }),
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerFiling(user.email, req.params.organisationId, req.body, parts))),
+    );
+    // Filings with their incident facts, kept apart from the address above, so an older API never takes them and drops
+    // the facts: it answers 404 instead.
+    app.post(
+      "/api/v1/organisations/:organisationId/claim-filings",
+      auth.requireCsrf,
+      express.json({ limit: "16kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerIncidentFiling(user.email, req.params.organisationId, req.body, parts))),
+    );
+    // An edit changes only the incident facts; decisions and owners keep their own actions.
+    app.patch(
+      "/api/v1/organisations/:organisationId/claims/:claimId",
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "4kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerDetailsChange(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
     );
     // A decision is an action of its own, never an edit of the status.
     for (const [action, status] of [

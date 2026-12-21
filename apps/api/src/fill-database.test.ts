@@ -198,3 +198,30 @@ test("seeded claims name their owner, and each owned claim has its change of own
   expect(new Set(ownedClaims.map(({ owner_id }) => owner_id))).toEqual(new Set([3, 4, 6, 7]));
   expect(new Set(rows.map(({ assigned_by }) => assigned_by))).toEqual(new Set([1, 2]));
 });
+
+test("seeds the deadline settings, the cover and the incident facts, and leaves the deadlines and the version to the database", async () => {
+  const inserts = new Map<string, { sql: string; rows: Record<string, unknown>[] }[]>();
+  const query: Query = async (sql, values) => {
+    const table = /^INSERT INTO (\w+)/.exec(sql)?.[1];
+    if (table !== undefined) inserts.set(table, [...(inserts.get(table) ?? []), { sql, rows: JSON.parse(String(values?.[0])) }]);
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 2, policiesPerTenant: 12 });
+  const [tenants] = inserts.get("tenants") ?? [];
+  expect(tenants?.sql).toMatch(/INSERT INTO tenants \(id, name, assign_within_days, decide_within_days\)/);
+  expect(tenants?.rows.map(({ assign_within_days, decide_within_days }) => [assign_within_days, decide_within_days])).toEqual([
+    [2, 21],
+    [null, null],
+  ]);
+  for (const { sql, rows } of inserts.get("policies") ?? []) {
+    expect(sql).toMatch(/INSERT INTO policies \([^)]*cover_limit_cents, deductible_cents\)/);
+    for (const row of rows) expect(row.cover_limit_cents).toBeGreaterThan(Number(row.deductible_cents));
+  }
+  const claims = inserts.get("claims") ?? [];
+  expect(claims).toHaveLength(2);
+  for (const { sql, rows } of claims) {
+    expect(sql).toMatch(/INSERT INTO claims \([^)]*incident_on, incident_place, cause\)/);
+    expect(sql).not.toMatch(/assign_by|decide_by|details_version/);
+    for (const row of rows) expect([typeof row.incident_on, typeof row.incident_place, typeof row.cause]).toEqual(["string", "string", "string"]);
+  }
+});
