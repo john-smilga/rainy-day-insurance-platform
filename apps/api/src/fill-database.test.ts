@@ -19,19 +19,26 @@ test("fills the tables in one go, with the history off and on again, and counts 
     policies: 60,
     claims: 20,
     assignments: 18,
-    // Every claim filed by someone, every change of owner, and every claim's state.
-    auditEntries: 20 + 18 + 20,
+    // Two for each of six claims of each tenant: those in the first and third block of four.
+    conditions: 24,
+    // Every claim filed by someone, every change of owner, every condition added and the eight that moved, and every
+    // claim's state.
+    auditEntries: 20 + 18 + 24 + 8 + 20,
   });
-  expect(done.slice(0, 5)).toEqual([
+  expect(done.slice(0, 8)).toEqual([
     "BEGIN",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
     "ALTER TABLE documents",
+    "ALTER TABLE claim_conditions",
+    "ALTER TABLE claim_conditions",
+    "ALTER TABLE claim_conditions",
     "TRUNCATE audit_log RESTART",
   ]);
-  expect(done.slice(5, 11)).toEqual([
+  expect(done.slice(8, 15)).toEqual([
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
+    "DELETE FROM claim_conditions",
     "DELETE FROM claims",
     "DELETE FROM policies",
     "DELETE FROM people",
@@ -39,17 +46,38 @@ test("fills the tables in one go, with the history off and on again, and counts 
   ]);
   const inserts = done.filter((sql) => sql.startsWith("INSERT"));
   expect(new Set(inserts)).toEqual(
-    new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims", "INSERT INTO claim_assignments", "INSERT INTO audit_log", "INSERT INTO audit_log_start"]),
+    new Set([
+      "INSERT INTO tenants",
+      "INSERT INTO people",
+      "INSERT INTO policies",
+      "INSERT INTO claims",
+      "INSERT INTO claim_assignments",
+      "INSERT INTO claim_conditions",
+      "INSERT INTO audit_log",
+      "INSERT INTO audit_log_start",
+    ]),
   );
   expect(inserts.lastIndexOf("INSERT INTO claim_assignments")).toBeGreaterThan(inserts.indexOf("INSERT INTO claims"));
+  expect(inserts.indexOf("INSERT INTO claim_conditions")).toBe(inserts.indexOf("INSERT INTO claim_assignments") + 1);
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
   expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
   expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
-  expect(done.slice(-6)).toEqual(["ALTER SEQUENCE claims_id_seq", "ALTER SEQUENCE claim_assignments_id_seq", "ALTER TABLE claims", "ALTER TABLE claims", "ALTER TABLE documents", "COMMIT"]);
+  expect(done.slice(-10)).toEqual([
+    "ALTER SEQUENCE claims_id_seq",
+    "ALTER SEQUENCE claim_assignments_id_seq",
+    "ALTER SEQUENCE claim_conditions_id_seq",
+    "ALTER TABLE claims",
+    "ALTER TABLE claims",
+    "ALTER TABLE documents",
+    "ALTER TABLE claim_conditions",
+    "ALTER TABLE claim_conditions",
+    "ALTER TABLE claim_conditions",
+    "COMMIT",
+  ]);
   expect(done.some((sql) => sql.includes("setval"))).toBe(false);
 });
 
-test("turns exactly the three triggers of the history off, then on again, and moves the numbers past the seed's", async () => {
+test("turns exactly the triggers of the history and the guard of the conditions off, then on again, and moves the numbers past the seed's", async () => {
   const said: { sql: string; values: unknown[] | undefined }[] = [];
   await fillDatabase(
     async (sql, values) => {
@@ -63,14 +91,24 @@ test("turns exactly the three triggers of the history off, then on again, and mo
     "ALTER TABLE claims DISABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims DISABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents DISABLE TRIGGER audit_documents_insert",
+    "ALTER TABLE claim_conditions DISABLE TRIGGER audit_claim_conditions_insert",
+    "ALTER TABLE claim_conditions DISABLE TRIGGER audit_claim_conditions_update",
+    "ALTER TABLE claim_conditions DISABLE TRIGGER claim_conditions_guard",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
+    "ALTER TABLE claim_conditions ENABLE TRIGGER audit_claim_conditions_insert",
+    "ALTER TABLE claim_conditions ENABLE TRIGGER audit_claim_conditions_update",
+    "ALTER TABLE claim_conditions ENABLE TRIGGER claim_conditions_guard",
   ]);
+  // The guard of approvals stays on: the seed only inserts claims.
+  expect(triggers.join()).not.toContain("claims_approval_guard");
   // The highest seeded claim is policy 58, the highest change of owner that claim too.
   expect(said.filter(({ sql }) => sql.startsWith("ALTER SEQUENCE")).map(({ sql }) => sql)).toEqual([
     "ALTER SEQUENCE claims_id_seq RESTART WITH 59",
     "ALTER SEQUENCE claim_assignments_id_seq RESTART WITH 59",
+    // The highest condition is the second of the claim of policy 58.
+    "ALTER SEQUENCE claim_conditions_id_seq RESTART WITH 117",
   ]);
   const start = said.find(({ sql }) => sql.startsWith("INSERT INTO audit_log_start"));
   expect(start?.sql).toContain("now()");
@@ -223,5 +261,23 @@ test("seeds the deadline settings, the cover and the incident facts, and leaves 
     expect(sql).toMatch(/INSERT INTO claims \([^)]*incident_on, incident_place, cause, stage\)/);
     expect(sql).not.toMatch(/assign_by|decide_by|details_version/);
     for (const row of rows) expect([typeof row.incident_on, typeof row.incident_place, typeof row.cause, typeof row.stage]).toEqual(["string", "string", "string", "string"]);
+  }
+});
+
+test("seeds the conditions with every column, their moment and version included, after the changes of owner", async () => {
+  const inserts: { sql: string; rows: Record<string, unknown>[] }[] = [];
+  const query: Query = async (sql, values) => {
+    if (sql.startsWith("INSERT INTO claim_conditions")) inserts.push({ sql, rows: JSON.parse(String(values?.[0])) });
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 });
+  expect(inserts).toHaveLength(2);
+  for (const { sql, rows } of inserts) {
+    expect(sql).toMatch(
+      /INSERT INTO claim_conditions \(id, tenant_id, claim_id, title, reason, blocking, owner_id, due_on, status, status_note, created_by, created_at, version\)/,
+    );
+    expect(sql).toContain("created_at timestamptz");
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) expect(Object.keys(row)).toHaveLength(13);
   }
 });

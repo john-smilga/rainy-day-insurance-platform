@@ -43,6 +43,7 @@ const CLAIM: Claim = {
   assignBy: "2026-07-14",
   decideBy: "2026-08-02",
   stage: "filed",
+  openBlockingConditions: 0,
 };
 
 const DECIDED: Claim = { ...CLAIM, status: "rejected", decidedOn: "2026-07-20", decidedBy: "Morgan Example", stage: "decided" };

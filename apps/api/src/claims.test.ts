@@ -14,6 +14,7 @@ import {
   type Decision,
   decodeCursor,
   encodeCursor,
+  isRefusal,
   type ListRequest,
   readDecision,
   readIncidentClaim,
@@ -65,6 +66,7 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   assignBy: null,
   decideBy: null,
   stage: status === "open" ? "filed" : status === "in review" ? "in_review" : "decided",
+  openBlockingConditions: 0,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -591,6 +593,27 @@ describe("answerDecision", () => {
     expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today)).toMatchObject({ status: 409, body: { error: { code: "already_decided" } } });
   });
 
+  it("answers 403 conditions_open for an approval while a blocking condition is open, after the person's own claim", async () => {
+    const blocked = { ...claimOf(1, "2026-07-10", "in review"), filedById: 7, openBlockingConditions: 2 };
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged(blocked) }, today)).toEqual({
+      status: 403,
+      body: { error: { code: "conditions_open", message: "Clear or waive every blocking condition before approving this claim." } },
+    });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged({ ...blocked, filedById: 2 }) }, today)).toMatchObject({
+      body: { error: { code: "own_claim" } },
+    });
+    expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged({ ...blocked, status: "approved" }) }, today)).toMatchObject({
+      body: { error: { code: "already_decided" } },
+    });
+  });
+
+  it("never answers conditions_open to a rejection", async () => {
+    const blocked = { ...claimOf(1, "2026-07-10", "in review"), filedById: 7, openBlockingConditions: 2 };
+    expect(await answerDecision("riley@example.com", "2", "1", "rejected", {}, { find, store: unchanged(blocked) }, today)).toMatchObject({
+      body: { error: { code: "no_organisation" } },
+    });
+  });
+
   it("answers 404 when nothing was decided and the claim is not there", async () => {
     expect(await answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store: unchanged(undefined) }, today)).toMatchObject({ status: 404 });
   });
@@ -607,6 +630,17 @@ describe("answerDecision", () => {
 const REQUEST_ID = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
 const RILEY: AuditActor = { kind: "person", personId: 2 };
 const TAYLOR: AuditActor = { kind: "person", personId: 6 };
+
+describe("isRefusal", () => {
+  it("knows a refusal of the database by its code and the name of its rule, also inside the error that carries it", () => {
+    const refusal = Object.assign(new Error("refused"), { code: "23514", constraint: "claims_conditions_cleared" });
+    expect(isRefusal(refusal, "claims_conditions_cleared")).toBe(true);
+    expect(isRefusal(new Error("wrapped", { cause: refusal }), "claims_conditions_cleared")).toBe(true);
+    expect(isRefusal(refusal, "claims_status")).toBe(false);
+    expect(isRefusal({ ...refusal, code: "23505" }, "claims_conditions_cleared")).toBe(false);
+    expect(isRefusal("refused", "claims_conditions_cleared")).toBe(false);
+  });
+});
 
 describe("createClaimStore", () => {
   const row = { ...claimOf(4, "2026-07-12"), status: "in review" };
@@ -690,6 +724,29 @@ describe("createClaimStore", () => {
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
     expect(asked[0]?.sql).toContain("AND people.tenant_id = $1 AND people.email = $6");
     expect(asked[0]?.sql).toContain("AND claims.filed_by IS DISTINCT FROM people.id");
+  });
+
+  it("approves only without a blocking condition that is open or received, and reads the count in every claim", async () => {
+    const { store, asked } = recording([]);
+    await store.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("AND ($3::text <> 'approved' OR NOT EXISTS (");
+    expect(sql).toContain("blocking.tenant_id = $1 AND blocking.claim_id = $2 AND blocking.blocking AND blocking.status IN ('open', 'received')");
+    await store.find(2, 4);
+    expect(asked[1]?.sql).toContain('AS "openBlockingConditions"');
+  });
+
+  it("answers nothing when the guard of the database refuses an approval, so the answer says why, and lets every other error through", async () => {
+    const refusal = (constraint: string) => Object.assign(new Error("refused"), { code: "23514", constraint });
+    const refused = storeOf(async () => {
+      throw refusal("claims_conditions_cleared");
+    });
+    expect(await refused.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY)).toBeUndefined();
+    expect(ends).toEqual(["rollback"]);
+    const other = storeOf(async () => {
+      throw refusal("claims_status");
+    });
+    await expect(other.decide(2, 4, { status: "approved", note: null, detailsVersion: null }, "riley@example.com", "2026-08-02", RILEY)).rejects.toThrow("refused");
   });
 
   it("answers a decision with the claim read again by a fresh statement", async () => {
@@ -994,7 +1051,7 @@ describe("createClaimStore", () => {
     await store.list(2, { status: null, owner: null, stage: "paying", after: undefined, limit: 21 }, 6);
     expect(asked[0]?.values?.[7]).toBe("paying");
     expect(asked[0]?.sql).toContain("AND ($8::text IS NULL OR claims.stage = $8::text)");
-    expect(asked[0]?.sql).toMatch(/claims\.stage\n/);
+    expect(asked[0]?.sql).toMatch(/claims\.stage,\n/);
     expect(await recording([{ ...row, stage: "on_hold" }]).store.find(2, 4)).toMatchObject({ stage: "on_hold" });
   });
 

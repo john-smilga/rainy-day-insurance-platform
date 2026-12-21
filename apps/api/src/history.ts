@@ -69,6 +69,16 @@ const stage = z
   .max(40)
   .regex(/^[a-z]+(_[a-z]+)*$/);
 
+const title = codePoints(1, 120);
+const reason = codePoints(1, 1_000);
+const statusNote = codePoints(1, 1_000).nullable();
+const dueOn = z.iso.date().nullable();
+// A format, not the list, so a status of a condition added later still shows.
+const conditionStatus = z
+  .string()
+  .max(40)
+  .regex(/^[a-z]+(_[a-z]+)*$/);
+
 type Allowed = { [Action in AuditAction]: Partial<Record<(typeof AUDIT_FIELDS)[Action][number], z.ZodType>> };
 
 /**
@@ -86,6 +96,9 @@ export const HISTORY_FIELDS: Allowed = {
   "document.recorded": { fileName, contentType, sizeBytes },
   "claim.details_changed": incident,
   "claim.stage_changed": { stage },
+  "condition.added": { title, reason, blocking: z.boolean(), status: conditionStatus, ownerId, dueOn },
+  "condition.status_changed": { title, status: conditionStatus, statusNote },
+  "condition.details_changed": { title, ownerId, dueOn },
 };
 
 const isAuditAction = (action: string): action is AuditAction => AUDIT_ACTIONS.some((known) => known === action);

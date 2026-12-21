@@ -8,6 +8,8 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Assignment, Claim, ClaimStore, DetailsChange, Owner } from "./claims.js";
+import type { ConditionStore } from "./condition-store.js";
+import type { Condition, ConditionMove } from "./conditions.js";
 import type { AuditRow, HistoryStore } from "./history.js";
 import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-file.js";
 import { currentRequestId } from "./log.js";
@@ -53,6 +55,7 @@ const CLAIM: Claim = {
   assignBy: null,
   decideBy: null,
   stage: "filed",
+  openBlockingConditions: 0,
 };
 
 /** Claim 6 of organisation 1, approved by Jordan, and owned by Morgan since Jordan gave it to Morgan. */
@@ -68,6 +71,7 @@ const DECIDED: Claim = {
   assignedBy: "Jordan Made-up",
   assignedOn: "2026-07-21",
   stage: "decided",
+  openBlockingConditions: 0,
 };
 
 /** The people of organisation 1 who may own claims. */
@@ -121,7 +125,43 @@ function oneClaim(): ClaimStore {
   };
 }
 
-function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore) {
+/** Condition 9 of claim 4, open at version 1, a blocking one. */
+const CONDITION: Condition = {
+  id: 9,
+  claimId: 4,
+  title: "Police report",
+  reason: "A theft is paid only with the report of the police.",
+  blocking: true,
+  status: "open",
+  statusNote: null,
+  ownerId: null,
+  owner: null,
+  dueOn: null,
+  createdBy: "Avery Made-up",
+  createdOn: "2026-12-20",
+  version: 1,
+};
+
+/** Conditions of claim 4 of organisation 1: version 1 of condition 9 changes, any other version changes nothing. */
+function someConditions(): ConditionStore {
+  const onClaim = (tenant: number, claimId: number) => tenant === 1 && claimId === CLAIM.id;
+  return {
+    list: vi.fn(async (tenant: number, claimId: number) => (onClaim(tenant, claimId) ? [CONDITION] : [])),
+    find: vi.fn(async (tenant: number, claimId: number, id: number) => (onClaim(tenant, claimId) && id === CONDITION.id ? CONDITION : undefined)),
+    owners: vi.fn(async () => OWNERS.map(({ id, name }) => ({ id, name, role: "handler" as const }))),
+    add: vi.fn(async (tenant: number, claimId: number, condition: { title: string; reason: string; blocking: boolean }) =>
+      onClaim(tenant, claimId) ? { ...CONDITION, ...condition, id: 10 } : undefined,
+    ),
+    change: vi.fn(async (tenant: number, claimId: number, id: number, change: { ownerId?: number | null }, version: number) =>
+      onClaim(tenant, claimId) && id === CONDITION.id && version === CONDITION.version ? { ...CONDITION, ...change, version: 2 } : undefined,
+    ),
+    move: vi.fn(async (tenant: number, claimId: number, id: number, move: ConditionMove, version: number) =>
+      onClaim(tenant, claimId) && id === CONDITION.id && version === CONDITION.version && move.from === CONDITION.status ? { ...CONDITION, status: move.to, version: 2 } : undefined,
+    ),
+  };
+}
+
+function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore) {
   const local = createLocalCognito({});
   const auth = createAuthRoutes({
     provider: local.provider,
@@ -131,7 +171,7 @@ function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore) {
     findOrganisation,
   });
   const organisations = { find: findOrganisation, loadOverview: async () => ({ companies: [], latestClaims: [] }) };
-  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history });
+  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions });
 }
 
 /** Signs in, and gives the cookies to send and the CSRF token. */
@@ -732,6 +772,95 @@ describe("the stage route", () => {
     expect(res.status).toBe(404);
     expectErrorShape(res.body, "not_found");
     expect(claims.moveStage).not.toHaveBeenCalled();
+  });
+});
+
+describe("the condition routes", () => {
+  const CONDITIONS = `${LIST}/4/conditions`;
+  const ADD = { title: "Police report", reason: "A theft is paid only with the report of the police.", blocking: true };
+  const WRITES = [
+    { name: "an add", method: "post", path: CONDITIONS, body: ADD, store: "add" },
+    { name: "a change", method: "patch", path: `${CONDITIONS}/9`, body: { version: 1, ownerId: 3 }, store: "change" },
+    { name: "a move", method: "post", path: `${CONDITIONS}/9/status`, body: { status: "received", currentStatus: "open", version: 1 }, store: "move" },
+  ] as const;
+  const send = (app: ReturnType<typeof appWith>, write: (typeof WRITES)[number]) => (write.method === "post" ? request(app).post(write.path) : request(app).patch(write.path));
+
+  it("lists the conditions of a claim with the possible owners, never kept", async () => {
+    const conditions = someConditions();
+    const app = appWith(oneClaim(), undefined, conditions);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(CONDITIONS).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toMatchObject({ data: [CONDITION], owners: expect.any(Array) });
+    expect(conditions.list).toHaveBeenCalledWith(1, 4);
+  });
+
+  it("adds with 201, changes and moves with 200, each answering the whole condition, never kept", async () => {
+    for (const [write, status, body] of [
+      [WRITES[0], 201, { ...CONDITION, ...ADD, id: 10 }],
+      [WRITES[1], 200, { ...CONDITION, ownerId: 3, version: 2 }],
+      [WRITES[2], 200, { ...CONDITION, status: "received", version: 2 }],
+    ] as const) {
+      const app = appWith(oneClaim(), undefined, someConditions());
+      const { cookie, csrf } = await signIn(app, "avery@example.com");
+      const res = await send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(write.body);
+      expect([res.status, res.headers["cache-control"], res.body]).toEqual([status, "no-store", body]);
+    }
+  });
+
+  for (const write of WRITES) {
+    it(`refuses ${write.name} without the CSRF token, without a session, and as a form, and writes nothing`, async () => {
+      const conditions = someConditions();
+      const app = appWith(oneClaim(), undefined, conditions);
+      const { cookie, csrf } = await signIn(app, "avery@example.com");
+      const noToken = await send(app, write).set("Cookie", cookie).send(write.body);
+      expect(noToken.status).toBe(403);
+      expectErrorShape(noToken.body, "csrf_failed");
+      const noSession = await send(app, write).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf).send(write.body);
+      expect(noSession.status).toBe(401);
+      expectErrorShape(noSession.body, "not_signed_in");
+      const form = await send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("version=1");
+      expect(form.status).toBe(415);
+      expectErrorShape(form.body, "unsupported_body");
+      expect(conditions[write.store]).not.toHaveBeenCalled();
+    });
+  }
+
+  it("answers a write at an old version with 409 condition_changed, in exactly the error shape", async () => {
+    const app = appWith(oneClaim(), undefined, someConditions());
+    const { cookie, csrf } = await signIn(app, "avery@example.com");
+    const res = await request(app).patch(`${CONDITIONS}/9`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 3, ownerId: 3 });
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([
+      409,
+      "no-store",
+      { error: { code: "condition_changed", message: "Someone changed this condition first. Reload the claim to see it as it is now." } },
+    ]);
+  });
+
+  it("answers an approval while a blocking condition is open with 403 conditions_open", async () => {
+    const claims = oneClaim();
+    claims.decide = vi.fn(async () => undefined);
+    claims.find = vi.fn(async () => ({ ...CLAIM, openBlockingConditions: 1 }));
+    const app = appWith(claims, undefined, someConditions());
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+    expect([res.status, res.body]).toEqual([403, { error: { code: "conditions_open", message: "Clear or waive every blocking condition before approving this claim." } }]);
+  });
+
+  it("answers 404 for a claim of another organisation, and writes nothing", async () => {
+    const conditions = someConditions();
+    const app = appWith(oneClaim(), undefined, conditions);
+    const { cookie, csrf } = await signIn(app, "riley@example.com");
+    const res = await request(app).post(CONDITIONS).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(ADD);
+    expect(res.status).toBe(404);
+    expectErrorShape(res.body, "not_found");
+    expect(conditions.add).not.toHaveBeenCalled();
+  });
+
+  it("are not there without a store of conditions", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app, "avery@example.com");
+    expect((await request(app).get(CONDITIONS).set("Cookie", cookie)).status).toBe(404);
   });
 });
 

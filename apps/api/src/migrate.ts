@@ -12,6 +12,7 @@ import { log } from "./log.js";
 import {
   auditMigrationMoment,
   checkAuditSetup,
+  conditionMigrationMoment,
   checkSameDatabase,
   MigrationRefused,
   newestMigration,
@@ -36,6 +37,7 @@ checkSameDatabase(main, api);
 const journal: unknown = JSON.parse(readFileSync(`${FOLDER}/meta/_journal.json`, "utf8"));
 const newestFile = newestMigration(journal);
 const auditMigration = auditMigrationMoment(journal);
+const conditionMigration = conditionMigrationMoment(journal);
 const client = new pg.Client({ ...poolSettings(main), query_timeout: TIME_LIMIT_MS });
 
 try {
@@ -47,7 +49,7 @@ try {
   await migrate(drizzle(client), { migrationsFolder: FOLDER });
   await prepareApiUser(query, api.user, () => readPassword(api));
   // A wrong answer stops the release before the new API starts.
-  await checkAuditSetup(query, api.user, auditMigration);
+  await checkAuditSetup(query, api.user, auditMigration, conditionMigration);
   // Only a user that can sign in and read counts as ready.
   const asApi = new pg.Client(poolSettings(api));
   try {

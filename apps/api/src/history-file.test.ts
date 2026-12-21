@@ -72,6 +72,7 @@ const CLAIM: Claim = {
   assignBy: null,
   decideBy: null,
   stage: "filed",
+  openBlockingConditions: 0,
 };
 
 const NOW = new Date("2026-12-21T14:05:09.876Z");
@@ -277,20 +278,23 @@ describe("headRows", () => {
       ["Owner", "Morgan Made-up"],
       ["Status", "Open"],
       ["Stage", "Filed"],
+      ["Open blocking conditions", "0"],
     ]);
-    expect(labelsOf({ ...CLAIM, status: "in review", stage: "in_review" }).slice(-2)).toEqual([
+    expect(labelsOf({ ...CLAIM, status: "in review", stage: "in_review", openBlockingConditions: 2 }).slice(-3)).toEqual([
       ["Status", "In review"],
       ["Stage", "In review"],
+      ["Open blocking conditions", "2"],
     ]);
     // A stage of a newer API still reads.
-    expect(labelsOf({ ...CLAIM, stage: "on_hold" }).at(-1)).toEqual(["Stage", "On hold"]);
+    expect(labelsOf({ ...CLAIM, stage: "on_hold" }).at(-2)).toEqual(["Stage", "On hold"]);
   });
 
   it("adds who decided, when and the note for a decided claim", () => {
     const decided: Claim = { ...CLAIM, status: "approved", stage: "paying", decidedBy: "Morgan Made-up", decidedOn: "2026-07-20", decisionNote: "Checked with the @fieldteam" };
-    expect(labelsOf(decided).slice(-5)).toEqual([
+    expect(labelsOf(decided).slice(-6)).toEqual([
       ["Status", "Approved"],
       ["Stage", "Paying"],
+      ["Open blocking conditions", "0"],
       ["Decided by", "Morgan Made-up"],
       ["Decided on", "2026-07-20"],
       ["Decision note", "Checked with the @fieldteam"],
@@ -302,9 +306,10 @@ describe("headRows", () => {
     const labels = labelsOf(rejected);
     expect(labels).toContainEqual(["Filed by", "Unknown"]);
     expect(labels).toContainEqual(["Owner", "Unassigned"]);
-    expect(labels.slice(-4)).toEqual([
+    expect(labels.slice(-5)).toEqual([
       ["Status", "Rejected"],
       ["Stage", "Closed"],
+      ["Open blocking conditions", "0"],
       ["Decided by", "Unknown"],
       ["Decided on", "Not recorded"],
     ]);
@@ -385,6 +390,31 @@ describe("documentRows and historyRows", () => {
     expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
       ["History", "2026-12-21 14:05:00", "System", "System recorded the claim when its history began.", "Status open, stage Filed, owner Unassigned."],
       ["History", "2026-12-21 14:06:00", "Avery Made-up", "Avery Made-up moved the claim to Gathering evidence.", "From Filed."],
+    ]);
+  });
+
+  it("gives an add and a move of a condition as their sentences", () => {
+    const entries: HistoryEntry[] = [
+      {
+        id: "1",
+        action: "condition.added",
+        occurredAt: "2026-12-21T14:05:00.000Z",
+        actor: { kind: "person", id: 3 },
+        before: null,
+        after: { title: "Police report", reason: "Needed for a theft.", blocking: true, status: "open", ownerId: null, dueOn: null },
+      },
+      {
+        id: "2",
+        action: "condition.status_changed",
+        occurredAt: "2026-12-21T14:06:00.000Z",
+        actor: { kind: "person", id: 3 },
+        before: { title: "Police report", status: "open", statusNote: null },
+        after: { title: "Police report", status: "waived", statusNote: "Made-up note" },
+      },
+    ];
+    expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
+      ["History", "2026-12-21 14:05:00", "Avery Made-up", 'Avery Made-up added the condition "Police report".', "Blocking. Owner: Unassigned. Due: no due date. Reason: Needed for a theft."],
+      ["History", "2026-12-21 14:06:00", "Avery Made-up", 'Avery Made-up waived the condition "Police report".', "Note: Made-up note"],
     ]);
   });
 });

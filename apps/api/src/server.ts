@@ -2,6 +2,7 @@ import { createApp } from "./app.js";
 import { authRoutesFor } from "./auth/routes.js";
 import { readAuthMode } from "./auth/settings.js";
 import { createClaimStore } from "./claims.js";
+import { createConditionStore } from "./condition-store.js";
 import { readDatabaseConfig } from "./database-config.js";
 import { createDatabaseCheck, createPool, createTransaction, poolSettings } from "./database.js";
 import { createDocumentStore, createUploadGate } from "./documents/documents.js";
@@ -30,6 +31,7 @@ const app = createApp({
   claims: createClaimStore(query, transaction),
   documents: { store: createDocumentStore(query, transaction), files: fileStoreFor(fileStore), gate: createUploadGate() },
   history: createHistoryStore(query),
+  conditions: createConditionStore(query, transaction),
 });
 
 const server = app.listen(port, () => {

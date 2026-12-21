@@ -102,6 +102,53 @@ function changedFacts(before: Record<string, unknown> | null, after: Record<stri
   return parts.filter((part) => part !== undefined).join(" ");
 }
 
+/** The condition an entry is about, by its title in quotes, from the values after or else before, or "a condition". */
+const conditionNamed = (after: Record<string, unknown> | null, before: Record<string, unknown> | null = null) => {
+  const title = textOf(after, "title") ?? textOf(before, "title");
+  return title === undefined ? "a condition" : `the condition "${title}"`;
+};
+
+/** An owner of a condition in words: a name, or "Unassigned" for nobody. */
+const conditionOwner = (owner: number | null | undefined, name: (id: number) => string) => (owner === null ? "Unassigned" : owner === undefined ? undefined : name(owner));
+
+/** A due day in words, "no due date" without one. */
+const dueWords = (values: Record<string, unknown> | null) => textOf(values, "dueOn") ?? "no due date";
+
+/** The detail of a new condition: whether it blocks, its owner, its due day and its reason, each only when known. */
+function addedDetail(after: Record<string, unknown> | null, name: (id: number) => string): string {
+  const blocking = valueOf(after, "blocking");
+  const owner = conditionOwner(ownerOf(after), name);
+  const reason = textOf(after, "reason");
+  const parts = [
+    blocking === true ? "Blocking." : blocking === false ? "Not blocking." : undefined,
+    owner === undefined ? undefined : `Owner: ${owner}.`,
+    `Due: ${dueWords(after)}.`,
+    reason === undefined ? undefined : `Reason: ${reason}`,
+  ];
+  return parts.filter((part) => part !== undefined).join(" ");
+}
+
+/** A move of a condition's status, by where it went and, for a move back to open, where it came from. */
+function conditionMoveSentence(actor: string, named: string, from: string | undefined, to: string | undefined): string {
+  if (to === "received") return `${actor} marked ${named} as received.`;
+  if (to === "cleared") return `${actor} cleared ${named}.`;
+  if (to === "waived") return `${actor} waived ${named}.`;
+  if (to === "open" && from === "received") return `${actor} sent ${named} back to open.`;
+  if (to === "open" && (from === "cleared" || from === "waived")) return `${actor} reopened ${named}.`;
+  return `${actor} changed ${named}.`;
+}
+
+/** One part for the owner and one for the due day of a condition, each only when it changed. */
+function conditionChanges(before: Record<string, unknown> | null, after: Record<string, unknown> | null, name: (id: number) => string): string {
+  const changed = (key: string) => valueOf(before, key) !== undefined || valueOf(after, key) !== undefined;
+  const owner = (values: Record<string, unknown> | null) => conditionOwner(ownerOf(values), name) ?? UNKNOWN;
+  const parts = [
+    changed("ownerId") ? `Owner: ${owner(before)} to ${owner(after)}.` : undefined,
+    changed("dueOn") ? `Due: ${dueWords(before)} to ${dueWords(after)}.` : undefined,
+  ];
+  return parts.filter((part) => part !== undefined).join(" ");
+}
+
 function ownerSentence(entry: HistoryEntry, actor: string, previous: number | null | undefined, next: number | null | undefined, name: (id: number) => string): string {
   if (previous === undefined || next === undefined) return `${actor} changed the owner.`;
   if (previous === null && next !== null) {
@@ -162,6 +209,18 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
     }
     case "document.recorded":
       return { text: `${actor} recorded ${textOf(after, "fileName") ?? "a document"} when the history began.` };
+    case "condition.added":
+      return { text: `${actor} added ${conditionNamed(after)}.`, detail: addedDetail(after, name) };
+    case "condition.status_changed": {
+      const text = conditionMoveSentence(actor, conditionNamed(after, before), textOf(before, "status"), textOf(after, "status"));
+      const note = textOf(after, "statusNote");
+      return note === undefined ? { text } : { text, detail: `Note: ${note}` };
+    }
+    case "condition.details_changed": {
+      const text = `${actor} changed ${conditionNamed(after, before)}.`;
+      const detail = conditionChanges(before, after, name);
+      return detail === "" ? { text } : { text, detail };
+    }
     default:
       return { text: `${actor} changed the claim.` };
   }

@@ -12,6 +12,9 @@ const TABLE: [Role, Permission, boolean][] = [
   ["handler", "claims.assign", false],
   ["handler", "claims.stage", true],
   ["handler", "claims.close", false],
+  ["handler", "conditions.manage", true],
+  ["handler", "conditions.clear", false],
+  ["handler", "conditions.waive", false],
   ["adjuster", "claims.view", true],
   ["adjuster", "claims.file", true],
   ["adjuster", "claims.edit", true],
@@ -21,6 +24,9 @@ const TABLE: [Role, Permission, boolean][] = [
   ["adjuster", "claims.assign", false],
   ["adjuster", "claims.stage", true],
   ["adjuster", "claims.close", false],
+  ["adjuster", "conditions.manage", true],
+  ["adjuster", "conditions.clear", true],
+  ["adjuster", "conditions.waive", false],
   ["manager", "claims.view", true],
   ["manager", "claims.file", true],
   ["manager", "claims.edit", true],
@@ -30,6 +36,9 @@ const TABLE: [Role, Permission, boolean][] = [
   ["manager", "claims.assign", true],
   ["manager", "claims.stage", true],
   ["manager", "claims.close", true],
+  ["manager", "conditions.manage", true],
+  ["manager", "conditions.clear", true],
+  ["manager", "conditions.waive", true],
   ["admin", "claims.view", true],
   ["admin", "claims.file", false],
   ["admin", "claims.edit", false],
@@ -39,6 +48,9 @@ const TABLE: [Role, Permission, boolean][] = [
   ["admin", "claims.assign", false],
   ["admin", "claims.stage", false],
   ["admin", "claims.close", false],
+  ["admin", "conditions.manage", false],
+  ["admin", "conditions.clear", false],
+  ["admin", "conditions.waive", false],
 ];
 
 describe("can", () => {
@@ -47,16 +59,34 @@ describe("can", () => {
   });
 
   it("covers every role and permission in the table", () => {
-    expect(TABLE).toHaveLength(36);
+    expect(TABLE).toHaveLength(48);
     expect(TABLE).toHaveLength(ROLES.length * PERMISSIONS.length);
   });
 });
 
 describe("permissionsOf", () => {
   it.each([
-    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage"]],
-    ["adjuster", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage"]],
-    ["manager", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign", "claims.stage", "claims.close"]],
+    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage", "conditions.manage"]],
+    [
+      "adjuster",
+      ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage", "conditions.manage", "conditions.clear"],
+    ],
+    [
+      "manager",
+      [
+        "claims.view",
+        "claims.file",
+        "claims.edit",
+        "documents.upload",
+        "claims.decide",
+        "claims.assign",
+        "claims.stage",
+        "claims.close",
+        "conditions.manage",
+        "conditions.clear",
+        "conditions.waive",
+      ],
+    ],
     ["admin", ["claims.view"]],
   ] as const)("gives the %s its permissions in order", (role, permissions) => {
     expect(permissionsOf(role)).toEqual(permissions);
@@ -82,6 +112,21 @@ describe("rolesWith", () => {
   it("gives the roles that may move a stage before the decision, and the manager alone after it", () => {
     expect(rolesWith("claims.stage")).toEqual(["handler", "adjuster", "manager"]);
     expect(rolesWith("claims.close")).toEqual(["manager"]);
+  });
+});
+
+describe("conditions", () => {
+  it("lets the handler, adjuster and manager manage them, the adjuster and manager clear them, and the manager alone waive them", () => {
+    expect(rolesWith("conditions.manage")).toEqual(["handler", "adjuster", "manager"]);
+    expect(rolesWith("conditions.clear")).toEqual(["adjuster", "manager"]);
+    expect(rolesWith("conditions.waive")).toEqual(["manager"]);
+  });
+
+  it("gives every role that waives the right to clear, and every role that clears the right to manage", () => {
+    for (const role of ROLES) {
+      if (can(role, "conditions.waive")) expect(can(role, "conditions.clear")).toBe(true);
+      if (can(role, "conditions.clear")) expect(can(role, "conditions.manage")).toBe(true);
+    }
   });
 });
 

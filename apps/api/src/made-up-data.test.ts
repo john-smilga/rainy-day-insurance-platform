@@ -2,7 +2,20 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, test } from "vitest";
 import { AUDIT_FIELDS } from "./audit.js";
 import { CAUSES } from "./claims.js";
-import { assignersOf, COVER, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person, stageFor } from "./made-up-data.js";
+import { CONDITION_MOVES } from "./conditions.js";
+import {
+  assignersOf,
+  COVER,
+  filersOf,
+  makeAuditEntries,
+  makeConditions,
+  makePeople,
+  makePolicies,
+  makeTenants,
+  ownersOf,
+  type Person,
+  stageFor,
+} from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
 import { STAGES } from "./stages.js";
 
@@ -326,5 +339,120 @@ describe("the stages of the seed", () => {
     ["rejected", 1, "closed"],
   ] as const)("gives a claim %s in round %i the stage %s", (status, round, stage) => {
     expect(stageFor(status, round)).toBe(stage);
+  });
+});
+
+describe("the conditions of the seed", () => {
+  const big = { tenants: 3, policiesPerTenant: 100 };
+  const tenants = makeTenants(big);
+  const people = makePeople(tenants);
+  const seeded = (index: number) => {
+    const tenant = tenants[index];
+    if (tenant === undefined) throw new Error("no such tenant");
+    const own = people.filter((person) => person.tenantId === tenant.id);
+    const made = makePolicies(tenant, big, filersOf(own), ownersOf(own), assignersOf(own)[0]);
+    return { own, ...made, conditions: makeConditions(made.claims, own) };
+  };
+  const first = seeded(0);
+  const blockers = first.conditions.filter((condition) => condition.blocking);
+  const claimOf = (id: number) => first.claims.find((claim) => claim.id === id);
+
+  it("are only in organisations with people", () => {
+    expect(first.conditions.length).toBeGreaterThan(0);
+    expect(seeded(1).conditions.length).toBeGreaterThan(0);
+    expect(seeded(2).conditions).toEqual([]);
+    for (const index of [0, 1]) for (const condition of seeded(index).conditions) expect(condition.tenantId).toBe(tenants[index]?.id);
+  });
+
+  it("show every status, and both kinds, in an organisation of 100 policies", () => {
+    expect(new Set(first.conditions.map((condition) => condition.status))).toEqual(new Set(["open", "received", "cleared", "waived"]));
+    expect(new Set(first.conditions.map((condition) => condition.blocking))).toEqual(new Set([true, false]));
+  });
+
+  it("give two to some claims of each status and none to others", () => {
+    const counts = new Map<number, number>();
+    for (const condition of first.conditions) counts.set(condition.claimId, (counts.get(condition.claimId) ?? 0) + 1);
+    expect(new Set(counts.values())).toEqual(new Set([2]));
+    for (const status of ["open", "in review", "approved", "rejected"]) {
+      const ofStatus = first.claims.filter((claim) => claim.status === status);
+      expect(ofStatus.some((claim) => counts.has(claim.id))).toBe(true);
+      expect(ofStatus.some((claim) => !counts.has(claim.id))).toBe(true);
+    }
+  });
+
+  it("never leave an approved claim with a blocking one open or received, and use both cleared and waived on them", () => {
+    const onApproved = blockers.filter((condition) => claimOf(condition.claimId)?.status === "approved");
+    expect(onApproved.length).toBeGreaterThan(0);
+    for (const condition of onApproved) expect(["cleared", "waived"]).toContain(condition.status);
+    expect(new Set(onApproved.map((condition) => condition.status))).toEqual(new Set(["cleared", "waived"]));
+    const undecided = blockers.filter((condition) => ["open", "in review"].includes(claimOf(condition.claimId)?.status ?? ""));
+    expect(undecided.some((condition) => condition.status === "open" || condition.status === "received")).toBe(true);
+  });
+
+  it("give every waived one a note and no other one, and a version that fits its one move by a person who may make it", () => {
+    for (const condition of first.conditions) {
+      expect(condition.statusNote === null).toBe(condition.status !== "waived");
+      if (condition.status === "open") {
+        expect([condition.version, condition.movedBy, condition.movedAt]).toEqual([1, null, null]);
+        continue;
+      }
+      const move = CONDITION_MOVES.find((item) => item.from === "open" && item.to === condition.status);
+      const mover = first.own.find((person) => person.id === condition.movedBy);
+      expect(condition.version).toBe(2);
+      expect(move !== undefined && mover !== undefined && can(mover.role, move.permission)).toBe(true);
+    }
+  });
+
+  it("are added by a person who may manage them, after the owner was assigned and before any decision", () => {
+    for (const condition of first.conditions) {
+      const claim = claimOf(condition.claimId);
+      const creator = first.own.find((person) => person.id === condition.createdBy);
+      expect(creator !== undefined && can(creator.role, "conditions.manage")).toBe(true);
+      expect(condition.ownerId).toBe(claim?.ownerId);
+      const assigned = first.assignments.find((assignment) => assignment.claimId === condition.claimId);
+      if (assigned !== undefined) expect(condition.createdAt > assigned.assignedAt).toBe(true);
+      if (claim?.decidedOn !== null && claim?.decidedOn !== undefined) expect((condition.movedAt ?? condition.createdAt).slice(0, 10) <= claim.decidedOn).toBe(true);
+    }
+  });
+
+  it("write each condition's history with exactly the keys of each action, added then moved, before the states", () => {
+    const entries = makeAuditEntries(first.claims, first.assignments, first.conditions);
+    const ofConditions = entries.filter((entry) => entry.entityType === "condition");
+    expect(ofConditions).toHaveLength(first.conditions.length + first.conditions.filter((condition) => condition.status !== "open").length);
+    for (const entry of ofConditions) {
+      expect(Object.keys(entry.newValues)).toEqual([...AUDIT_FIELDS[entry.action]]);
+      if (entry.oldValues !== null) expect(Object.keys(entry.oldValues)).toEqual([...AUDIT_FIELDS[entry.action]]);
+    }
+    const actions = entries.map((entry) => entry.action);
+    expect(actions.lastIndexOf("claim.owner_changed")).toBeLessThan(actions.indexOf("condition.added"));
+    expect(actions.lastIndexOf("condition.status_changed")).toBeLessThan(actions.indexOf("claim.recorded"));
+    for (const condition of first.conditions) {
+      const own = ofConditions.filter((entry) => entry.entityId === String(condition.id));
+      expect(own.map((entry) => entry.action)).toEqual(condition.status === "open" ? ["condition.added"] : ["condition.added", "condition.status_changed"]);
+      expect(own[1]?.oldValues).toEqual(own[1] === undefined ? undefined : { title: condition.title, status: "open", statusNote: null });
+      expect(own[1]?.newValues).toEqual(own[1] === undefined ? undefined : { title: condition.title, status: condition.status, statusNote: condition.statusNote });
+    }
+  });
+
+  it("write the history of a claim with two conditions in the order it happened, same moments by condition", () => {
+    const claim = first.claims[0];
+    if (claim === undefined) throw new Error("no claim");
+    const base = { tenantId: claim.tenantId, claimId: claim.id, reason: "Made-up reason", blocking: true, ownerId: null, dueOn: "2026-12-31", createdBy: 1, version: 2 } as const;
+    const police = { ...base, id: 21, title: "Police report", status: "cleared" as const, statusNote: null, createdAt: "2026-03-01T13:00:00.000Z", movedBy: 2, movedAt: "2026-03-03T13:00:00.000Z" };
+    const estimate = { ...base, id: 20, title: "Repair estimate", status: "received" as const, statusNote: null, createdAt: "2026-03-02T13:00:00.000Z", movedBy: 2, movedAt: "2026-03-03T13:00:00.000Z" };
+    const steps = (conditions: (typeof police | typeof estimate)[]) =>
+      makeAuditEntries([claim], [], conditions)
+        .filter((entry) => entry.entityType === "condition")
+        .map((entry) => `${entry.action} ${entry.entityId}`);
+    const expected = ["condition.added 21", "condition.added 20", "condition.status_changed 20", "condition.status_changed 21"];
+    expect(steps([police, estimate])).toEqual(expected);
+    expect(steps([estimate, police])).toEqual(expected);
+    // An add and a move of the same moment keep the add first.
+    const same = { ...police, movedAt: police.createdAt };
+    expect(steps([same])).toEqual(["condition.added 21", "condition.status_changed 21"]);
+  });
+
+  it("give the same conditions twice", () => {
+    expect(seeded(0).conditions).toEqual(first.conditions);
   });
 });

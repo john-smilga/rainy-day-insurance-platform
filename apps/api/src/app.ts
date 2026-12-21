@@ -4,6 +4,8 @@ import { answerAssignment, answerOwnerList, answerTaking } from "./assignments.j
 import { type AuthRoutes, noStore } from "./auth/routes.js";
 import { answerDetailsChange } from "./claim-details.js";
 import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, answerIncidentFiling, type ClaimStore } from "./claims.js";
+import type { ConditionStore } from "./condition-store.js";
+import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove } from "./conditions.js";
 import { type CheckDatabase, errorCode, logError } from "./database.js";
 import {
   answerDocumentList,
@@ -41,6 +43,8 @@ interface AppParts {
   documents?: { store: DocumentStore; files: FileStore | undefined; gate: UploadGate } | undefined;
   /** The history of each claim, as the audit log keeps it. Needed with `auth`, `organisations` and `claims`. */
   history?: HistoryStore | undefined;
+  /** The conditions of each claim. Needed with `auth`, `organisations` and `claims`. */
+  conditions?: ConditionStore | undefined;
 }
 
 /**
@@ -207,7 +211,7 @@ export async function sendHistoryFile(
   }
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -364,6 +368,41 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
         sendDocument(res, () =>
           openDocument(user.email, req.params.organisationId, req.params.claimId, req.params.documentId, req.query.download === "1", parts),
         ),
+      ),
+    );
+  }
+
+  // A condition changes only through these, and its status only through an action of its own.
+  if (auth && organisations && claims && conditions) {
+    const parts = { find: organisations.find, claims, conditions };
+    const conditionsPath = "/api/v1/organisations/:organisationId/claims/:claimId/conditions";
+    app.get(
+      conditionsPath,
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerConditionList(user.email, req.params.organisationId, req.params.claimId, parts))),
+    );
+    app.post(
+      conditionsPath,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "8kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerConditionAdding(user.email, req.params.organisationId, req.params.claimId, req.body, parts))),
+    );
+    app.patch(
+      `${conditionsPath}/:conditionId`,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "8kb" }),
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerConditionChange(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.body, parts)),
+      ),
+    );
+    app.post(
+      `${conditionsPath}/:conditionId/status`,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "8kb" }),
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerConditionMove(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.body, parts)),
       ),
     );
   }

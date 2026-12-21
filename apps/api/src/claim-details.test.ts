@@ -44,6 +44,7 @@ const CLAIM: Claim = {
   assignBy: "2026-07-14",
   decideBy: "2026-08-02",
   stage: "filed",
+  openBlockingConditions: 0,
 };
 
 /** A store whose edit gives `edited`, and whose claim 4 of organisation 1 is `shown` when asked again. */

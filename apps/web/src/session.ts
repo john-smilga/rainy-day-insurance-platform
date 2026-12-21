@@ -34,6 +34,9 @@ export const PERMISSIONS = [
   "claims.assign",
   "claims.stage",
   "claims.close",
+  "conditions.manage",
+  "conditions.clear",
+  "conditions.waive",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 

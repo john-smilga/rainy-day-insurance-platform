@@ -44,6 +44,7 @@ import {
 } from "./claims";
 import { checkFiledIncident, statusColor, todayInUtc, UNASSIGNED, UNKNOWN_OWNER } from "./claim-file";
 import { ClaimFacts, DetailsSection, IncidentFields } from "./claim-file-sections";
+import { ConditionsSection } from "./conditions-section";
 import { DocumentsSection } from "./documents-section";
 import { HistorySection } from "./history-section";
 import { type Answered, OwnerSection, type Reloading, sectionsReloading, settleAnswer } from "./owner-section";
@@ -615,11 +616,22 @@ type DecisionFormProps = {
   error: string | undefined;
   onNote: (note: string) => void;
   onDecide: (action: DecisionAction) => void;
+  /** The claim's blocking conditions that are open or received: while there are any, Approve is off. */
+  openBlocking?: number | undefined;
 };
 
+/** Why Approve is off while blocking conditions are open, if it is. */
+export function blockedApproval(openBlocking: number | undefined): string | undefined {
+  if (openBlocking === undefined || openBlocking <= 0) return undefined;
+  return openBlocking === 1
+    ? "Approve is off while 1 blocking condition is open. Clear or waive it first."
+    : `Approve is off while ${openBlocking} blocking conditions are open. Clear or waive them first.`;
+}
+
 /** The note and the two buttons, without state, so a test can draw it. */
-export function DecisionForm({ note, sending, busy = false, error, onNote, onDecide }: DecisionFormProps) {
+export function DecisionForm({ note, sending, busy = false, error, onNote, onDecide, openBlocking }: DecisionFormProps) {
   const locked = sending !== undefined || busy;
+  const blocked = blockedApproval(openBlocking);
   return (
     <div className="mt-6 max-w-xl">
       <Field disabled={sending !== undefined}>
@@ -629,8 +641,9 @@ export function DecisionForm({ note, sending, busy = false, error, onNote, onDec
         <Textarea name="note" rows={3} value={note} onChange={(event) => onNote(event.target.value)} invalid={error !== undefined} />
         {error && <ErrorMessage>{error}</ErrorMessage>}
       </Field>
+      {blocked && <Text className="mt-6">{blocked}</Text>}
       <div className="mt-6 flex gap-4">
-        <Button color="green" disabled={locked} onClick={() => onDecide("approve")}>
+        <Button color="green" disabled={locked || blocked !== undefined} onClick={() => onDecide("approve")}>
           {sending === "approve" ? "Approving…" : "Approve"}
         </Button>
         <Button color="red" disabled={locked} onClick={() => onDecide("reject")}>
@@ -647,7 +660,7 @@ export function decisionMessage(result: DecisionResult | undefined): string | un
   if (result.kind === "already-decided") return ALREADY_DECIDED;
   if (result.kind === "details-changed") return DETAILS_CHANGED_BEFORE_DECISION;
   if (result.kind === "older-api") return OLDER_API_DECISION;
-  if (result.kind === "refused" || result.kind === "not-permitted") return result.message;
+  if (result.kind === "refused" || result.kind === "not-permitted" || result.kind === "conditions-open") return result.message;
   if (result.kind === "not-available") return DECISIONS_NOT_AVAILABLE;
   if (result.kind === "signed-out") return "Sign in again to decide this claim.";
   return DECISION_UNCONFIRMED;
@@ -718,7 +731,7 @@ export function DecisionArea({
           </Button>
         </div>
       )}
-      {offered && <DecisionForm {...form} busy={form.busy === true || review} />}
+      {offered && <DecisionForm {...form} busy={form.busy === true || review} openBlocking={claim.openBlockingConditions} />}
       {message && (
         <Text role="alert" className="mt-4">
           {message}
@@ -741,6 +754,8 @@ export function resultAfterLoad(
   attemptAt: number,
 ): DecisionResult | undefined {
   if (result?.kind === "details-changed" && isUndecided(claim)) return result;
+  // Someone added or reopened a blocking condition: its message stays until a claim loaded after the answer arrives.
+  if (result?.kind === "conditions-open") return loadedAt >= attemptAt ? undefined : result;
   // A load that started before the attempt says nothing about it, so its warning stays.
   return isUndecided(claim) && loadedAt >= attemptAt ? undefined : result;
 }
@@ -842,7 +857,7 @@ function DecisionSection({
       setAttemptAt(answered.at);
       setSending(undefined);
       setResult(answer);
-      settleAnswer(answer.kind === "already-decided" || answer.kind === "details-changed", answered, { onBusy, onConflict, onReload });
+      settleAnswer(answer.kind === "already-decided" || answer.kind === "details-changed" || answer.kind === "conditions-open", answered, { onBusy, onConflict, onReload });
       if (answer.kind === "decided") onChanged(answer.claim, answered);
     });
   };
@@ -870,14 +885,37 @@ type StackProps = DecisionSectionProps & {
   /** Whether the person's role may move the stage before the decision, and after it. */
   canStage: boolean;
   canClose: boolean;
+  /** Whether the person's role may add and change conditions, clear them, and waive them. */
+  canManage?: boolean;
+  canClear?: boolean;
+  canWaive?: boolean;
+  /** A change of a condition was confirmed: the claim loads again, and every change waits for it. */
+  onConditionChanged?: ((answered: Answered) => void) | undefined;
   personId: number | null | undefined;
 };
 
 /**
- * The incident details, the stage, the owner, the decision, the documents and the history of one claim, drawn with the
- * page's sending state. Without state.
+ * The incident details, the stage, the owner, the conditions, the decision, the documents and the history of one claim,
+ * drawn with the page's sending state. Without state.
  */
-export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canOwn, canAssign, canEdit, canStage, canClose, personId, reloading, ...decision }: StackProps) {
+export function SectionStack({
+  pending,
+  canUpload,
+  uploads = 0,
+  onUploaded,
+  canOwn,
+  canAssign,
+  canEdit,
+  canStage,
+  canClose,
+  canManage = false,
+  canClear = false,
+  canWaive = false,
+  onConditionChanged,
+  personId,
+  reloading,
+  ...decision
+}: StackProps) {
   const { organisationId, claim } = decision;
   const { canDecide: _canDecide, ownClaim: _ownClaim, ...changes } = decision;
   return (
@@ -893,6 +931,14 @@ export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canO
       />
       <StageSection {...changes} canStage={canStage} canClose={canClose} reloading={reloading} />
       <OwnerSection {...changes} canOwn={canOwn} canAssign={canAssign} personId={personId} reloading={reloading} />
+      <ConditionsSection
+        {...changes}
+        canManage={canManage}
+        canClear={canClear}
+        canWaive={canWaive}
+        reloading={reloading}
+        onConditionChanged={(answered) => onConditionChanged?.(answered)}
+      />
       <DecisionSection {...decision} />
       <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} canUpload={canUpload} onUploaded={onUploaded} />
       <HistorySection organisationId={organisationId} claimId={claim.id} loadedAt={decision.loadedAt} pending={pending} uploads={uploads} />
@@ -905,7 +951,7 @@ export function SectionStack({ pending, canUpload, uploads = 0, onUploaded, canO
  * time: while a take, an assignment or a decision is on its way, none of the others can start. After someone changed
  * the owner or decided first, none can start until the claim loaded again arrives.
  */
-export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloading" | "onConflict" | "uploads" | "onUploaded">) {
+export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloading" | "onConflict" | "uploads" | "onUploaded" | "onConditionChanged">) {
   const [busy, setBusy] = useState(false);
   const [uploads, setUploads] = useState(0);
   const [waitingFor, setWaitingFor] = useState<{ at: number; reloading: Reloading }>();
@@ -916,6 +962,12 @@ export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloa
     props.onChanged(claim, answered);
   };
   const onConflict = (at: number) => setWaitingFor({ at, reloading: "after-conflict" });
+  // The answer gives back only the condition, so the claim loads again through the page's own path, and every change
+  // waits for it: its count, Approve and the history follow.
+  const onConditionChanged = (answered: Answered) => {
+    setWaitingFor(waitAfterConditionChange(answered));
+    props.onReload();
+  };
   return (
     <SectionStack
       {...props}
@@ -923,12 +975,16 @@ export function ClaimSections(props: Omit<StackProps, "busy" | "onBusy" | "reloa
       reloading={reloading}
       onBusy={setBusy}
       onConflict={onConflict}
+      onConditionChanged={onConditionChanged}
       onChanged={onChanged}
       uploads={uploads}
       onUploaded={() => setUploads((count) => count + 1)}
     />
   );
 }
+
+/** After a confirmed change of a condition, every change waits from the answer's generation until the claim loaded again arrives. */
+export const waitAfterConditionChange = ({ at }: Answered): { at: number; reloading: Reloading } => ({ at, reloading: "after-change" });
 
 /**
  * A change the API confirmed while something newer changed the screen, as a session check that loaded the claim again:
@@ -1052,6 +1108,9 @@ function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation:
           canEdit={allows(confirmedBy, "claims.edit")}
           canStage={allows(confirmedBy, "claims.stage")}
           canClose={allows(confirmedBy, "claims.close")}
+          canManage={allows(confirmedBy, "conditions.manage")}
+          canClear={allows(confirmedBy, "conditions.clear")}
+          canWaive={allows(confirmedBy, "conditions.waive")}
           personId={confirmedBy.kind === "signed-in" ? confirmedBy.personId : undefined}
           onAttempt={() => loads.attempt()}
           onAnswered={(attemptAt) => loads.answered(attemptAt)}

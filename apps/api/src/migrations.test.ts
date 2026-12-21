@@ -7,6 +7,8 @@ import {
   AUDIT_MIGRATION,
   auditMigrationMoment,
   checkAuditSetup,
+  CONDITION_MIGRATION,
+  conditionMigrationMoment,
   checkSameDatabase,
   MigrationRefused,
   newestMigration,
@@ -53,8 +55,11 @@ test("takes everything away first, then grants reading, and writing only of the 
     'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause", "stage") ON "claims" TO "made_up"',
     'GRANT INSERT ("id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by") ON "documents" TO "made_up"',
     'GRANT INSERT ("tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by") ON "claim_assignments" TO "made_up"',
+    'GRANT INSERT ("tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by") ON "claim_conditions" TO "made_up"',
+    'GRANT UPDATE ("status", "status_note", "owner_id", "due_on") ON "claim_conditions" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claims_id_seq" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claim_assignments_id_seq" TO "made_up"',
+    'GRANT USAGE ON SEQUENCE "claim_conditions_id_seq" TO "made_up"',
     "COMMIT",
   ]);
   // Never a write on the history, a delete, or a move of the numbers.
@@ -67,13 +72,23 @@ test("takes everything away first, then grants reading, and writing only of the 
 
 test("on an older database, grants only the columns and sequences that exist", async () => {
   const later = ["owner_id", "filed_by", "incident_on", "incident_place", "cause", "stage"];
-  const older = ALL_COLUMNS.filter(({ table, column }) => table !== "claim_assignments" && !(table === "claims" && later.includes(column)));
+  const older = ALL_COLUMNS.filter(({ table, column }) => !["claim_assignments", "claim_conditions"].includes(table) && !(table === "claims" && later.includes(column)));
   const { done, query } = fakeDatabase(["made_up"], older, ["claims_id_seq"]);
   await prepareApiUser(query, "made_up", async () => "unused");
   const grants = done.filter((sql) => sql.startsWith("GRANT"));
   expect(grants).toContain('GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel") ON "claims" TO "made_up"');
   expect(grants).toContain('GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by") ON "claims" TO "made_up"');
-  expect(grants.join()).not.toMatch(/claim_assignments|owner_id|filed_by|incident|cause|stage/);
+  expect(grants.join()).not.toMatch(/claim_assignments|claim_conditions|owner_id|filed_by|incident|cause|stage/);
+});
+
+test("lets the API's user add a condition and change only its status, note, owner and due day, and number new ones", () => {
+  const writes = (privilege: "INSERT" | "UPDATE") =>
+    API_WRITES.filter((write) => write.table === "claim_conditions" && write.privilege === privilege).flatMap((write) => write.columns);
+  expect(writes("INSERT")).toEqual(["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by"]);
+  for (const column of ["status", "version", "created_at", "id", "status_note"]) expect(writes("INSERT")).not.toContain(column);
+  expect(writes("UPDATE")).toEqual(["status", "status_note", "owner_id", "due_on"]);
+  for (const column of ["title", "reason", "blocking", "version", "created_by", "claim_id", "tenant_id"]) expect(writes("UPDATE")).not.toContain(column);
+  expect(API_SEQUENCES).toContain("claim_conditions_id_seq");
 });
 
 test("lets the API's user change the stage of a claim, never set it on a new one", () => {
@@ -117,7 +132,7 @@ const RIGHT = {
   usesLogSequence: false,
   deletes: false,
   tableGrants: [],
-  sequenceGrants: ["claims_id_seq USAGE", "claim_assignments_id_seq USAGE"],
+  sequenceGrants: ["claims_id_seq USAGE", "claim_assignments_id_seq USAGE", "claim_conditions_id_seq USAGE"],
   columnGrants: API_WRITES.flatMap(({ privilege, table, columns }) => columns.map((column) => `${table}.${column} ${privilege}`)),
   callsFunction: false,
   functionsSafe: true,
@@ -126,12 +141,24 @@ const RIGHT = {
 
 const MOMENT = 1797863836515;
 const PRESENT = { ran: true, log: true, start: true, functions: true };
+const CONDITION_MOMENT = 1798382400000;
 
-function auditDatabase(answers: Record<string, unknown>, presence: Record<string, boolean> = PRESENT) {
+/** The answers of a database whose conditions are set up as they should be. */
+const CONDITIONS_RIGHT = { callsFunction: false, functionsSafe: true, triggersOn: true, guardOn: true };
+const CONDITIONS_PRESENT = { conditionTable: true, functions: true, conditionsRan: true };
+
+function auditDatabase(
+  answers: Record<string, unknown>,
+  presence: Record<string, boolean> = PRESENT,
+  conditions: Record<string, boolean> = CONDITIONS_RIGHT,
+  conditionsPresent: Record<string, boolean> = CONDITIONS_PRESENT,
+) {
   const asked: { sql: string; values: unknown[] | undefined }[] = [];
   const query = async (sql: string, values?: unknown[]) => {
     asked.push({ sql, values });
     if (sql.includes("AS ran")) return { rows: [{ ...PRESENT, ...presence }] };
+    if (sql.includes('AS "conditionTable"')) return { rows: [{ ...CONDITIONS_PRESENT, ...conditionsPresent }] };
+    if (sql.includes('AS "guardOn"')) return { rows: [{ ...CONDITIONS_RIGHT, ...conditions }] };
     if (sql.includes("information_schema.columns")) return { rows: ALL_COLUMNS };
     if (sql.includes("to_regclass('public.' || name)")) return { rows: API_SEQUENCES.map((name) => ({ name })) };
     return { rows: [answers] };
@@ -140,18 +167,18 @@ function auditDatabase(answers: Record<string, unknown>, presence: Record<string
 }
 
 test("the setup of the history passes when it is right", async () => {
-  await expect(checkAuditSetup(auditDatabase(RIGHT).query, "made_up", MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(auditDatabase(RIGHT).query, "made_up", MOMENT, CONDITION_MOMENT)).resolves.toBeUndefined();
 });
 
 test("the history is required once the database ran its migration, and not before", async () => {
   const before = auditDatabase(RIGHT, { ran: false, log: false, start: false, functions: false });
-  await checkAuditSetup(before.query, "made_up", MOMENT);
+  await checkAuditSetup(before.query, "made_up", MOMENT, CONDITION_MOMENT);
   expect(before.asked).toHaveLength(1);
   expect(before.asked[0]?.values).toEqual([MOMENT]);
   expect(before.asked[0]?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
   // A version whose journal has no such migration asks nothing at all.
   const older = auditDatabase(RIGHT);
-  await checkAuditSetup(older.query, "made_up", undefined);
+  await checkAuditSetup(older.query, "made_up", undefined, undefined);
   expect(older.asked).toHaveLength(0);
 });
 
@@ -161,7 +188,7 @@ test.each([
   ["a missing function", { functions: false }, "a function of the history is missing"],
 ])("once its migration ran, the setup of the history fails with %s", async (_name, presence, message) => {
   const { query, asked } = auditDatabase(RIGHT, presence);
-  await expect(checkAuditSetup(query, "made_up", MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(message);
   expect(asked).toHaveLength(1);
 });
 
@@ -181,15 +208,15 @@ test.each([
   ["a function that is not safe", { functionsSafe: false }, "fixed search path"],
   ["a trigger that is off", { triggersOn: false }, "trigger of the history"],
 ])("the setup of the history fails with %s, naming the rule and no value", async (_name, change, message) => {
-  const failure = checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT);
+  const failure = checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT);
   await expect(failure).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(message);
 });
 
 test("the rights are asked as the user has them in effect, also through a role it belongs to", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT);
-  const main = asked.at(-1);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT);
+  const main = asked.find((question) => question.sql.includes('"columnGrants"'));
   expect(main?.values).toEqual(["made_up"]);
   expect(main?.sql).not.toContain("made_up");
   // Effective rights only: never the grants written on the tables, which miss those of a role or of PUBLIC.
@@ -199,12 +226,75 @@ test("the rights are asked as the user has them in effect, also through a role i
   }
 });
 
+test("the setup of the conditions asks for their functions and triggers, the approval guard and the guard of the conditions", async () => {
+  const { query, asked } = auditDatabase(RIGHT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT);
+  const presence = asked.find((question) => question.sql.includes('AS "conditionTable"'))?.sql ?? "";
+  expect(presence).toContain("to_regclass('public.claim_conditions')");
+  for (const name of ["audit_condition_insert", "audit_condition_update", "claim_approval_guard"]) expect(presence).toContain(`to_regprocedure('public.${name}()')`);
+  const setup = asked.at(-1);
+  expect(setup?.values).toEqual(["made_up"]);
+  for (const name of ["audit_condition_insert", "audit_condition_update", "claim_approval_guard"]) {
+    expect(setup?.sql).toContain(`has_function_privilege($1, 'public.${name}()', 'EXECUTE')`);
+    expect(setup?.sql).toContain(`'public.${name}()'::regprocedure`);
+  }
+  for (const [table, trigger] of [
+    ["claim_conditions", "audit_claim_conditions_insert"],
+    ["claim_conditions", "audit_claim_conditions_update"],
+    ["claims", "claims_approval_guard"],
+    ["claim_conditions", "claim_conditions_guard"],
+  ]) {
+    expect(setup?.sql).toContain(`('${table}', '${trigger}')`);
+  }
+  // The guard of the conditions runs as the caller, so it is only asked to be on.
+  expect(setup?.sql).not.toContain("claim_condition_guard()");
+});
+
+test("a database migrated up to before the conditions is not asked about them", async () => {
+  const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT)).resolves.toBeUndefined();
+  expect(asked.some((question) => question.sql.includes('AS "guardOn"'))).toBe(false);
+});
+
+test("once the conditions' migration ran, a missing table of the conditions is refused", async () => {
+  const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: true });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(new MigrationRefused("The setup of the history is wrong: the table of the conditions is missing."));
+  const presence = asked.find((question) => question.sql.includes('AS "conditionTable"'));
+  expect(presence?.values).toEqual([CONDITION_MOMENT]);
+  expect(presence?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
+});
+
+test("a version whose journal has no conditions' migration asks whether it ran with nothing", async () => {
+  const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, undefined)).resolves.toBeUndefined();
+  expect(asked.find((question) => question.sql.includes('AS "conditionTable"'))?.values).toEqual([null]);
+});
+
+test.each([
+  ["a missing function of the conditions", {}, { functions: false }, "a function of the conditions is missing"],
+  ["a call of a function of the conditions", { callsFunction: true }, {}, "call a function of the conditions"],
+  ["a function of the conditions that is not safe", { functionsSafe: false }, {}, "function of the conditions is not owned"],
+  ["a trigger of the conditions that is off", { triggersOn: false }, {}, "a trigger of the conditions is missing or off"],
+  ["a guard of the conditions that is off", { guardOn: false }, {}, "the guard of the conditions is missing or off"],
+])("the setup of the conditions fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
+  const failure = checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT);
+  await expect(failure).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT)).rejects.toThrow(message);
+});
+
 test("the moment of the history's migration comes from the journal", () => {
   expect(auditMigrationMoment({ entries: [{ tag: "0009_claim_owners", when: 5 }, { tag: AUDIT_MIGRATION, when: 9 }] })).toBe(9);
   expect(auditMigrationMoment({ entries: [{ tag: "0009_claim_owners", when: 5 }] })).toBeUndefined();
   expect(() => auditMigrationMoment({ entries: [{ tag: AUDIT_MIGRATION, when: "9" }] })).toThrow(MigrationRefused);
   const files = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8"));
   expect(auditMigrationMoment(files)).toBe(files.entries.find((entry: { tag: string }) => entry.tag === "0010_audit_log").when);
+});
+
+test("the moment of the conditions' migration comes from the journal", () => {
+  expect(conditionMigrationMoment({ entries: [{ tag: AUDIT_MIGRATION, when: 9 }, { tag: CONDITION_MIGRATION, when: 13 }] })).toBe(13);
+  expect(conditionMigrationMoment({ entries: [{ tag: AUDIT_MIGRATION, when: 9 }] })).toBeUndefined();
+  const files = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8"));
+  expect(conditionMigrationMoment(files)).toBe(files.entries.find((entry: { tag: string }) => entry.tag === "0013_claim_conditions").when);
 });
 
 function journalDatabase(recorded: string | null | undefined) {
