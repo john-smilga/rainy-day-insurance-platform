@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ErrorRequestHandler, Request, RequestHandler } from "express";
 import { errorCode } from "./database.js";
+import { sendError } from "./errors.js";
 import { duringRequest, log } from "./log.js";
 
 /** The pattern of the route, such as /api/claims/:id. The address itself can hold private values. */
@@ -44,7 +45,7 @@ function statusOf(error: unknown): number {
 }
 
 /** The last stop for an error. The visitor learns nothing about it, and the log gets its code. */
-export const answerError: ErrorRequestHandler = (error: unknown, _req, res, _next) => {
+export const answerError: ErrorRequestHandler = (error: unknown, req, res, _next) => {
   const status = statusOf(error);
   if (status === 500) log.error({ event: "request_error", code: errorCode(error) }, "request failed");
   if (res.headersSent) {
@@ -52,5 +53,8 @@ export const answerError: ErrorRequestHandler = (error: unknown, _req, res, _nex
     res.destroy();
     return;
   }
-  res.status(status).set("Cache-Control", "no-store").json({ status: "error" });
+  res.status(status).set("Cache-Control", "no-store");
+  // The routes of /api/v1 answer every error in one shape. The older routes keep theirs.
+  if (req.path.startsWith("/api/v1/")) sendError(res, status === 500 ? "failed" : "bad_request", { status });
+  else res.json({ status: "error" });
 };

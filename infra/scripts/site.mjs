@@ -162,6 +162,10 @@ export function siteChecks(environmentName, io, { commit, signIn = false } = {})
       const answer = await get(`${site}/api/v1/organisations/1/overview`, "The data of an organisation");
       ensure(answer.status === 401 && answer.headers.get("cache-control") === "no-store", "The data of an organisation does not ask for a sign-in.");
     };
+    checks["the claims of an organisation need a sign-in"] = async () => {
+      const answer = await get(`${site}/api/v1/organisations/1/claims`, "The claims of an organisation");
+      ensure(answer.status === 401 && answer.headers.get("cache-control") === "no-store", "The claims of an organisation do not ask for a sign-in.");
+    };
     checks["a wrong password is refused"] = async () => {
       const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(nobody()) };
       const answer = await get(`${site}/api/v1/auth/sign-in`, "The sign-in", init);

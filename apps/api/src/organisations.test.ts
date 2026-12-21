@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { answerOrganisationOverview, createOrganisationLookup, type FindOrganisation, readOrganisationId } from "./organisations.js";
+import { answerOrganisationOverview, createOrganisationLookup, type FindOrganisation, readId } from "./organisations.js";
 
 const PUDDLE = { id: 2, name: "Puddle Mutual" };
 const overview = { companies: [{ name: "Puddle Mutual", policies: 3, claims: 1, claimedCents: 12_300 }], latestClaims: [] };
@@ -35,16 +35,16 @@ describe("createOrganisationLookup", () => {
   });
 });
 
-describe("readOrganisationId", () => {
+describe("readId", () => {
   it.each([
     ["1", 1],
     ["2147483647", 2_147_483_647],
   ])("reads %s", (value, id) => {
-    expect(readOrganisationId(value)).toBe(id);
+    expect(readId(value)).toBe(id);
   });
 
   it.each(["0", "-1", "01", "1.5", "1e3", "abc", "", "2147483648", "99999999999", undefined, 2])("refuses %j", (value) => {
-    expect(readOrganisationId(value)).toBeUndefined();
+    expect(readId(value)).toBeUndefined();
   });
 });
 
@@ -59,7 +59,7 @@ describe("answerOrganisationOverview", () => {
 
   it("answers 404 for another organisation, and loads nothing", async () => {
     const load = vi.fn(async () => overview);
-    expect(await answerOrganisationOverview("riley@example.com", "1", find, load)).toEqual({ status: 404, body: { status: "not found" } });
+    expect(await answerOrganisationOverview("riley@example.com", "1", find, load)).toEqual({ status: 404, body: { error: { code: "not_found", message: "Not found." } } });
     expect(load).not.toHaveBeenCalled();
   });
 
@@ -70,6 +70,6 @@ describe("answerOrganisationOverview", () => {
   });
 
   it("answers 403 to someone without an organisation", async () => {
-    expect(await answerOrganisationOverview("nobody@example.com", "2", find, async () => overview)).toEqual({ status: 403, body: { status: "no_organisation" } });
+    expect(await answerOrganisationOverview("nobody@example.com", "2", find, async () => overview)).toEqual({ status: 403, body: { error: { code: "no_organisation", message: "Your account has no organisation." } } });
   });
 });

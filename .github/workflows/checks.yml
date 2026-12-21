@@ -136,18 +136,32 @@ jobs:
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
           test "$(query "SELECT string_agg(email || ' ' || tenant_id, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1,riley@example.com 2'
+          # The public overview counts policies only, and shows no claims.
           docker exec api node -e '
             fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
               const { companies, latestClaims } = await response.json();
               const policies = companies.reduce((sum, company) => sum + company.policies, 0);
-              const channels = new Set(latestClaims.map((claim) => claim.channel));
-              const known = [...channels].every((channel) => ["web", "phone", "agent"].includes(channel));
-              const decided = latestClaims.filter((claim) => ["approved", "rejected"].includes(claim.status));
-              const dated = latestClaims.every((claim) => decided.includes(claim) ? claim.decidedOn > claim.reportedOn : claim.decidedOn === null);
-              const right = policies === 500 && latestClaims.length === 10 && channels.size > 1 && known;
-              process.exit(right && decided.length > 0 && dated ? 0 : 1);
+              const noClaims = companies.every((company) => company.claims === 0 && company.claimedCents === 0);
+              process.exit(policies === 500 && noClaims && latestClaims.length === 0 ? 0 : 1);
             }).catch(() => process.exit(1));
           '
+      - name: The migration moves the claim numbers past the claims that are there
+        run: |
+          # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
+          as_main() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          highest=$(as_main 'SELECT max(id) FROM claims')
+          before=$(as_main 'SELECT * FROM claims ORDER BY id' | sha256sum)
+          as_main "SELECT setval('claims_id_seq', 1, false)"
+          statement=$(grep '^SELECT setval' apps/api/migrations/0004_claim_numbers.sql)
+          test "$(printf '%s\n' "$statement" | wc -l)" -eq 1
+          as_main "$statement"
+          # Filed as the API files it, by its own user.
+          id=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on) SELECT tenant_id, id, 'open', 'Made-up check of the claim numbers', 100, current_date FROM policies ORDER BY id LIMIT 1 RETURNING id")
+          test "$id" -gt "$highest"
+          test "$(as_main "SELECT * FROM claims WHERE id <> $id ORDER BY id" | sha256sum)" = "$before"
+          # The next steps compare the claims with the seed.
+          as_main "DELETE FROM claims WHERE id = $id"
       - name: Each made-up person sees only the data of its own organisation
         run: |
           # The lookup and the overview of the built API, against the database the seed filled above.
@@ -181,7 +195,77 @@ jobs:
               ensure(companies.length === 1 && company.name === tenant.name, `${person.email} sees only its company`);
               ensure(company?.policies === policies.length && company?.claims === claims.length && company?.claimedCents === cents, `${person.email} sees the counts of the seed`);
               ensure(latestClaims.length === 10 && latestClaims.every((claim) => claim.company === tenant.name && numbers.has(claim.policyNumber)), `${person.email} sees only its claims`);
+              const channels = new Set(latestClaims.map((claim) => claim.channel));
+              ensure(channels.size > 1 && [...channels].every((channel) => ["web", "phone", "agent"].includes(channel)), `${person.email} sees claims of more than one channel`);
+              const decided = latestClaims.filter((claim) => ["approved", "rejected"].includes(claim.status));
+              const dated = latestClaims.every((claim) => (decided.includes(claim) ? claim.decidedOn > claim.reportedOn : claim.decidedOn === null));
+              ensure(decided.length > 0 && dated, `${person.email} sees decided claims with a later decision day, and open ones without`);
             }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+      - name: Page through the claims of an organisation, then file one
+        run: |
+          # The claim routes' functions of the built API, as the API's own user, against the database the seed filled.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { answerClaim, answerClaimList, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { createOverview } from "/app/dist/overview.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          try {
+            const riley = makePeople(tenants).find((person) => person.tenantId === 2);
+            const own = String(riley.tenantId);
+            const { policies, claims } = makePolicies(tenants[1], size);
+            const newestFirst = [...claims].sort((a, b) => b.reportedOn.localeCompare(a.reportedOn) || b.id - a.id).map((claim) => claim.id);
+
+            const walked = [];
+            let cursor;
+            for (let page = 0; page < 20; page += 1) {
+              const { status, body } = await answerClaimList(riley.email, own, { limit: "7", ...(cursor ? { cursor } : {}) }, parts);
+              ensure(status === 200, "every page answers 200");
+              walked.push(...body.data.map((claim) => claim.id));
+              cursor = body.nextCursor;
+              if (cursor === null) break;
+            }
+            ensure(JSON.stringify(walked) === JSON.stringify(newestFirst), "the pages hold every claim of the seed once, newest first");
+
+            const approved = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
+            ensure(approved.body.data.length === claims.filter((claim) => claim.status === "approved").length, "the filter gives every approved claim");
+            ensure(approved.body.data.every((claim) => claim.status === "approved"), "the filter gives approved claims only");
+
+            const otherClaim = makePolicies(tenants[0], size).claims[0];
+            ensure((await answerClaim(riley.email, own, String(otherClaim.id), parts)).status === 404, "a claim of another organisation is 404");
+            ensure((await answerClaim(riley.email, own, String(claims[0].id), parts)).status === 200, "a claim of the organisation is found");
+
+            const before = JSON.stringify(await createOverview(query)());
+            const body = { policyNumber: policies[1].policyNumber, description: "Made-up water in the made-up cellar", amountCents: 4_200 };
+            const filed = await answerFiling(riley.email, own, body, parts);
+            ensure(filed.status === 201 && filed.body.status === "open" && filed.body.channel === "web", "a filed claim is stored, open and from the web");
+            ensure(filed.body.id > Math.max(...claims.map((claim) => claim.id), otherClaim.id), "a filed claim gets an id after those of the seed");
+            const first = await answerClaimList(riley.email, own, { limit: "1" }, parts);
+            ensure(first.body.data[0]?.id === filed.body.id, "a filed claim comes first in the list");
+            const { rows } = await query("SELECT tenant_id FROM claims WHERE id = $1", [filed.body.id]);
+            ensure(rows[0]?.tenant_id === riley.tenantId, "a filed claim is stored in the person's tenant");
+            ensure(JSON.stringify(await createOverview(query)()) === before, "a filed claim leaves the public overview as it was");
+
+            const elsewhere = makePolicies(tenants[0], size).policies[0].policyNumber;
+            ensure((await answerFiling(riley.email, own, { ...body, policyNumber: elsewhere }, parts)).status === 422, "a policy of another organisation is 422");
           } finally {
             await pool.end();
           }

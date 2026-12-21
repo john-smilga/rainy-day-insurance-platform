@@ -84,6 +84,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       counts.policies += policies.length;
       counts.claims += claims.length;
     }
+    // The seed gives its own claim ids, so the next claim a person files gets the one after the highest.
+    await query("SELECT setval('claims_id_seq', coalesce(max(id), 0) + 1, false) FROM claims");
     await query("COMMIT");
   } catch (error) {
     await query("ROLLBACK");

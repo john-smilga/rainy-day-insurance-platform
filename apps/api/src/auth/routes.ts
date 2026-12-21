@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Request, RequestHandler, Response } from "express";
 import { logError } from "../database.js";
+import { sendError } from "../errors.js";
 import { log } from "../log.js";
 import type { FindOrganisation, Organisation } from "../organisations.js";
 import { type AttemptLimiter, createAttemptLimiter } from "./attempts.js";
@@ -59,10 +60,10 @@ function readSignIn(body: unknown): SignIn | undefined {
   return { email: address, password };
 }
 
-const answer = (res: Response, status: number, body?: object) => void (body ? res.status(status).json(body) : res.status(status).end());
-const signedOut = (res: Response) => answer(res, 401, { status: "signed out" });
+const done = (res: Response) => void res.status(204).end();
+const signedOut = (res: Response) => sendError(res, "not_signed_in");
 /** Cognito is out, so nobody can be signed in or out now. The web app offers no sign-in then. */
-const unavailable = (res: Response) => answer(res, 503, { status: "unavailable" });
+const unavailable = (res: Response) => sendError(res, "unavailable");
 
 /** Answers about who is signed in must never be kept by the browser or CloudFront. */
 export const noStore: RequestHandler = (_req, res, next) => {
@@ -161,16 +162,16 @@ export function createAuthRoutes({
     signIn: async (req, res) => {
       // A JSON body cannot be sent from another site without the API's consent, so the sign-in needs no CSRF token.
       const input = req.is("application/json") ? readSignIn(req.body) : undefined;
-      if (input === undefined) return answer(res, 400, { status: "error" });
+      if (input === undefined) return sendError(res, "bad_request");
       // Only per email: behind CloudFront every visitor shares CloudFront's address.
-      if (!perEmail.take(input.email)) return answer(res, 429, { status: "too many tries" });
+      if (!perEmail.take(input.email)) return sendError(res, "too_many_tries");
 
       let tokens: SignInTokens;
       try {
         tokens = await provider.signIn(input.email, input.password);
       } catch (error) {
         // One answer for a wrong password and an unknown person, so it never tells who has an account.
-        if (error instanceof SignInRefused) return answer(res, 401, { status: "wrong email or password" });
+        if (error instanceof SignInRefused) return sendError(res, "wrong_email_or_password");
         logFailure("sign_in_failed", error);
         return unavailable(res);
       }
@@ -178,10 +179,10 @@ export function createAuthRoutes({
       if (user === "unavailable") return unavailable(res);
       if (user === undefined || user === "expired" || !PERSON.test(user.sub)) {
         log.warn({ event: "sign_in_failed", reason: "TokensNotAccepted" }, "sign-in step failed");
-        return answer(res, 502, { status: "error" });
+        return sendError(res, "failed", { status: 502 });
       }
       startSession(res, tokens, user.sub);
-      answer(res, 204);
+      done(res);
     },
 
     me: withPerson(async (_req, res, user) => {
@@ -218,7 +219,7 @@ export function createAuthRoutes({
         return signedOut(res);
       }
       keepTokens(res, tokens);
-      answer(res, 204);
+      done(res);
     },
 
     signOut: async (req, res) => {
@@ -238,14 +239,14 @@ export function createAuthRoutes({
           clearTimeout(timer);
         }
       }
-      answer(res, 204);
+      done(res);
     },
 
     requireCsrf: (req, res, next) => {
       const expected = Buffer.from(cookieOf(req, "csrf") ?? "");
       const given = Buffer.from(req.get("X-CSRF-Token") ?? "");
       if (expected.length === 0 || expected.length !== given.length || !timingSafeEqual(expected, given)) {
-        return answer(res, 403, { status: "error" });
+        return sendError(res, "csrf_failed");
       }
       next();
     },

@@ -12,8 +12,9 @@ export function passwordVerifier(password: string, salt: Buffer = randomBytes(16
 }
 
 /**
- * Makes the user of the API when it is missing, and lets it read and write rows of every table there is now.
- * It cannot change tables or read which migrations ran.
+ * Makes the user of the API when it is missing, and lets it read and write rows of every table there is now. It may also
+ * take the next claim number and move that sequence, which the seed does after giving its own ids. It cannot change
+ * tables or read which migrations ran.
  */
 export async function prepareApiUser(query: Query, user: string, readPassword: () => Promise<string>): Promise<void> {
   const name = escapeIdentifier(user);
@@ -21,6 +22,7 @@ export async function prepareApiUser(query: Query, user: string, readPassword: (
   // PostgreSQL takes no parameters here.
   if (rows.length === 0) await query(`CREATE ROLE ${name} LOGIN PASSWORD ${escapeLiteral(passwordVerifier(await readPassword()))}`);
   await query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${name}`);
+  await query(`GRANT USAGE, UPDATE ON SEQUENCE claims_id_seq TO ${name}`);
 }
 
 /** Stops a mix-up of addresses, such as a local one set for only one of the two users. */

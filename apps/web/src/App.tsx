@@ -1,7 +1,8 @@
-import { CloudIcon, HomeIcon } from "@heroicons/react/20/solid";
+import { CloudIcon, DocumentTextIcon, HomeIcon } from "@heroicons/react/20/solid";
 import { useEffect, useState } from "react";
 import { Account } from "./account";
 import { type ApiStatus, checkApi } from "./api-status";
+import { ClaimDetailPage, ClaimListPage, Description, NewClaimPage, statusColor } from "./claims-pages";
 import { Badge } from "./components/badge";
 import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
 import { Heading, Subheading } from "./components/heading";
@@ -10,18 +11,44 @@ import { Sidebar, SidebarBody, SidebarHeader, SidebarItem, SidebarLabel, Sidebar
 import { SidebarLayout } from "./components/sidebar-layout";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./components/table";
 import { Text } from "./components/text";
-import { createOverviewView, loadOverview, type Overview, type OverviewView } from "./overview";
+import { money } from "./money";
+import { type Claim, createOverviewView, loadOverview, type Overview, type OverviewView } from "./overview";
+import type { Page } from "./pages";
 import type { Session } from "./session";
 import { signOut } from "./session";
 import { useSession } from "./use-session";
 
 const badgeColor = { checking: "zinc", up: "lime", down: "red" } as const;
-const claimColor: Record<string, "amber" | "sky" | "lime" | "red"> = { open: "amber", "in review": "sky", approved: "lime", rejected: "red" };
 
-const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const money = (cents: number) => dollars.format(cents / 100);
 const count = new Intl.NumberFormat("en-US");
 
+/** The key of a latest claim: its id, or for an older API that sends none, its policy and place in the list. */
+export const claimKey = (claim: Claim, index: number) => (claim.id === undefined ? `${claim.policyNumber} ${index}` : String(claim.id));
+
+/** Everyone's overview: the companies and their number of policies, and nothing about claims. */
+function PublicContent({ companies }: Overview) {
+  if (companies.length === 0) return <Text className="mt-2">The database is empty.</Text>;
+  return (
+    <Table className="mt-2">
+      <TableHead>
+        <TableRow>
+          <TableHeader>Company</TableHeader>
+          <TableHeader className="text-right">Policies</TableHeader>
+        </TableRow>
+      </TableHead>
+      <TableBody>
+        {companies.map((company) => (
+          <TableRow key={company.name}>
+            <TableCell className="font-medium">{company.name}</TableCell>
+            <TableCell className="text-right tabular-nums">{count.format(company.policies)}</TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+/** The overview of the person's own organisation, with its claims. */
 function DatabaseContent({ companies, latestClaims }: Overview) {
   if (companies.length === 0) return <Text className="mt-2">The database is empty.</Text>;
   return (
@@ -61,13 +88,15 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
           </TableRow>
         </TableHead>
         <TableBody>
-          {latestClaims.map((claim) => (
-            <TableRow key={claim.policyNumber}>
+          {latestClaims.map((claim, index) => (
+            <TableRow key={claimKey(claim, index)}>
               <TableCell className="tabular-nums">{claim.policyNumber}</TableCell>
               <TableCell>{claim.company}</TableCell>
-              <TableCell>{claim.description}</TableCell>
               <TableCell>
-                <Badge color={claimColor[claim.status] ?? "zinc"}>{claim.status}</Badge>
+                <Description text={claim.description} />
+              </TableCell>
+              <TableCell>
+                <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>
               </TableCell>
               <TableCell className="text-right tabular-nums">{money(claim.amountCents)}</TableCell>
               <TableCell className="tabular-nums">{claim.reportedOn}</TableCell>
@@ -83,7 +112,7 @@ function DatabaseContent({ companies, latestClaims }: Overview) {
 
 /** The overview, or what stands in its place. */
 export function OverviewArea({ view }: { view: OverviewView }) {
-  if (view.kind === "shown") return <DatabaseContent {...view.overview} />;
+  if (view.kind === "shown") return view.scope === "public" ? <PublicContent {...view.overview} /> : <DatabaseContent {...view.overview} />;
   const message = {
     loading: "Loading…",
     failed: "The data cannot be loaded.",
@@ -93,23 +122,14 @@ export function OverviewArea({ view }: { view: OverviewView }) {
   return <Text className="mt-2">{message}</Text>;
 }
 
-export function App() {
+/** The start page: the state of the API, and the overview that belongs to the session of this moment. */
+function Home({ session }: { session: Session | "loading" }) {
   const [api, setApi] = useState<ApiStatus | "checking">("checking");
-  const session = useSession();
   const [shown, setShown] = useState<{ session: Session | "loading"; view: OverviewView }>();
   const [overviews] = useState(() => createOverviewView(loadOverview, (forSession, view) => setShown({ session: forSession, view })));
   // Only what belongs to the session of this moment counts, so nothing of an earlier one shows even for one frame.
   const view: OverviewView = shown?.session === session ? shown.view : { kind: "loading" };
-  const organisation = session !== "loading" && session.kind === "signed-in" && typeof session.organisation === "object" ? session.organisation : null;
-  const [signOutFailed, setSignOutFailed] = useState(false);
-
-  const handleSignOut = () => {
-    setSignOutFailed(false);
-    void signOut().then((done) => {
-      if (done) window.location.assign("/");
-      else setSignOutFailed(true);
-    });
-  };
+  const organisation = organisationOf(session);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -126,6 +146,64 @@ export function App() {
   }, [overviews, session]);
 
   return (
+    <>
+      <Heading>{organisation?.name ?? "Rainy Day Insurance Platform"}</Heading>
+      <Subheading className="mt-8">System status</Subheading>
+      <DescriptionList className="mt-2">
+        <DescriptionTerm>API</DescriptionTerm>
+        <DescriptionDetails>
+          <Badge color={badgeColor[api]}>{api}</Badge>
+        </DescriptionDetails>
+      </DescriptionList>
+      <Subheading className="mt-10">Insurance companies</Subheading>
+      <OverviewArea view={view} />
+    </>
+  );
+}
+
+const organisationOf = (session: Session | "loading") =>
+  session !== "loading" && session.kind === "signed-in" && typeof session.organisation === "object" ? session.organisation : null;
+
+/** The content of a page other than the sign-in. */
+function PageContent({ page, session }: { page: Exclude<Page, { kind: "sign-in" }>; session: Session | "loading" }) {
+  if (page.kind === "claims") return <ClaimListPage session={session} />;
+  if (page.kind === "new-claim") return <NewClaimPage session={session} />;
+  if (page.kind === "claim") return <ClaimDetailPage session={session} id={page.id} />;
+  return <Home session={session} />;
+}
+
+/** The sidebar's links. Claims shows only to a person with an organisation, whose API also has claims. */
+export function Navigation({ page, session }: { page: Page; session: Session | "loading" }) {
+  const onClaims = page.kind === "claims" || page.kind === "new-claim" || page.kind === "claim";
+  return (
+    <SidebarSection>
+      <SidebarItem href="/" current={page.kind === "home"}>
+        <HomeIcon />
+        <SidebarLabel>Home</SidebarLabel>
+      </SidebarItem>
+      {organisationOf(session) !== null && (
+        <SidebarItem href="/claims" current={onClaims}>
+          <DocumentTextIcon />
+          <SidebarLabel>Claims</SidebarLabel>
+        </SidebarItem>
+      )}
+    </SidebarSection>
+  );
+}
+
+export function App({ page }: { page: Exclude<Page, { kind: "sign-in" }> }) {
+  const session = useSession();
+  const [signOutFailed, setSignOutFailed] = useState(false);
+
+  const handleSignOut = () => {
+    setSignOutFailed(false);
+    void signOut().then((done) => {
+      if (done) window.location.assign("/");
+      else setSignOutFailed(true);
+    });
+  };
+
+  return (
     <SidebarLayout
       navbar={<Navbar />}
       sidebar={
@@ -137,27 +215,13 @@ export function App() {
             </SidebarItem>
           </SidebarHeader>
           <SidebarBody>
-            <SidebarSection>
-              <SidebarItem href="/" current>
-                <HomeIcon />
-                <SidebarLabel>Home</SidebarLabel>
-              </SidebarItem>
-            </SidebarSection>
+            <Navigation page={page} session={session} />
           </SidebarBody>
           <Account session={session} onSignOut={handleSignOut} signOutFailed={signOutFailed} />
         </Sidebar>
       }
     >
-      <Heading>{organisation?.name ?? "Rainy Day Insurance Platform"}</Heading>
-      <Subheading className="mt-8">System status</Subheading>
-      <DescriptionList className="mt-2">
-        <DescriptionTerm>API</DescriptionTerm>
-        <DescriptionDetails>
-          <Badge color={badgeColor[api]}>{api}</Badge>
-        </DescriptionDetails>
-      </DescriptionList>
-      <Subheading className="mt-10">Insurance companies</Subheading>
-      <OverviewArea view={view} />
+      <PageContent page={page} session={session} />
     </SidebarLayout>
   );
 }
