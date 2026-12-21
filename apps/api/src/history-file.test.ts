@@ -417,6 +417,27 @@ describe("documentRows and historyRows", () => {
       ["History", "2026-12-21 14:06:00", "Avery Made-up", 'Avery Made-up waived the condition "Police report".', "Note: Made-up note"],
     ]);
   });
+
+  it("gives a link of a document, the move it made and its removal as their sentences", () => {
+    const link = { linkId: 5, title: "Police report", documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-quote.pdf" };
+    const entries: HistoryEntry[] = [
+      {
+        id: "1",
+        action: "condition.status_changed",
+        occurredAt: "2026-12-21T14:05:00.000Z",
+        actor: { kind: "person", id: 3 },
+        before: { title: "Police report", status: "open", statusNote: null },
+        after: { title: "Police report", status: "received", statusNote: "A document was linked." },
+      },
+      { id: "2", action: "condition.document_linked", occurredAt: "2026-12-21T14:05:00.000Z", actor: { kind: "person", id: 3 }, before: null, after: link },
+      { id: "3", action: "condition.document_unlinked", occurredAt: "2026-12-21T14:06:00.000Z", actor: { kind: "person", id: 3 }, before: null, after: link },
+    ];
+    expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
+      ["History", "2026-12-21 14:05:00", "Avery Made-up", 'Avery Made-up marked the condition "Police report" as received.', "Note: A document was linked."],
+      ["History", "2026-12-21 14:05:00", "Avery Made-up", 'Avery Made-up linked the document "made-up-quote.pdf" to the condition "Police report".', ""],
+      ["History", "2026-12-21 14:06:00", "Avery Made-up", 'Avery Made-up removed the document "made-up-quote.pdf" from the condition "Police report".', ""],
+    ]);
+  });
 });
 
 describe("prepareHistoryFile", () => {

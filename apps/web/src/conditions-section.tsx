@@ -32,14 +32,19 @@ import {
   dueError,
   isConditionStatus,
   isOverdue,
+  linkDocument,
+  type LinkedDocument,
   loadConditions,
   moveCondition,
   movesFor,
   type NewCondition,
   REASON_LIMIT,
   TITLE_LIMIT,
+  unlinkDocument,
   waiveNoteError,
 } from "./conditions";
+import { type ClaimDocument, type DocumentList, fileSize, loadDocuments } from "./documents";
+import { exactTime } from "./history";
 import { type Answered, optionValue, ownerFromOption, ownerLabel, type Reloading, reloadingMessage, settleAnswer } from "./owner-section";
 
 export const CONDITIONS_NOT_AVAILABLE_YET = "Conditions are not available yet.";
@@ -50,6 +55,20 @@ export const CONDITIONS_SIGNED_OUT = "Sign in again to see the conditions.";
 export const CONDITIONS_READ_ONLY = "Conditions cannot change after the decision.";
 export const CONDITION_CHANGED_WHILE_EDITING = "This condition changed while you were editing. Check it, then try again.";
 export const NO_CONDITIONS = "No conditions yet.";
+export const NO_EVIDENCE = "No documents linked.";
+export const UPLOAD_FIRST = "Upload a document in the Documents section first.";
+export const ALL_LINKED = "Every document of this claim is linked to this condition already.";
+export const DOCUMENTS_FAILED = "The documents of this claim cannot be loaded right now.";
+export const LINK_HINT = "Linking marks an open condition as received. It does not clear it.";
+/** When a document was uploaded and its size, which tell apart files of one name, such as "uploaded 20 Dec 2026, 10:00 UTC, 2 KB". */
+export const fileDetails = (uploadedAt: string, sizeBytes: number) => `uploaded ${exactTime(uploadedAt)}, ${fileSize(sizeBytes)}`;
+
+/**
+ * Whether the documents to link load again: an upload was confirmed on the page since they last did, while a link form is
+ * open. A form opened later loads them anyway.
+ */
+export const asksDocumentsAgain = (form: ConditionForm | undefined, seenUploads: number, uploads: number) => uploads !== seenUploads && form?.kind === "link";
+
 export const ALL_CLEARED = "Every blocking condition is cleared or waived.";
 
 /** The summary of a claim's conditions, by its blocking ones that are open or received. */
@@ -108,7 +127,8 @@ export const withTemplate = (condition: NewCondition, templateId: number | null)
 export type ConditionForm =
   | AddForm
   | { kind: "change"; id: number; version: number; status: string; ownerId: number | null; dueOn: string; error?: string | undefined }
-  | { kind: "waive"; id: number; version: number; status: string; note: string; error?: string | undefined };
+  | { kind: "waive"; id: number; version: number; status: string; note: string; error?: string | undefined }
+  | { kind: "link"; id: number; version: number; status: string; documentId: string };
 
 /** The form once the list was loaded again: a change or waiver of a condition that changed or went is closed. */
 export function formAfterList(form: ConditionForm | undefined, conditions: readonly Condition[]): { form: ConditionForm | undefined; stale: boolean } {
@@ -116,6 +136,24 @@ export function formAfterList(form: ConditionForm | undefined, conditions: reado
   const now = conditions.find((condition) => condition.id === form.id);
   if (now !== undefined && now.version === form.version && now.status === form.status) return { form, stale: false };
   return { form: undefined, stale: true };
+}
+
+/**
+ * Whether documents may be linked to the condition and removed from it: only an API that lists the links, a condition
+ * open or received, and a person who may manage conditions.
+ */
+export const linksAllowed = (condition: Condition, allows: (permission: ConditionPermission) => boolean) =>
+  condition.documents !== undefined && (condition.status === "open" || condition.status === "received") && allows("conditions.manage");
+
+/**
+ * The documents of the claim that may still be linked to the condition, newest first as the API lists them: "failed"
+ * when the list failed or holds a document of another claim.
+ */
+export function documentChoices(list: DocumentList | undefined, claimId: number, condition: Condition): ClaimDocument[] | "loading" | "failed" {
+  if (list === undefined) return "loading";
+  if (list.kind !== "loaded" || list.documents.some((document) => document.claimId !== claimId)) return "failed";
+  const linked = new Set((condition.documents ?? []).map((document) => document.documentId));
+  return list.documents.filter((document) => !linked.has(document.id));
 }
 
 /** Whether conditions may change at all: the claim is undecided and the API did not say that conditions went away. */
@@ -134,6 +172,7 @@ export function formAllowed(form: ConditionForm | undefined, conditions: readonl
   const condition = conditions.find((item) => item.id === form.id);
   if (condition === undefined) return false;
   if (form.kind === "change") return allows("conditions.manage") && isConditionStatus(condition.status);
+  if (form.kind === "link") return linksAllowed(condition, allows);
   return movesFor(condition, allows).some((move) => move.needsNote);
 }
 
@@ -152,7 +191,12 @@ export function withCondition(conditions: readonly Condition[], changed: Conditi
 const ENDS = new Set<ConditionResult["kind"]>(["not-available", "signed-out"]);
 
 /** The fields each form has, so an API error about one of them shows next to it. */
-const FORM_FIELDS: Record<ConditionForm["kind"], readonly string[]> = { add: ["title", "reason", "blocking", "ownerId", "dueOn", "templateId"], change: ["ownerId", "dueOn"], waive: ["note"] };
+const FORM_FIELDS: Record<ConditionForm["kind"], readonly string[]> = {
+  add: ["title", "reason", "blocking", "ownerId", "dueOn", "templateId"],
+  change: ["ownerId", "dueOn"],
+  waive: ["note"],
+  link: ["documentId"],
+};
 
 /** The answers about the library entry of an add, said next to the add form with a way to send without it. */
 const LIBRARY_ANSWERS = new Set<ConditionResult["kind"]>(["template-turned-off", "library-refused"]);
@@ -172,10 +216,14 @@ export type ConditionsAreaProps = {
   result: ConditionResult | undefined;
   /** The entries of the organisation's library, loaded when the add form opened; empty when it has none or cannot load. */
   templates?: readonly ConditionTemplate[];
+  /** The documents of the claim, loaded when a link form opened. */
+  documents?: DocumentList | undefined;
   /** Someone came first, and the list shown is out of date until a fresh one arrives: nothing in it can be used. */
   outdated?: boolean;
   /** The last load of the list failed. */
   loadFailed?: boolean;
+  /** A link or removal answered 404: the evidence's controls stay away until the list loaded again. */
+  evidenceOff?: boolean;
   onRetry?: () => void;
   onForm: (form: ConditionForm | undefined) => void;
   onAdd: () => void;
@@ -184,6 +232,8 @@ export type ConditionsAreaProps = {
   onSave: (condition: Condition) => void;
   onMove: (condition: Condition, move: ConditionMove) => void;
   onWaive: (condition: Condition) => void;
+  onLink: (condition: Condition) => void;
+  onUnlink: (condition: Condition, linked: LinkedDocument) => void;
 };
 
 /** The owners to choose from, with the current owner kept as a choice when they are no longer in the list. */
@@ -218,8 +268,10 @@ export function ConditionsArea({
   reloading,
   result,
   templates = [],
+  documents,
   outdated = false,
   loadFailed = false,
+  evidenceOff = false,
   onRetry,
   onForm,
   onAdd,
@@ -227,6 +279,8 @@ export function ConditionsArea({
   onSave,
   onMove,
   onWaive,
+  onLink,
+  onUnlink,
 }: ConditionsAreaProps) {
   // An older API counts no conditions, so nothing about them shows.
   if (claim.openBlockingConditions === undefined) return null;
@@ -241,7 +295,7 @@ export function ConditionsArea({
   const loaded = list !== "loading" && list.kind === "loaded" ? list : undefined;
   const conditions = loaded?.conditions ?? [];
   const owners = loaded?.owners ?? [];
-  const shownForm = loaded !== undefined && formAllowed(form, conditions, allows, writes) ? form : undefined;
+  const shownForm = loaded !== undefined && formAllowed(form, conditions, allows, writes) && !(evidenceOff && form?.kind === "link") ? form : undefined;
   const retry = onRetry !== undefined && (loadFailed || (list !== "loading" && list.kind === "failed"));
 
   return (
@@ -268,14 +322,39 @@ export function ConditionsArea({
             {conditions.map((condition) => {
               const moves = writes ? movesFor(condition, allows) : [];
               const changes = writes && allows("conditions.manage") && isConditionStatus(condition.status);
+              const linking = writes && !evidenceOff && linksAllowed(condition, allows);
               const open = shownForm !== undefined && shownForm.kind !== "add" && shownForm.id === condition.id ? shownForm : undefined;
+              const choices = open?.kind === "link" ? documentChoices(documents, claim.id, condition) : undefined;
               return (
                 <TableRow key={condition.id}>
                   <TableCell className="whitespace-normal">
                     <span className="font-medium wrap-anywhere">{condition.title}</span>
                     <Text className="text-sm/5 whitespace-pre-wrap wrap-anywhere">{condition.reason}</Text>
                     {condition.statusNote !== null && <Text className="mt-1 text-sm/5 whitespace-pre-wrap wrap-anywhere">Note: {condition.statusNote}</Text>}
-                    {(moves.length > 0 || changes) && open === undefined && (
+                    {condition.documents !== undefined && (
+                      <div className="mt-2">
+                        <Text className="text-sm/5 font-medium">Evidence:</Text>
+                        {condition.documents.length === 0 && <Text className="text-sm/5">{NO_EVIDENCE}</Text>}
+                        {condition.documents.length > 0 && (
+                          <ul className="mt-1 space-y-1">
+                            {condition.documents.map((linked) => (
+                              <li key={linked.linkId} className="flex flex-wrap items-center gap-x-2">
+                                <span className="text-sm/5 wrap-anywhere">{linked.fileName}</span>
+                                <Text className="text-sm/5">
+                                  {fileDetails(linked.uploadedAt, linked.sizeBytes)}. Linked by {linked.linkedBy ?? "Unknown"} on {linked.linkedOn}
+                                </Text>
+                                {linking && (
+                                  <Button plain disabled={busy} onClick={() => onUnlink(condition, linked)}>
+                                    Remove
+                                  </Button>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                    {(moves.length > 0 || changes || linking) && open === undefined && (
                       <div className="mt-2 flex flex-wrap gap-2">
                         {moves.map((move) => (
                           <Button
@@ -298,6 +377,43 @@ export function ConditionsArea({
                             Change owner or due date
                           </Button>
                         )}
+                        {linking && (
+                          <Button plain disabled={busy} onClick={() => onForm({ kind: "link", id: condition.id, version: condition.version, status: condition.status, documentId: "" })}>
+                            Link a document
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {open?.kind === "link" && (
+                      <div className="mt-4 max-w-md">
+                        {choices === "loading" && <Text>Loading…</Text>}
+                        {choices === "failed" && <Text role="alert">{DOCUMENTS_FAILED}</Text>}
+                        {Array.isArray(choices) && choices.length === 0 && <Text>{(condition.documents ?? []).length === 0 ? UPLOAD_FIRST : ALL_LINKED}</Text>}
+                        {Array.isArray(choices) && choices.length > 0 && (
+                          <Field disabled={busy}>
+                            <Label>Document</Label>
+                            <FieldHint>{LINK_HINT}</FieldHint>
+                            <Select name="documentId" value={open.documentId} invalid={errorOf("documentId") !== undefined} onChange={(event) => onForm({ ...open, documentId: event.target.value })}>
+                              <option value="">Choose a document</option>
+                              {choices.map((document) => (
+                                <option key={document.id} value={document.id}>
+                                  {`${document.fileName} (${fileDetails(document.createdAt, document.sizeBytes)})`}
+                                </option>
+                              ))}
+                            </Select>
+                            {errorOf("documentId") && <ErrorMessage>{errorOf("documentId")}</ErrorMessage>}
+                          </Field>
+                        )}
+                        <div className="mt-4 flex gap-2">
+                          {Array.isArray(choices) && choices.length > 0 && (
+                            <Button disabled={busy || open.documentId === ""} onClick={() => onLink(condition)}>
+                              {sending === condition.id ? "Linking…" : "Link"}
+                            </Button>
+                          )}
+                          <Button plain disabled={busy} onClick={() => onForm(undefined)}>
+                            Cancel
+                          </Button>
+                        </div>
                       </div>
                     )}
                     {open?.kind === "waive" && (
@@ -533,6 +649,8 @@ export type ConditionsSectionProps = {
   onReload: () => void;
   reloading?: Reloading | undefined;
   onConflict?: ((answeredAt: number) => void) | undefined;
+  /** The uploads confirmed on the page: each one loads the documents to link again while a link form is open. */
+  uploads?: number;
   today?: string;
 };
 
@@ -552,6 +670,7 @@ export function ConditionsSection({
   onReload,
   reloading,
   onConflict,
+  uploads = 0,
   today = todayInUtc(new Date()),
 }: ConditionsSectionProps) {
   const [list, setList] = useState<ConditionList | "loading">("loading");
@@ -569,10 +688,22 @@ export function ConditionsSection({
   // The library loads each time the add form opens, and again when an entry turned out to be turned off.
   const [library, setLibrary] = useState<TemplateList>();
   const [libraryAsks, setLibraryAsks] = useState(0);
+  // The claim's documents load each time a link form opens, so the choice holds what was uploaded since.
+  const [documents, setDocuments] = useState<DocumentList>();
+  const [documentAsks, setDocumentAsks] = useState(0);
+  const [seenUploads, setSeenUploads] = useState(uploads);
+  // A link or removal answered 404: the evidence's controls go, and the list loads again, which decides on them anew.
+  const [evidenceOff, setEvidenceOff] = useState(false);
+  const [evidenceAsks, setEvidenceAsks] = useState(0);
   // Followed during the render, as the other sections follow a fresh claim.
   if (loaded !== claim) {
     setLoaded(claim);
     setResult(conditionResultAfterLoad(result, loadedAt, attemptAt));
+  }
+  // A document uploaded on the page shows in an open link form's choice.
+  if (seenUploads !== uploads) {
+    setSeenUploads(uploads);
+    if (asksDocumentsAgain(form, seenUploads, uploads)) setDocumentAsks((count) => count + 1);
   }
   // A list loaded again closes a change or waiver of a condition that changed meanwhile, so an old draft never goes out.
   if (seenList !== list) {
@@ -591,12 +722,15 @@ export function ConditionsSection({
     void loadConditions(organisationId, claim.id, controller.signal).then((outcome) => {
       if (controller.signal.aborted) return;
       setLoadFailed(outcome.kind === "failed");
-      if (outcome.kind === "loaded") setOutdatedAt((at) => outdatedAfterLoad(at, loadedAt));
+      if (outcome.kind === "loaded") {
+        setOutdatedAt((at) => outdatedAfterLoad(at, loadedAt));
+        setEvidenceOff(false);
+      }
       // A failed load again keeps the list shown, which the claim loaded again still holds.
       setList((current) => (outcome.kind === "failed" && current !== "loading" && current.kind === "loaded" ? current : outcome));
     });
     return () => controller.abort();
-  }, [organisationId, claim.id, loadedAt, available, retries]);
+  }, [organisationId, claim.id, loadedAt, available, retries, evidenceAsks]);
 
   useEffect(() => {
     if (libraryAsks === 0) return;
@@ -606,6 +740,15 @@ export function ConditionsSection({
     });
     return () => controller.abort();
   }, [organisationId, libraryAsks]);
+
+  useEffect(() => {
+    if (documentAsks === 0) return;
+    const controller = new AbortController();
+    void loadDocuments(organisationId, claim.id, controller.signal).then((outcome) => {
+      if (!controller.signal.aborted) setDocuments(outcome);
+    });
+    return () => controller.abort();
+  }, [organisationId, claim.id, documentAsks]);
 
   const allows = (permission: ConditionPermission) => (permission === "conditions.waive" ? canWaive : permission === "conditions.clear" ? canClear : canManage);
 
@@ -634,6 +777,11 @@ export function ConditionsSection({
       setSending(undefined);
       setResult(answer);
       if (answer.kind === "condition-changed" || answer.kind === "claim-decided") setOutdatedAt(answered.at);
+      if (answer.kind === "evidence-not-available") {
+        setForm((current) => (current?.kind === "link" ? undefined : current));
+        setEvidenceOff(true);
+        setEvidenceAsks((count) => count + 1);
+      }
       after?.(answer);
       settleAnswer(answer.kind === "condition-changed" || answer.kind === "claim-decided", answered, { onBusy, onConflict, onReload });
       if (answer.kind !== "changed") return;
@@ -684,6 +832,16 @@ export function ConditionsSection({
     send(condition.id, () => moveCondition(organisationId, condition, move.to));
   };
 
+  const onLink = (condition: Condition) => {
+    if (form?.kind !== "link" || form.id !== condition.id || form.documentId === "") return;
+    send(condition.id, () => linkDocument(organisationId, claim.id, condition.id, form.documentId));
+  };
+
+  const onUnlink = (condition: Condition, linked: LinkedDocument) => {
+    setForm(undefined);
+    send(condition.id, () => unlinkDocument(organisationId, claim.id, condition.id, linked.linkId));
+  };
+
   return (
     <ConditionsArea
       claim={claim}
@@ -697,8 +855,10 @@ export function ConditionsSection({
       reloading={reloading}
       result={result}
       templates={library?.kind === "loaded" ? library.templates : []}
+      documents={documents}
       outdated={outdatedAt !== undefined}
       loadFailed={loadFailed}
+      evidenceOff={evidenceOff}
       onRetry={onRetry}
       onForm={(next) => {
         setStale(false);
@@ -707,6 +867,10 @@ export function ConditionsSection({
         const repicked = next?.kind === "add" && form?.kind === "add" && next.templateId !== form.templateId;
         if (result?.kind === "refused" || next?.kind !== form?.kind || repicked) setResult(undefined);
         if (next?.kind === "add" && form?.kind !== "add") setLibraryAsks((count) => count + 1);
+        if (next?.kind === "link" && (form?.kind !== "link" || form.id !== next.id)) {
+          setDocuments(undefined);
+          setDocumentAsks((count) => count + 1);
+        }
         setForm(next);
       }}
       onAdd={onAdd}
@@ -714,6 +878,8 @@ export function ConditionsSection({
       onSave={onSave}
       onMove={onMove}
       onWaive={onWaive}
+      onLink={onLink}
+      onUnlink={onUnlink}
     />
   );
 }

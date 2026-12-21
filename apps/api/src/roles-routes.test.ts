@@ -89,6 +89,7 @@ const CONDITION: Condition = {
   createdOn: "2026-12-01",
   version: 1,
   templateId: null,
+  documents: [],
 };
 
 /** Entry 7 of the library of organisation 1, at version 1. */
@@ -138,6 +139,10 @@ function fakes() {
     add: vi.fn(async () => CONDITION),
     change: vi.fn(async () => ({ ...CONDITION, ownerId: 3, owner: "Avery Example", version: 2 })),
     move: vi.fn(async () => ({ ...CONDITION, status: "received", version: 2 })),
+    link: vi.fn(async () => ({ ...CONDITION, status: "received", version: 2 })),
+    unlink: vi.fn(async () => ({ ...CONDITION, version: 2 })),
+    findLink: vi.fn(async () => ({ removed: false })),
+    hasDocument: vi.fn(async () => true),
   };
   const templates: TemplateStore = {
     list: vi.fn(async () => [TEMPLATE]),
@@ -190,7 +195,7 @@ const CONDITIONS = `${BASE}/claims/:claimId/conditions`;
 const TEMPLATES = `${BASE}/condition-templates`;
 
 /** Every organisation route, with how to call it for organisation 1, claim 4 and the one document. */
-const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
+const ROUTES: { method: "get" | "post" | "patch" | "delete"; path: string; call: (app: App, session: { cookie: string; csrf: string }) => request.Test }[] = [
   { method: "get", path: `${BASE}/overview`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/overview").set("Cookie", cookie) },
   { method: "get", path: `${BASE}/claims`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims").set("Cookie", cookie) },
   { method: "get", path: `${BASE}/claims/:claimId`, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4").set("Cookie", cookie) },
@@ -286,6 +291,16 @@ const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App,
         .set("X-CSRF-Token", csrf)
         .send({ status: "received", currentStatus: "open", version: 1 }),
   },
+  {
+    method: "post",
+    path: `${CONDITIONS}/:conditionId/documents`,
+    call: (app, { cookie, csrf }) => request(app).post("/api/v1/organisations/1/claims/4/conditions/9/documents").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ documentId: DOCUMENT_ID }),
+  },
+  {
+    method: "delete",
+    path: `${CONDITIONS}/:conditionId/documents/:linkId`,
+    call: (app, { cookie, csrf }) => request(app).delete("/api/v1/organisations/1/claims/4/conditions/9/documents/5").set("Cookie", cookie).set("X-CSRF-Token", csrf),
+  },
   { method: "get", path: TEMPLATES, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/condition-templates").set("Cookie", cookie) },
   {
     method: "post",
@@ -329,6 +344,8 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`POST ${CONDITIONS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`PATCH ${CONDITIONS}/:conditionId`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
   [`POST ${CONDITIONS}/:conditionId/status`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
+  [`POST ${CONDITIONS}/:conditionId/documents`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
+  [`DELETE ${CONDITIONS}/:conditionId/documents/:linkId`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
   [`GET ${TEMPLATES}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${TEMPLATES}`]: { handler: 403, adjuster: 403, manager: 201, admin: 201 },
   [`PATCH ${TEMPLATES}/:templateId`]: { handler: 403, adjuster: 403, manager: 200, admin: 200 },
@@ -402,6 +419,14 @@ describe("the conditions", () => {
     const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
     expect(res?.status).toBe(403);
     for (const method of [conditions.add, conditions.change, conditions.move, conditions.find, conditions.list, claims.find]) expect(method).not.toHaveBeenCalled();
+  });
+
+  it.each(["post", "delete"] as const)("link and remove no document for an admin, by %s", async (method) => {
+    const { app, conditions, claims } = fakes();
+    const route = ROUTES.find((item) => item.method === method && item.path.startsWith(`${CONDITIONS}/:conditionId/documents`));
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.status).toBe(403);
+    for (const call of [conditions.link, conditions.unlink, conditions.findLink, conditions.hasDocument, conditions.find, claims.find]) expect(call).not.toHaveBeenCalled();
   });
 
   it("give the list of possible owners only to a role that may change conditions", async () => {

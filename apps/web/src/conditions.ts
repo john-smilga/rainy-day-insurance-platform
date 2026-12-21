@@ -50,6 +50,12 @@ export function movesFor(condition: Pick<Condition, "status">, allows: (permissi
 export const isOverdue = (condition: Pick<Condition, "dueOn" | "status">, today: string) =>
   condition.dueOn !== null && condition.dueOn < today && (condition.status === "open" || condition.status === "received");
 
+/**
+ * A document linked to a condition as evidence, by the link that holds it, with the moment the document was uploaded
+ * and its size, which tell apart files of the same name.
+ */
+export type LinkedDocument = { linkId: number; documentId: string; fileName: string; linkedBy: string | null; linkedOn: string; uploadedAt: string; sizeBytes: number };
+
 /** A condition of a claim, as the API gives it. Its status is any text, so one of a newer API still shows. */
 export type Condition = {
   id: number;
@@ -67,6 +73,8 @@ export type Condition = {
   version: number;
   /** The library entry it started from. Missing from an older API. */
   templateId?: number | null;
+  /** The documents linked to it now, oldest first. Missing from an older API. */
+  documents?: LinkedDocument[];
 };
 
 /** A person of the organisation who may own a condition. The API names their role, which this app only shows. */
@@ -79,11 +87,23 @@ function fieldsOf(value: unknown): Map<string, unknown> | undefined {
 const isPositiveId = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value > 0;
 const isTextOrNull = (value: unknown) => value === null || typeof value === "string";
 
+export function isLinkedDocument(value: unknown): value is LinkedDocument {
+  const fields = fieldsOf(value);
+  return (
+    fields !== undefined &&
+    isPositiveId(fields.get("linkId")) &&
+    ["documentId", "fileName", "linkedOn", "uploadedAt"].every((name) => typeof fields.get(name) === "string") &&
+    Number.isInteger(fields.get("sizeBytes")) &&
+    isTextOrNull(fields.get("linkedBy"))
+  );
+}
+
 export function isCondition(value: unknown): value is Condition {
   const fields = fieldsOf(value);
   if (fields === undefined) return false;
   const ownerId = fields.get("ownerId");
   const templateId = fields.get("templateId");
+  const documents = fields.get("documents");
   return (
     isPositiveId(fields.get("id")) &&
     isPositiveId(fields.get("claimId")) &&
@@ -92,7 +112,8 @@ export function isCondition(value: unknown): value is Condition {
     ["statusNote", "owner", "dueOn", "createdBy"].every((name) => isTextOrNull(fields.get(name))) &&
     typeof fields.get("blocking") === "boolean" &&
     (ownerId === null || isPositiveId(ownerId)) &&
-    (templateId === undefined || templateId === null || isPositiveId(templateId))
+    (templateId === undefined || templateId === null || isPositiveId(templateId)) &&
+    (documents === undefined || (Array.isArray(documents) && documents.every(isLinkedDocument)))
   );
 }
 
@@ -195,7 +216,8 @@ export function changeOf(condition: Pick<Condition, "ownerId" | "dueOn">, ownerI
  * What a change of a condition came to. "condition-changed" is someone who changed it first, and "claim-decided"
  * someone who decided the claim: the claim is loaded again. "template-turned-off" is an add whose library entry was
  * turned off meanwhile, and "library-refused" an add with an entry that an API without the library refused. "not-available" is any 404: the claim was just loaded, so a
- * 404 is an API without conditions. "unconfirmed" is an answer that never came, or one that is no clear refusal, such as
+ * 404 is an API without conditions. "evidence-not-available" is a 404 at a link or a removal of a document: an API
+ * without the evidence, or a link that is not there, so only the evidence's controls go. "unconfirmed" is an answer that never came, or one that is no clear refusal, such as
  * a server error: the change may have been made.
  */
 export type ConditionResult =
@@ -207,6 +229,7 @@ export type ConditionResult =
   | { kind: "refused"; message: string; field?: string }
   | { kind: "signed-out" }
   | { kind: "not-available" }
+  | { kind: "evidence-not-available" }
   | { kind: "unconfirmed" };
 
 export const CONDITION_CHANGED = "Someone changed this condition first. It now shows as it is.";
@@ -214,19 +237,25 @@ export const CLAIM_DECIDED_FIRST = "Someone decided this claim first.";
 export const CONDITIONS_NOT_AVAILABLE = "Conditions are not available right now.";
 export const CONDITIONS_UNCONFIRMED = "We could not confirm the change. Reload the page to see whether it was made.";
 export const TEMPLATE_TURNED_OFF = "This library entry was turned off. Pick another, or add the condition without it.";
+export const EVIDENCE_NOT_AVAILABLE = "Linking documents is not available right now. The conditions show as they are.";
 export const LIBRARY_REFUSED = "The library is not available right now. You can add this condition without its library link.";
 
-/** Sends a write. Only an answer that `confirms` counts as made. `refusal` may name a refusal of its own. */
+/**
+ * Sends a write, with no body for a removal. Only an answer that `confirms` counts as made. `refusal` may name a refusal
+ * of its own, and `notFound` what a 404 says.
+ */
 async function write(
   address: string,
-  method: "POST" | "PATCH",
-  body: object,
+  method: "POST" | "PATCH" | "DELETE",
+  body: object | undefined,
   confirms: (condition: Condition) => boolean,
   refusal: (status: number, error: ReturnType<typeof readApiError>) => ConditionResult | undefined = () => undefined,
+  notFound: ConditionResult = { kind: "not-available" },
 ): Promise<ConditionResult> {
   let response: Response;
   try {
-    response = await api(address, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const sent = body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    response = await api(address, { method, ...sent, signal: AbortSignal.timeout(TIMEOUT_MS) });
   } catch {
     // A time limit or a dropped connection: the API may have made the change all the same.
     return { kind: "unconfirmed" };
@@ -234,7 +263,7 @@ async function write(
   if (response.status === 401) return { kind: "signed-out" };
   const answer = await bodyOf(response);
   if (response.ok) return isCondition(answer) && confirms(answer) ? { kind: "changed", condition: answer } : { kind: "unconfirmed" };
-  if (response.status === 404) return { kind: "not-available" };
+  if (response.status === 404) return notFound;
   const error = readApiError(answer);
   if (response.status === 409) return error?.code === "already_decided" ? { kind: "claim-decided" } : { kind: "condition-changed" };
   // Only these are clear refusals. Any other answer says nothing about whether the change was made.
@@ -273,6 +302,36 @@ export function moveCondition(organisationId: number, condition: Pick<Condition,
   return write(`${conditionsAddress(organisationId, claimId)}/${id}/status`, "POST", body, (answer) => answer.claimId === claimId && answer.id === id && answer.version > version && answer.status === to);
 }
 
+/**
+ * Links a document of the claim to a condition. Only that condition, holding the document, confirms it. A 404 says the
+ * evidence is not available, never that the conditions went.
+ */
+export function linkDocument(organisationId: number, claimId: number, conditionId: number, documentId: string): Promise<ConditionResult> {
+  return write(
+    `${conditionsAddress(organisationId, claimId)}/${conditionId}/documents`,
+    "POST",
+    { documentId },
+    (answer) => answer.claimId === claimId && answer.id === conditionId && (answer.documents ?? []).some((linked) => linked.documentId === documentId),
+    undefined,
+    { kind: "evidence-not-available" },
+  );
+}
+
+/**
+ * Removes one link of a document from a condition, by the link's id. Only that condition, without that link, confirms
+ * it. A 404 says the evidence is not available, as for a link.
+ */
+export function unlinkDocument(organisationId: number, claimId: number, conditionId: number, linkId: number): Promise<ConditionResult> {
+  return write(
+    `${conditionsAddress(organisationId, claimId)}/${conditionId}/documents/${linkId}`,
+    "DELETE",
+    undefined,
+    (answer) => answer.claimId === claimId && answer.id === conditionId && answer.documents !== undefined && !answer.documents.some((linked) => linked.linkId === linkId),
+    undefined,
+    { kind: "evidence-not-available" },
+  );
+}
+
 /** The message after a change of a condition, if any. */
 export function conditionMessage(result: ConditionResult | undefined): string | undefined {
   if (result === undefined || result.kind === "changed") return undefined;
@@ -282,6 +341,7 @@ export function conditionMessage(result: ConditionResult | undefined): string | 
   if (result.kind === "library-refused") return LIBRARY_REFUSED;
   if (result.kind === "refused") return result.message;
   if (result.kind === "not-available") return CONDITIONS_NOT_AVAILABLE;
+  if (result.kind === "evidence-not-available") return EVIDENCE_NOT_AVAILABLE;
   if (result.kind === "signed-out") return "Sign in again to change conditions.";
   return CONDITIONS_UNCONFIRMED;
 }

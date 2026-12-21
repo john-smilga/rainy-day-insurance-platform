@@ -1,7 +1,8 @@
 import { inspect } from "node:util";
 import request from "supertest";
+import express from "express";
 import { describe, expect, it, vi } from "vitest";
-import { createApp } from "./app.js";
+import { createApp, jsonOrNoBody, noBody } from "./app.js";
 
 const empty = { companies: [], latestClaims: [] };
 const loadOverview = async () => empty;
@@ -84,5 +85,27 @@ describe("api", () => {
     byExpress.mockRestore();
     expect(output).not.toContain("made-up-text");
     expect(res.status).toBe(404);
+  });
+});
+
+describe("noBody", () => {
+  const app = express();
+  app.delete("/made-up", jsonOrNoBody, noBody, (_req, res) => {
+    res.json({ removed: true });
+  });
+
+  it("lets a request without a body through", async () => {
+    const res = await request(app).delete("/made-up");
+    expect([res.status, res.body]).toEqual([200, { removed: true }]);
+  });
+
+  it.each([[{ linkId: 6 }], [{}], [[]]])("refuses the JSON body %j with 400", async (body) => {
+    const res = await request(app).delete("/made-up").send(body);
+    expect([res.status, res.body]).toEqual([400, { error: { code: "bad_request", message: "This request takes no body." } }]);
+  });
+
+  it("leaves a body of another type to jsonOrNoBody, which answers 415", async () => {
+    const res = await request(app).delete("/made-up").type("form").send("linkId=6");
+    expect(res.status).toBe(415);
   });
 });

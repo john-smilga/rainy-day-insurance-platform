@@ -24,7 +24,10 @@ const ROW = {
   createdOn: "2026-12-20",
   version: 1,
   templateId: null,
+  documents: [{ linkId: 5, documentId: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-report.pdf", linkedBy: "Avery Example", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 }],
 };
+
+const DOCUMENT_ID = "6f1c2e3d-4a5b-4c6d-8e7f-8091a2b3c4d5";
 
 type Asked = { sql: string; values: unknown[] | undefined; inside: boolean };
 
@@ -77,6 +80,50 @@ describe("the reads", () => {
     expect(sql).toContain("creators.tenant_id = claim_conditions.tenant_id AND creators.id = claim_conditions.created_by");
     expect(sql).toContain('claim_conditions.template_id AS "templateId"');
     expect(asked[0]?.inside).toBe(false);
+  });
+
+  it("list only the live links of each condition, inside its organisation and claim, oldest first, with names", async () => {
+    const { store, asked } = storeOf(() => [ROW]);
+    await store.list(1, 4);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("FROM condition_documents AS links");
+    expect(sql).toContain(
+      "WHERE links.tenant_id = claim_conditions.tenant_id AND links.claim_id = claim_conditions.claim_id AND links.condition_id = claim_conditions.id\n        AND links.unlinked_at IS NULL".replaceAll("\\n", "\n"),
+    );
+    expect(sql).toContain("linked.tenant_id = links.tenant_id AND linked.claim_id = links.claim_id AND linked.id = links.document_id");
+    expect(sql).toContain("linkers.tenant_id = links.tenant_id AND linkers.id = links.linked_by");
+    expect(sql).toContain("ORDER BY links.linked_at, links.id");
+    expect(sql).not.toContain("email");
+  });
+
+  it("give each link the upload moment and size of its document, so files of one name are told apart", async () => {
+    const { store, asked } = storeOf(() => [ROW]);
+    const [condition] = await store.list(1, 4);
+    expect(asked[0]?.sql).toContain(`'uploadedAt', to_char(linked.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'sizeBytes', linked.size_bytes`);
+    expect(condition?.documents[0]).toMatchObject({ uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 });
+    const without = storeOf(() => [{ ...ROW, documents: [{ ...ROW.documents[0], sizeBytes: undefined }] }]);
+    await expect(without.store.list(1, 4)).rejects.toThrow();
+  });
+
+  it("refuse a row whose links are not of the expected shape", async () => {
+    const { store } = storeOf(() => [{ ...ROW, documents: [{ linkId: "5" }] }]);
+    await expect(store.list(1, 4)).rejects.toThrow();
+  });
+
+  it("find a link only on that condition, claim and organisation, with whether it was removed", async () => {
+    const { store, asked } = storeOf(() => [{ removed: true }]);
+    expect(await store.findLink(1, 4, 9, 5)).toEqual({ removed: true });
+    expect(asked[0]?.values).toEqual([1, 4, 9, 5]);
+    expect(asked[0]?.sql).toContain("WHERE tenant_id = $1 AND claim_id = $2 AND condition_id = $3 AND id = $4");
+    const none = storeOf(() => []);
+    expect(await none.store.findLink(1, 4, 9, 5)).toBeUndefined();
+  });
+
+  it("say whether the claim of the organisation has a document", async () => {
+    const { store, asked } = storeOf(() => [{ found: false }]);
+    expect(await store.hasDocument(1, 4, DOCUMENT_ID)).toBe(false);
+    expect(asked[0]?.values).toEqual([1, 4, DOCUMENT_ID]);
+    expect(asked[0]?.sql).toContain("FROM documents WHERE tenant_id = $1 AND claim_id = $2 AND id = $3::uuid");
   });
 
   it("find one condition only on that claim of that organisation", async () => {
@@ -154,6 +201,59 @@ describe("the writes", () => {
     expect(decided.ends).toEqual(["rollback"]);
     const other = storeOf(() => refusal("claim_conditions_move"));
     await expect(other.store.add(1, 4, condition, "avery@example.com", ROLES_THAT_MANAGE, ROLES_THAT_MANAGE, AVERY)).rejects.toThrow("refused");
+  });
+
+  it("link a document of the same claim and organisation, by a person of it, within the most links, then read the answer", async () => {
+    const { store, asked, ends } = storeOf((_sql, call) => (call === 1 ? [{ id: 12 }] : [ROW]));
+    // The answer is the condition, read by its own id, never by the link's.
+    expect(await store.link(1, 4, 9, DOCUMENT_ID, " Avery@Example.com ", ROLES_THAT_MANAGE, AVERY)).toEqual(ROW);
+    expect(asked.map((item) => item.inside)).toEqual([true, true]);
+    expect(asked[0]?.values).toEqual([1, 4, 9, DOCUMENT_ID, "avery@example.com", ROLES_THAT_MANAGE]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("INSERT INTO condition_documents (tenant_id, claim_id, condition_id, document_id, linked_by)");
+    expect(sql).not.toMatch(/INSERT INTO condition_documents \([^)]*(linked_at|unlinked)/);
+    expect(sql).toContain("JOIN claims ON claims.tenant_id = claim_conditions.tenant_id AND claims.id = claim_conditions.claim_id");
+    expect(sql).toContain("JOIN documents ON documents.tenant_id = $1 AND documents.claim_id = $2 AND documents.id = $4::uuid");
+    expect(sql).toContain("linkers.tenant_id = $1 AND linkers.email = $5 AND linkers.role = ANY($6::text[])");
+    expect(sql).toContain("claim_conditions.tenant_id = $1 AND claim_conditions.claim_id = $2 AND claim_conditions.id = $3");
+    expect(sql).toContain("claim_conditions.status IN ('open', 'received') AND claims.status IN ('open', 'in review')");
+    expect(sql).toContain("live.tenant_id = $1 AND live.condition_id = $3 AND live.unlinked_at IS NULL) < 20");
+    expect(sql).toContain("ON CONFLICT (tenant_id, condition_id, document_id) WHERE unlinked_at IS NULL DO NOTHING");
+    expect(sql).not.toContain("audit_log");
+    expect(asked[1]?.values).toEqual([1, 4, 9]);
+    expect(ends).toEqual(["commit"]);
+  });
+
+  it("give nothing for a pair linked already, as the statement adds no row", async () => {
+    const { store, asked } = storeOf(() => []);
+    expect(await store.link(1, 4, 9, DOCUMENT_ID, "avery@example.com", ROLES_THAT_MANAGE, AVERY)).toBeUndefined();
+    expect(asked).toHaveLength(1);
+  });
+
+  it("remove the link of that id only, inside the address, live, on an open or received condition of an undecided claim", async () => {
+    const { store, asked } = storeOf((_sql, call) => (call === 1 ? [{ id: 5 }] : [{ ...ROW, documents: [] }]));
+    expect(await store.unlink(1, 4, 9, 5, "Avery@example.com", ROLES_THAT_MANAGE, AVERY)).toEqual({ ...ROW, documents: [] });
+    expect(asked[0]?.values).toEqual([1, 4, 9, 5, "avery@example.com", ROLES_THAT_MANAGE]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toMatch(/UPDATE condition_documents\s+SET unlinked_by = unlinkers\.id\s+FROM/);
+    expect(sql).toContain("condition_documents.id = $4 AND condition_documents.tenant_id = $1 AND condition_documents.claim_id = $2");
+    expect(sql).toContain("condition_documents.condition_id = $3 AND condition_documents.unlinked_at IS NULL");
+    expect(sql).toContain("claim_conditions.status IN ('open', 'received')");
+    expect(sql).toContain("claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
+    expect(sql).toContain("unlinkers.tenant_id = $1 AND unlinkers.email = $5 AND unlinkers.role = ANY($6::text[])");
+    expect(sql).not.toContain("DELETE");
+    expect(asked[1]?.values).toEqual([1, 4, 9]);
+  });
+
+  it("give nothing when a guard of the links refuses after a wait, and let every other error through", async () => {
+    for (const constraint of ["condition_documents_claim_undecided", "condition_documents_condition_open", "condition_documents_limit"]) {
+      const refused = storeOf(() => refusal(constraint));
+      expect(await refused.store.link(1, 4, 9, DOCUMENT_ID, "avery@example.com", ROLES_THAT_MANAGE, AVERY)).toBeUndefined();
+      expect(await refused.store.unlink(1, 4, 9, 5, "avery@example.com", ROLES_THAT_MANAGE, AVERY)).toBeUndefined();
+      expect(refused.ends).toEqual(["rollback", "rollback"]);
+    }
+    const other = storeOf(() => refusal("condition_documents_fixed"));
+    await expect(other.store.unlink(1, 4, 9, 5, "avery@example.com", ROLES_THAT_MANAGE, AVERY)).rejects.toThrow("refused");
   });
 
   it("undo the write when the read of its answer fails", async () => {

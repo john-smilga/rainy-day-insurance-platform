@@ -937,6 +937,7 @@ export function SectionStack({
         canClear={canClear}
         canWaive={canWaive}
         reloading={reloading}
+        uploads={uploads}
         onConditionChanged={(answered) => onConditionChanged?.(answered)}
       />
       <DecisionSection {...decision} />

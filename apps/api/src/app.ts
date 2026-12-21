@@ -7,7 +7,7 @@ import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling
 import { answerTemplateAdding, answerTemplateChange, answerTemplateList } from "./condition-library.js";
 import type { TemplateStore } from "./condition-library-store.js";
 import type { ConditionStore } from "./condition-store.js";
-import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove } from "./conditions.js";
+import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove, answerLinking, answerUnlinking } from "./conditions.js";
 import { type CheckDatabase, errorCode, logError } from "./database.js";
 import {
   answerDocumentList,
@@ -59,6 +59,16 @@ export const jsonOrNoBody: RequestHandler = (req, res, next) => {
   const length = Number(req.headers["content-length"] ?? 0);
   const hasBody = req.headers["transfer-encoding"] !== undefined || length > 0;
   if (hasBody && !req.is("application/json")) return sendError(res, "unsupported_body");
+  next();
+};
+
+/**
+ * Refuses any body, after `jsonOrNoBody` let only JSON through, so a request that takes none, such as a removal, never
+ * goes ahead on a request that meant something else.
+ */
+export const noBody: RequestHandler = (req, res, next) => {
+  const length = Number(req.headers["content-length"] ?? 0);
+  if (req.headers["transfer-encoding"] !== undefined || length > 0) return sendError(res, "bad_request", { message: "This request takes no body." });
   next();
 };
 
@@ -376,7 +386,8 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
     );
   }
 
-  // A condition changes only through these, and its status only through an action of its own.
+  // A condition changes only through these, and its status only through an action of its own. A link of a document
+  // changes only through the last two; a link moves an open condition to received in the database.
   if (auth && organisations && claims && conditions) {
     const parts = { find: organisations.find, claims, conditions, templates };
     const conditionsPath = "/api/v1/organisations/:organisationId/claims/:claimId/conditions";
@@ -407,6 +418,24 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       express.json({ limit: "8kb" }),
       auth.withPerson((req, res, user) =>
         sendAnswer(res, () => answerConditionMove(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.body, parts)),
+      ),
+    );
+    app.post(
+      `${conditionsPath}/:conditionId/documents`,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "2kb" }),
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerLinking(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.body, parts)),
+      ),
+    );
+    app.delete(
+      `${conditionsPath}/:conditionId/documents/:linkId`,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      noBody,
+      auth.withPerson((req, res, user) =>
+        sendAnswer(res, () => answerUnlinking(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.params.linkId, parts)),
       ),
     );
   }

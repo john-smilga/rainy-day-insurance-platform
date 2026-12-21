@@ -108,6 +108,12 @@ const conditionNamed = (after: Record<string, unknown> | null, before: Record<st
   return title === undefined ? "a condition" : `the condition "${title}"`;
 };
 
+/** The document an entry is about, by its file name in quotes, or "a document". */
+const documentNamed = (after: Record<string, unknown> | null) => {
+  const fileName = textOf(after, "fileName");
+  return fileName === undefined ? "a document" : `the document "${fileName}"`;
+};
+
 /** An owner of a condition in words: a name, or "Unassigned" for nobody. */
 const conditionOwner = (owner: number | null | undefined, name: (id: number) => string) => (owner === null ? "Unassigned" : owner === undefined ? undefined : name(owner));
 
@@ -225,6 +231,10 @@ export function describeEntry(entry: HistoryEntry, name: (id: number) => string)
       const detail = conditionChanges(before, after, name);
       return detail === "" ? { text } : { text, detail };
     }
+    case "condition.document_linked":
+      return { text: `${actor} linked ${documentNamed(after)} to ${conditionNamed(after)}.` };
+    case "condition.document_unlinked":
+      return { text: `${actor} removed ${documentNamed(after)} from ${conditionNamed(after)}.` };
     default:
       return { text: `${actor} changed the claim.` };
   }

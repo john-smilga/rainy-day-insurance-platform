@@ -8,12 +8,15 @@ import {
   answerConditionChange,
   answerConditionList,
   answerConditionMove,
+  answerLinking,
+  answerUnlinking,
   type Condition,
   CONDITION_MOVES,
   CONDITION_STATUSES,
   moveFor,
   readConditionChange,
   readConditionMove,
+  readLink,
   readNewCondition,
 } from "./conditions.js";
 import { type FindOrganisation, LARGEST_ID, type Membership } from "./organisations.js";
@@ -80,7 +83,11 @@ const CONDITION: Condition = {
   createdOn: "2026-12-20",
   version: 1,
   templateId: null,
+  documents: [],
 };
+
+const DOCUMENT_ID = "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+const LINKED = { linkId: 5, documentId: DOCUMENT_ID, fileName: "made-up-report.pdf", linkedBy: "Avery Example", linkedOn: "2026-12-21", uploadedAt: "2026-12-20T10:00:00.000Z", sizeBytes: 2048 };
 
 const OWNERS = [
   { id: 1, name: "Jordan Example", role: "manager" as const },
@@ -88,7 +95,15 @@ const OWNERS = [
   { id: 4, name: "Morgan Example", role: "adjuster" as const },
 ];
 
-type Setup = { written?: Condition; claim?: Claim | undefined; stored?: Condition | undefined; count?: number; template?: ConditionTemplate | undefined };
+type Setup = {
+  written?: Condition;
+  claim?: Claim | undefined;
+  stored?: Condition | undefined;
+  count?: number;
+  template?: ConditionTemplate | undefined;
+  link?: { removed: boolean } | undefined;
+  hasDocument?: boolean;
+};
 
 const ENTRY: ConditionTemplate = { id: 3, title: "Police report", reason: "Needed for a theft.", blocking: true, dueInDays: 14, active: true, version: 1 };
 
@@ -99,6 +114,8 @@ function partsOf(setup: Setup = {}) {
   const claim = "claim" in setup ? setup.claim : CLAIM;
   const stored = "stored" in setup ? setup.stored : CONDITION;
   const template = "template" in setup ? setup.template : ENTRY;
+  const link = "link" in setup ? setup.link : { removed: false };
+  const { hasDocument = true } = setup;
   const order: string[] = [];
   const noted =
     <T,>(name: string, value: T) =>
@@ -125,6 +142,10 @@ function partsOf(setup: Setup = {}) {
     add: vi.fn(noted("add", written)),
     change: vi.fn(noted("change", written)),
     move: vi.fn(noted("move", written)),
+    link: vi.fn(noted("link", written)),
+    unlink: vi.fn(noted("unlink", written)),
+    findLink: vi.fn(noted("findLink", link)),
+    hasDocument: vi.fn(noted("hasDocument", hasDocument)),
   };
   const templates: TemplateStore = {
     list: vi.fn(noted("templates.list", [])),
@@ -521,5 +542,141 @@ describe("answerConditionMove", () => {
       expect(await answerConditionMove("avery@example.com", "1", "4", "9", received, { ...parts, find: changing })).toMatchObject(error(403, code));
       expect(asked()).toBe(2);
     }
+  });
+});
+
+describe("readLink", () => {
+  it("takes the id of a document, in lowercase", () => {
+    expect(readLink({ documentId: DOCUMENT_ID })).toEqual({ ok: true, documentId: DOCUMENT_ID });
+    expect(readLink({ documentId: DOCUMENT_ID.toUpperCase() })).toEqual({ ok: true, documentId: DOCUMENT_ID });
+  });
+
+  it("refuses an id that is not a uuid, or none, with the field, and a key of another name without one", () => {
+    for (const body of [{ documentId: "made-up" }, { documentId: 5 }, {}, undefined]) {
+      expect(readLink(body)).toMatchObject({ ok: false, answer: error(400, "bad_request", "documentId") });
+    }
+    const extra = readLink({ documentId: DOCUMENT_ID, colour: "made-up" });
+    expect(extra).toMatchObject({ ok: false, answer: error(400, "bad_request") });
+    expect(extra.ok ? undefined : extra.answer.body.error.field).toBeUndefined();
+  });
+});
+
+describe("answerLinking", () => {
+  const body = { documentId: DOCUMENT_ID };
+
+  it("links it with the organisation, the claim, the condition, the document, the roles that manage and the person", async () => {
+    const linked = { ...CONDITION, status: "received", version: 2, documents: [LINKED] };
+    const { parts } = partsOf({ written: linked });
+    expect(await answerLinking("avery@example.com", "1", "4", "9", body, parts)).toEqual({ status: 201, body: linked });
+    expect(parts.conditions.link).toHaveBeenCalledWith(1, 4, 9, DOCUMENT_ID, "avery@example.com", ["handler", "adjuster", "manager"], { kind: "person", personId: 3 });
+  });
+
+  it.each([
+    ["another organisation", "avery@example.com", "2", "4", "9", body, 404, "not_found"],
+    ["an admin", "quinn@example.com", "1", "4", "9", body, 403, "not_permitted"],
+    ["a claim id that is not one", "avery@example.com", "1", "x", "9", body, 404, "not_found"],
+    ["a condition id that is not one", "avery@example.com", "1", "4", "0", body, 404, "not_found"],
+    ["a body that is not a link", "avery@example.com", "1", "4", "9", { documentId: "made-up" }, 400, "bad_request"],
+  ])("answers %s before the store", async (_name, email, organisationId, claimId, conditionId, sent, status, code) => {
+    const { parts, order } = partsOf();
+    expect(await answerLinking(email, organisationId, claimId, conditionId, sent, parts)).toMatchObject(error(status, code));
+    expect(order).toEqual([]);
+  });
+
+  it("says why nothing was linked, in order: no condition, a decided claim, a closed condition, a document not of the claim, the most links", async () => {
+    const full = Array.from({ length: 20 }, (_, index) => ({ ...LINKED, linkId: index + 1, documentId: `0b8f1c2e-3d4a-4b5c-8d6e-${String(index).padStart(12, "0")}` }));
+    const cases: [Setup, number, string, string?][] = [
+      [{ stored: undefined }, 404, "not_found"],
+      [{ claim: undefined }, 404, "not_found"],
+      [{ claim: DECIDED, stored: { ...CONDITION, status: "cleared" }, hasDocument: false }, 409, "already_decided"],
+      [{ stored: { ...CONDITION, status: "cleared" }, hasDocument: false }, 409, "condition_changed"],
+      [{ stored: { ...CONDITION, status: "waived" } }, 409, "condition_changed"],
+      [{ stored: { ...CONDITION, documents: full }, hasDocument: false }, 422, "unknown_document", "documentId"],
+      [{ stored: { ...CONDITION, documents: full } }, 422, "too_many_links"],
+    ];
+    for (const [setup, status, code, field] of cases) {
+      const { parts, order } = partsOf(setup);
+      expect(await answerLinking("avery@example.com", "1", "4", "9", body, parts)).toMatchObject(error(status, code, field));
+      expect(order[0]).toBe("link");
+    }
+  });
+
+  it("sends a document id in capitals to the store in lowercase, and finds it linked already", async () => {
+    const stored = { ...CONDITION, status: "received", documents: [LINKED] };
+    const { parts } = partsOf({ stored });
+    const capitals = { documentId: DOCUMENT_ID.toUpperCase() };
+    expect(await answerLinking("avery@example.com", "1", "4", "9", capitals, parts)).toEqual({ status: 200, body: stored });
+    expect(parts.conditions.link).toHaveBeenCalledWith(1, 4, 9, DOCUMENT_ID, "avery@example.com", ["handler", "adjuster", "manager"], { kind: "person", personId: 3 });
+    expect(parts.conditions.hasDocument).toHaveBeenCalledWith(1, 4, DOCUMENT_ID);
+  });
+
+  it("answers 200 with the condition when the document is linked already, after reading the membership again", async () => {
+    const stored = { ...CONDITION, status: "received", documents: [LINKED] };
+    const { changing, asked } = changingFind("avery@example.com", MEMBERS["avery@example.com"]);
+    const { parts } = partsOf({ stored });
+    expect(await answerLinking("avery@example.com", "1", "4", "9", body, { ...parts, find: changing })).toEqual({ status: 200, body: stored });
+    expect(asked()).toBe(2);
+  });
+
+  it("never answers the condition to a person removed a moment ago, nor to one whose role lost the permission", async () => {
+    for (const stored of [CONDITION, { ...CONDITION, documents: [LINKED] }]) {
+      for (const [later, code] of [
+        [undefined, "no_organisation"],
+        [{ ...UMBRELLA, role: "admin", personId: 3 }, "not_permitted"],
+      ] as const) {
+        const { changing, asked } = changingFind("avery@example.com", later);
+        const { parts } = partsOf({ stored });
+        expect(await answerLinking("avery@example.com", "1", "4", "9", body, { ...parts, find: changing })).toMatchObject(error(403, code));
+        expect(asked()).toBe(2);
+      }
+    }
+  });
+});
+
+describe("answerUnlinking", () => {
+  it("removes the link of that id with the organisation, the claim, the condition, the roles that manage and the person", async () => {
+    const { parts } = partsOf({ written: CONDITION });
+    expect(await answerUnlinking("morgan@example.com", "1", "4", "9", "5", parts)).toEqual({ status: 200, body: CONDITION });
+    expect(parts.conditions.unlink).toHaveBeenCalledWith(1, 4, 9, 5, "morgan@example.com", ["handler", "adjuster", "manager"], { kind: "person", personId: 4 });
+  });
+
+  it.each([
+    ["another organisation", "avery@example.com", "2", "5", 404, "not_found"],
+    ["an admin", "quinn@example.com", "1", "5", 403, "not_permitted"],
+    ["a link id that is not one", "avery@example.com", "1", "made-up", 404, "not_found"],
+    ["a link id of zero", "avery@example.com", "1", "0", 404, "not_found"],
+  ])("answers %s before the store", async (_name, email, organisationId, linkId, status, code) => {
+    const { parts, order } = partsOf();
+    expect(await answerUnlinking(email, organisationId, "4", "9", linkId, parts)).toMatchObject(error(status, code));
+    expect(order).toEqual([]);
+  });
+
+  it("says why nothing was removed, in order: no condition, no such link on it, a decided claim, a closed condition", async () => {
+    const cases: [Setup, number, string][] = [
+      [{ stored: undefined, link: undefined }, 404, "not_found"],
+      [{ link: undefined, claim: DECIDED }, 404, "not_found"],
+      [{ claim: DECIDED, stored: { ...CONDITION, status: "cleared" } }, 409, "already_decided"],
+      [{ stored: { ...CONDITION, status: "cleared" }, link: { removed: true } }, 409, "condition_changed"],
+    ];
+    for (const [setup, status, code] of cases) {
+      const { parts, order } = partsOf(setup);
+      expect(await answerUnlinking("avery@example.com", "1", "4", "9", "5", parts)).toMatchObject(error(status, code));
+      expect(order[0]).toBe("unlink");
+    }
+  });
+
+  it("answers 200 with the condition when the link was removed already, after reading the membership again", async () => {
+    const { changing, asked } = changingFind("avery@example.com", MEMBERS["avery@example.com"]);
+    const { parts } = partsOf({ link: { removed: true } });
+    expect(await answerUnlinking("avery@example.com", "1", "4", "9", "5", { ...parts, find: changing })).toEqual({ status: 200, body: CONDITION });
+    expect(asked()).toBe(2);
+  });
+
+  it("never answers the condition to a person removed a moment ago, and answers 403 when nothing was removed for no other reason", async () => {
+    const { changing } = changingFind("avery@example.com", undefined);
+    const removed = partsOf({ link: { removed: true } });
+    expect(await answerUnlinking("avery@example.com", "1", "4", "9", "5", { ...removed.parts, find: changing })).toMatchObject(error(403, "no_organisation"));
+    const live = partsOf();
+    expect(await answerUnlinking("avery@example.com", "1", "4", "9", "5", live.parts)).toMatchObject(error(403, "no_organisation"));
   });
 });
