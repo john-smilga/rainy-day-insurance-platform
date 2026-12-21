@@ -3,13 +3,14 @@ import { Badge } from "./components/badge";
 import { Button } from "./components/button";
 import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
 import { Description as FieldHint, ErrorMessage, Field, FieldGroup, Fieldset, Label, Legend } from "./components/fieldset";
-import { Heading } from "./components/heading";
+import { Heading, Subheading } from "./components/heading";
 import { Input } from "./components/input";
 import { Select } from "./components/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./components/table";
 import { Text, TextLink } from "./components/text";
 import { Textarea } from "./components/textarea";
 import {
+  ALREADY_DECIDED,
   CLAIM_STATUSES,
   type Claim,
   type ClaimPage,
@@ -17,12 +18,19 @@ import {
   claimsAddress,
   createClaimPager,
   createFilingSender,
+  DECISION_UNCONFIRMED,
+  type DecisionAction,
+  type DecisionResult,
+  DECISIONS_NOT_AVAILABLE,
+  decideClaim,
   type FormErrors,
   fileClaim,
+  isUndecided,
   type ListState,
   type ListView,
   loadClaim,
   loadClaims,
+  NOTE_LIMIT,
   type Outcome,
   statusFromSearch,
   UNCONFIRMED_MESSAGE,
@@ -381,24 +389,39 @@ export function NewClaimPage({ session }: { session: Session | "loading" }) {
 }
 
 /** One claim, or what stands in its place. Without state, so a test can draw it. */
-export function ClaimDetails({ outcome }: { outcome: Outcome<Claim> | "loading" }) {
+export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "loading"; onRetry?: () => void }) {
   if (outcome === "loading") return <Text className="mt-4">Loading…</Text>;
   if (outcome.kind === "signed-out") return <SignInLink what="this claim" />;
   if (outcome.kind === "not-found") return <Text className="mt-4">This claim was not found.</Text>;
   if (outcome.kind === "not-available") return <Text className="mt-4">{NOT_AVAILABLE}</Text>;
-  if (outcome.kind === "failed") return <Text className="mt-4">The claim cannot be loaded right now.</Text>;
+  if (outcome.kind === "failed") {
+    return (
+      <>
+        <Text className="mt-4">The claim cannot be loaded right now.</Text>
+        {onRetry && (
+          <Button outline className="mt-4" onClick={onRetry}>
+            Try again
+          </Button>
+        )}
+      </>
+    );
+  }
   const claim = outcome.value;
   const rows: [string, ReactNode][] = [
     ["Policy", claim.policyNumber],
     ["Product", claim.product],
     ["Holder", claim.holderName],
-    ["What happened", <span className="whitespace-pre-wrap break-words">{claim.description}</span>],
+    ["What happened", <span className="whitespace-pre-wrap wrap-anywhere">{claim.description}</span>],
     ["Status", <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>],
     ["Amount", money(claim.amountCents)],
     ["Reported", claim.reportedOn],
     ["Reported through", claim.channel],
-    ["Decided", claim.decidedOn ?? "Not yet"],
+    // The status says whether it was decided; an old decision may have no day.
+    ["Decided", isUndecided(claim) ? "Not yet" : (claim.decidedOn ?? NOT_RECORDED)],
   ];
+  // An older API names nobody, so the row is left out rather than guessed.
+  if (!isUndecided(claim) && claim.decidedBy !== undefined) rows.push(["Decided by", claim.decidedBy ?? DECIDED_BEFORE_SIGN_IN]);
+  if (claim.decisionNote) rows.push(["Decision note", <span className="whitespace-pre-wrap wrap-anywhere">{claim.decisionNote}</span>]);
   return (
     <DescriptionList className="mt-6">
       {rows.map(([term, details]) => (
@@ -411,25 +434,266 @@ export function ClaimDetails({ outcome }: { outcome: Outcome<Claim> | "loading" 
   );
 }
 
-function ClaimDetail({ organisation, id, pending }: { organisation: Organisation; id: number | undefined; pending: boolean }) {
+export const DECIDED_BEFORE_SIGN_IN = "Decided before sign-in existed";
+export const NOT_RECORDED = "Not recorded";
+
+type DecisionFormProps = {
+  note: string;
+  sending: DecisionAction | undefined;
+  error: string | undefined;
+  onNote: (note: string) => void;
+  onDecide: (action: DecisionAction) => void;
+};
+
+/** The note and the two buttons, without state, so a test can draw it. */
+export function DecisionForm({ note, sending, error, onNote, onDecide }: DecisionFormProps) {
+  return (
+    <div className="mt-6 max-w-xl">
+      <Field disabled={sending !== undefined}>
+        <Label>Note</Label>
+        <FieldHint>Optional. Up to {NOTE_LIMIT.toLocaleString("en-US")} characters.</FieldHint>
+        {/* No maxLength: the browser would cut a long paste without saying so. */}
+        <Textarea name="note" rows={3} value={note} onChange={(event) => onNote(event.target.value)} invalid={error !== undefined} />
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+      </Field>
+      <div className="mt-6 flex gap-4">
+        <Button color="green" disabled={sending !== undefined} onClick={() => onDecide("approve")}>
+          {sending === "approve" ? "Approving…" : "Approve"}
+        </Button>
+        <Button color="red" disabled={sending !== undefined} onClick={() => onDecide("reject")}>
+          {sending === "reject" ? "Rejecting…" : "Reject"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The message after a decision, if any. */
+export function decisionMessage(result: DecisionResult | undefined): string | undefined {
+  if (result === undefined || result.kind === "decided") return undefined;
+  if (result.kind === "already-decided") return ALREADY_DECIDED;
+  if (result.kind === "refused") return result.message;
+  if (result.kind === "not-available") return DECISIONS_NOT_AVAILABLE;
+  if (result.kind === "signed-out") return "Sign in again to decide this claim.";
+  return DECISION_UNCONFIRMED;
+}
+
+/**
+ * The form shows on an undecided claim from an API that has decisions, which its claims show by carrying `decidedBy`,
+ * null included. It goes when an answer says decisions cannot be made here, as after a rollback to an older API, or
+ * that someone decided first: then no buttons show while their decision loads.
+ */
+export const offersDecision = (claim: Pick<Claim, "status" | "decidedBy">, result: DecisionResult | undefined) =>
+  claim.decidedBy !== undefined &&
+  isUndecided(claim) &&
+  result?.kind !== "not-available" && result?.kind !== "signed-out" && result?.kind !== "already-decided";
+
+/** The decision on a claim: the form while it is undecided, and what came of a decision. Without effects. */
+export function DecisionArea({ claim, result, ...form }: { claim: Claim; result: DecisionResult | undefined } & DecisionFormProps) {
+  // Once the claim is decided, an older failure says nothing more; only who came first still matters.
+  const message = isUndecided(claim) || result?.kind === "already-decided" ? decisionMessage(result) : undefined;
+  if (!offersDecision(claim, result) && message === undefined) return null;
+  return (
+    <section className="mt-10">
+      <Subheading>Decision</Subheading>
+      {offersDecision(claim, result) && <DecisionForm {...form} />}
+      {message && (
+        <Text role="alert" className="mt-4">
+          {message}
+        </Text>
+      )}
+    </section>
+  );
+}
+
+/**
+ * What is left of a decision's result once the claim was loaded again. On a claim that is still undecided, a passing
+ * failure, such as a session that ended or an answer that never came, no longer holds, so the buttons come back; the
+ * draft note is kept by the section. On a decided claim the result stays, such as the notice that someone came first.
+ */
+export function resultAfterLoad(
+  result: DecisionResult | undefined,
+  claim: Pick<Claim, "status">,
+  loadedAt: number,
+  attemptAt: number,
+): DecisionResult | undefined {
+  // A load that started before the attempt says nothing about it, so its warning stays.
+  return isUndecided(claim) && loadedAt >= attemptAt ? undefined : result;
+}
+
+/** The error that keeps a note from being sent, if any. Counted without the spaces around it, as the API does. */
+/** While the note is marked too long, each edit checks it again, so a corrected note is shown as fine before deciding. */
+export const noteErrorAfterEdit = (shown: string | undefined, note: string): string | undefined =>
+  shown === undefined ? undefined : checkNote(note);
+
+export function checkNote(note: string): string | undefined {
+  // Code points, as PostgreSQL's char_length counts them, so an emoji is one character.
+  const { length } = [...note.trim()];
+  if (length <= NOTE_LIMIT) return undefined;
+  return `Keep the note to ${NOTE_LIMIT.toLocaleString("en-US")} characters; this has ${length.toLocaleString("en-US")}.`;
+}
+
+/**
+ * Approves or rejects one claim. A decision shows the claim the API gave back; a claim someone else decided first is
+ * loaded again, so the page shows their decision.
+ */
+type DecisionSectionProps = {
+  organisationId: number;
+  claim: Claim;
+  /** The load generation at which the claim shown started loading. */
+  loadedAt: number;
+  /**
+   * Called when an attempt starts and again when its answer comes. Each call makes every load on its way stale and
+   * gives the new generation, so only a load started after the answer can clear what the answer said.
+   */
+  onAttempt: () => number;
+  onDecided: (claim: Claim) => void;
+  onReload: () => void;
+};
+
+function DecisionSection({ organisationId, claim, loadedAt, onAttempt, onDecided, onReload }: DecisionSectionProps) {
+  const [note, setNote] = useState("");
+  const [sending, setSending] = useState<DecisionAction>();
+  const [error, setError] = useState<string>();
+  const [result, setResult] = useState<DecisionResult>();
+  const [attemptAt, setAttemptAt] = useState(0);
+  const [loaded, setLoaded] = useState(claim);
+  // Each fresh load of the claim is a new object. Followed during the render, so the buttons come back at once.
+  if (loaded !== claim) {
+    setLoaded(claim);
+    setResult(resultAfterLoad(result, claim, loadedAt, attemptAt));
+  }
+
+  const onDecide = (action: DecisionAction) => {
+    const problem = checkNote(note);
+    setError(problem);
+    if (problem !== undefined) return;
+    setSending(action);
+    setResult(undefined);
+    setAttemptAt(onAttempt());
+    void decideClaim(organisationId, claim.id, action, note).then((answer) => {
+      setAttemptAt(onAttempt());
+      setSending(undefined);
+      setResult(answer);
+      if (answer.kind === "decided") onDecided(answer.claim);
+      if (answer.kind === "already-decided") onReload();
+    });
+  };
+
+  return <DecisionArea claim={claim} result={result} note={note} sending={sending} error={error} onNote={(next) => {
+        setNote(next);
+        setError((shown) => noteErrorAfterEdit(shown, next));
+      }}
+      onDecide={onDecide}
+    />;
+}
+
+type SectionsProps = DecisionSectionProps & { pending: boolean };
+
+/** The decision and the documents of one claim. The page keys this once per claim, so neither section has a key of its own. */
+export function ClaimSections({ pending, ...decision }: SectionsProps) {
+  const { organisationId, claim } = decision;
+  return (
+    <>
+      <DecisionSection {...decision} />
+      <DocumentsSection organisationId={organisationId} claimId={claim.id} pending={pending} />
+    </>
+  );
+}
+
+/** The claim shown, with the organisation and claim it belongs to. */
+export type ShownClaim = { key: string; outcome: Outcome<Claim>; /** The load generation it started at. */ startedAt?: number };
+
+/**
+ * What a load of the claim shows. With `keepOnFailure`, as when the page is seen again, a load that fails while the
+ * same claim is shown keeps it, so a draft note is not lost. After someone decided first it is false: the open claim
+ * shown is known to be out of date. Any other answer, a decision made elsewhere included, replaces it.
+ */
+export function afterLoad(shown: ShownClaim | undefined, key: string, loaded: Outcome<Claim>, keepOnFailure: boolean, startedAt?: number): ShownClaim {
+  if (keepOnFailure && loaded.kind === "failed" && shown?.key === key && shown.outcome.kind === "loaded") return shown;
+  return { key, outcome: loaded, startedAt };
+}
+
+/**
+ * The loads of one claim page. A decision attempt, and a decision the API confirmed, make every load still on its way
+ * stale, since it may have been read before the decision. A load asked for after someone decided first must not keep
+ * the old claim.
+ */
+export function createClaimLoads() {
+  let generation = 0;
+  let afterConflict = false;
+  return {
+    begin() {
+      const started = generation;
+      return { started, isCurrent: () => started === generation, keepOnFailure: !afterConflict };
+    },
+    /** A load that was not cancelled came back, whatever it brought. */
+    settled(): void {
+      afterConflict = false;
+    },
+    /** An attempt to decide starts, or its answer came: the new generation. */
+    attempt(): number {
+      generation += 1;
+      return generation;
+    },
+    /** The API confirmed a decision: the generation of the claim it gave back. */
+    decided(): number {
+      generation += 1;
+      return generation;
+    },
+    conflict(): void {
+      afterConflict = true;
+    },
+  };
+}
+
+/** The key of a claim's sections: the same for every load of one claim, so its draft note stays across them. */
+export const sectionsKey = (organisationId: number, claimId: number) => `${organisationId} ${claimId}`;
+
+/** `confirmedBy` changes each time the session confirms the same person again; the claim is then loaded again. */
+function ClaimDetail({ organisation, id, pending, confirmedBy }: { organisation: Organisation; id: number | undefined; pending: boolean; confirmedBy: Session }) {
   const key = `${organisation.id} ${id ?? ""}`;
-  const [shown, setShown] = useState<{ key: string; outcome: Outcome<Claim> }>();
+  const [shown, setShown] = useState<ShownClaim>();
+  // Counts the times the claim is asked for again, as after someone else decided it first, or a "Try again".
+  const [reloads, setReloads] = useState(0);
+  const [loads] = useState(createClaimLoads);
   const outcome = id === undefined ? { kind: "not-found" as const } : shown?.key === key ? shown.outcome : "loading";
 
   useEffect(() => {
     if (id === undefined) return;
     const controller = new AbortController();
+    const load = loads.begin();
     void loadClaim(organisation.id, id, controller.signal).then((loaded) => {
-      if (!controller.signal.aborted) setShown({ key, outcome: loaded });
+      if (controller.signal.aborted) return;
+      loads.settled();
+      if (load.isCurrent()) setShown((current) => afterLoad(current, key, loaded, load.keepOnFailure, load.started));
     });
     return () => controller.abort();
-  }, [organisation.id, id, key]);
+  }, [organisation.id, id, key, reloads, confirmedBy, loads]);
+
+  const reload = () => setReloads((count) => count + 1);
 
   return (
     <>
-      <ClaimDetails outcome={outcome} />
+      <ClaimDetails outcome={outcome} onRetry={reload} />
       {outcome !== "loading" && outcome.kind === "loaded" && (
-        <DocumentsSection key={`${organisation.id} ${outcome.value.id}`} organisationId={organisation.id} claimId={outcome.value.id} pending={pending} />
+        // One key for both sections, so another claim starts them afresh.
+        <ClaimSections
+          key={sectionsKey(organisation.id, outcome.value.id)}
+          organisationId={organisation.id}
+          claim={outcome.value}
+          loadedAt={shown?.startedAt ?? 0}
+          pending={pending}
+          onAttempt={() => loads.attempt()}
+          onDecided={(claim) => {
+            const generation = loads.decided();
+            setShown({ key, outcome: { kind: "loaded", value: claim }, startedAt: generation });
+          }}
+          onReload={() => {
+            loads.conflict();
+            reload();
+          }}
+        />
       )}
     </>
   );
@@ -442,7 +706,7 @@ export function ClaimDetailPage({ session, id }: { session: Session | "loading";
       <Text className="mt-2">
         <TextLink href="/claims">Back to the claims</TextLink>
       </Text>
-      <ClaimsGate session={session}>{(organisation, _confirmedBy, pending) => <ClaimDetail organisation={organisation} id={id} pending={pending} />}</ClaimsGate>
+      <ClaimsGate session={session}>{(organisation, confirmedBy, pending) => <ClaimDetail organisation={organisation} id={id} pending={pending} confirmedBy={confirmedBy} />}</ClaimsGate>
     </>
   );
 }

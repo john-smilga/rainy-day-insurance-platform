@@ -34,3 +34,14 @@ test("the size is small unless a number says otherwise", () => {
   expect(readSize({ POLICIES_PER_TENANT: "20000" }).policiesPerTenant).toBe(20_000);
   for (const value of ["", "0", "-1", "1e3", "1000000"]) expect(() => readSize({ POLICIES_PER_TENANT: value })).toThrow("POLICIES_PER_TENANT");
 });
+
+test("seeded claims that are decided name nobody who decided, and carry no note", async () => {
+  const claimInserts: string[] = [];
+  const query: Query = async (sql) => {
+    if (sql.startsWith("INSERT INTO claims")) claimInserts.push(sql);
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 1, policiesPerTenant: 30 });
+  expect(claimInserts.length).toBeGreaterThan(0);
+  for (const sql of claimInserts) expect(sql).not.toMatch(/decided_by|decision_note/);
+});

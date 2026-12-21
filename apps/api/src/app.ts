@@ -1,7 +1,7 @@
 import cookieParser from "cookie-parser";
-import express, { type Express, type Response } from "express";
+import express, { type Express, type RequestHandler, type Response } from "express";
 import { type AuthRoutes, noStore } from "./auth/routes.js";
-import { type Answer, answerClaim, answerClaimList, answerFiling, type ClaimStore } from "./claims.js";
+import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, type ClaimStore } from "./claims.js";
 import { type CheckDatabase, logError } from "./database.js";
 import {
   answerDocumentList,
@@ -34,6 +34,17 @@ interface AppParts {
   /** The documents on the claims. Needed with `auth`, `organisations` and `claims`. Without `files`, nothing opens. */
   documents?: { store: DocumentStore; files: FileStore | undefined; gate: UploadGate } | undefined;
 }
+
+/**
+ * Lets through a JSON body or none at all. Any other body, such as a form, would otherwise be read as no body, so a
+ * decision would be made without the note that was sent.
+ */
+export const jsonOrNoBody: RequestHandler = (req, res, next) => {
+  const length = Number(req.headers["content-length"] ?? 0);
+  const hasBody = req.headers["transfer-encoding"] !== undefined || length > 0;
+  if (hasBody && !req.is("application/json")) return sendError(res, "unsupported_body");
+  next();
+};
 
 /** Sends what an answer function gave, or 503 when the database, or what `logFailure` names, could not be asked. */
 async function sendAnswer(res: Response, produce: () => Promise<Answer<unknown> | ErrorAnswer>, logFailure: (error: unknown) => void = logError): Promise<void> {
@@ -133,6 +144,21 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       express.json({ limit: "16kb" }),
       auth.withPerson((req, res, user) => sendAnswer(res, () => answerFiling(user.email, req.params.organisationId, req.body, parts))),
     );
+    // A decision is an action of its own, never an edit of the status.
+    for (const [action, status] of [
+      ["approve", "approved"],
+      ["reject", "rejected"],
+    ] as const) {
+      app.post(
+        `/api/v1/organisations/:organisationId/claims/:claimId/${action}`,
+        auth.requireCsrf,
+        jsonOrNoBody,
+        express.json({ limit: "16kb" }),
+        auth.withPerson((req, res, user) =>
+          sendAnswer(res, () => answerDecision(user.email, req.params.organisationId, req.params.claimId, status, req.body, parts)),
+        ),
+      );
+    }
   }
 
   if (auth && organisations && claims && documents) {

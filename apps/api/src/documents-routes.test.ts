@@ -23,6 +23,7 @@ const claims: ClaimStore = {
   list: async () => [],
   find: async (tenant, id) => (tenant === 1 && id === 4 ? ({ id: 4 } as Claim) : undefined),
   file: async () => undefined,
+  decide: async () => undefined,
 };
 
 const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");

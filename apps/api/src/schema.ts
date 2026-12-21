@@ -43,6 +43,9 @@ export const claims = pgTable(
     channel: text().notNull().default("web"),
     // Empty while nobody has decided, and for claims from before this column.
     decidedOn: date("decided_on"),
+    // Who approved or rejected it. Empty while nobody has decided, and for claims decided before people could sign in.
+    decidedBy: integer("decided_by").references(() => people.id),
+    decisionNote: text("decision_note"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
@@ -56,6 +59,7 @@ export const claims = pgTable(
     check("claims_channel", sql`${table.channel} IN ('web', 'phone', 'agent')`),
     check("claims_decided_on", sql`${table.decidedOn} >= ${table.reportedOn}`),
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
+    check("claims_decision_note", sql`char_length(${table.decisionNote}) <= 1000`),
   ],
 );
 

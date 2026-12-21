@@ -34,6 +34,7 @@ const claims: ClaimStore = {
   list: async () => [],
   find: async (tenant, id) => (tenant === 1 && id === 4 ? ({ id: 4 } as Claim) : undefined),
   file: async () => undefined,
+  decide: async () => undefined,
 };
 
 function memoryFiles() {

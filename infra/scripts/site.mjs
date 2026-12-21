@@ -170,6 +170,19 @@ export function siteChecks(environmentName, io, { commit, signIn = false } = {})
       const answer = await get(`${site}/api/v1/organisations/1/claims/1/documents`, "The documents of a claim");
       ensure(answer.status === 401 && answer.headers.get("cache-control") === "no-store", "The documents of a claim do not ask for a sign-in.");
     };
+    // Without a cookie or a CSRF header, the CSRF check refuses a decision before anything else is looked at.
+    checks["a decision on a claim needs the CSRF token"] = async () => {
+      const init = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
+      const answer = await get(`${site}/api/v1/organisations/1/claims/1/approve`, "A decision on a claim", init);
+      let code;
+      try {
+        code = JSON.parse(answer.text)?.error?.code;
+      } catch {
+        // Not JSON, which the next check refuses.
+      }
+      const refused = answer.status === 403 && code === "csrf_failed" && answer.headers.get("cache-control") === "no-store";
+      ensure(refused, "A decision on a claim is not refused without the CSRF token.");
+    };
     checks["a wrong password is refused"] = async () => {
       const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(nobody()) };
       const answer = await get(`${site}/api/v1/auth/sign-in`, "The sign-in", init);

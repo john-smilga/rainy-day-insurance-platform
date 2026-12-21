@@ -14,6 +14,9 @@ export interface Claim {
   reportedOn: string;
   channel: string;
   decidedOn: string | null;
+  /** Who decided: null for a claim decided before people could sign in. Missing from an older API. */
+  decidedBy?: string | null;
+  decisionNote?: string | null;
 }
 
 export interface ClaimPage {
@@ -46,16 +49,21 @@ function fieldsOf(value: unknown): Map<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? new Map(Object.entries(value)) : undefined;
 }
 
+const isOptionalText = (value: unknown) => value === undefined || value === null || typeof value === "string";
+
 export function isClaim(value: unknown): value is Claim {
   const fields = fieldsOf(value);
   if (fields === undefined) return false;
   const texts = ["policyNumber", "product", "holderName", "description", "status", "reportedOn", "channel"];
   const decidedOn = fields.get("decidedOn");
+  // An older API has no decision fields, so they may be missing, but never of another type.
+  const optional = ["decidedBy", "decisionNote"].every((name) => isOptionalText(fields.get(name)));
   return (
     Number.isInteger(fields.get("id")) &&
     Number.isInteger(fields.get("amountCents")) &&
     texts.every((name) => typeof fields.get(name) === "string") &&
-    (decidedOn === null || typeof decidedOn === "string")
+    (decidedOn === null || typeof decidedOn === "string") &&
+    optional
   );
 }
 
@@ -277,4 +285,54 @@ export function createFilingSender(file: (claim: NewClaim) => Promise<Filing>, h
       });
     },
   };
+}
+
+/** Whether a claim can still be approved or rejected. */
+export const isUndecided = (claim: Pick<Claim, "status">) => claim.status === "open" || claim.status === "in review";
+
+export type DecisionAction = "approve" | "reject";
+
+export const NOTE_LIMIT = 1_000;
+
+/**
+ * What a decision came to. "already-decided" is someone who decided first. "not-available" is any 404: the claim was
+ * just loaded, so a 404 is an API without decisions, such as an older one. "unconfirmed" is an answer that never came,
+ * or one that is no clear refusal, such as a server error: the decision may have been made.
+ */
+export type DecisionResult =
+  | { kind: "decided"; claim: Claim }
+  | { kind: "already-decided" }
+  | { kind: "refused"; message: string }
+  | { kind: "signed-out" }
+  | { kind: "not-available" }
+  | { kind: "unconfirmed" };
+
+export const ALREADY_DECIDED = "Someone already decided this claim.";
+export const DECISIONS_NOT_AVAILABLE = "Decisions are not available yet.";
+export const DECISION_UNCONFIRMED = "We could not confirm the decision. Reload the page to see whether it was made.";
+
+/** Approves or rejects a claim, with a note when there is one. */
+export async function decideClaim(organisationId: number, claimId: number, action: DecisionAction, note: string): Promise<DecisionResult> {
+  let response: Response;
+  try {
+    response = await api(`${listAddress(organisationId)}/${claimId}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(note.trim() === "" ? {} : { note }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    // A time limit or a dropped connection: the API may have made the decision all the same.
+    return { kind: "unconfirmed" };
+  }
+  if (response.status === 401) return { kind: "signed-out" };
+  const body = await bodyOf(response);
+  // Only the claim that was asked about, with the status that was asked for, confirms the decision.
+  const expected = action === "approve" ? "approved" : "rejected";
+  if (response.ok) return isClaim(body) && body.id === claimId && body.status === expected ? { kind: "decided", claim: body } : { kind: "unconfirmed" };
+  if (response.status === 404) return { kind: "not-available" };
+  if (response.status === 409) return { kind: "already-decided" };
+  // Only these are clear refusals. Any other answer says nothing about whether the decision was made.
+  if (![400, 403, 415].includes(response.status)) return { kind: "unconfirmed" };
+  return { kind: "refused", message: readApiError(body)?.message ?? "The decision was not accepted." };
 }

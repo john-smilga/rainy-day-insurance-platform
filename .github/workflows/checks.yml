@@ -356,6 +356,74 @@ jobs:
           # A new seed removes the rows of the documents first.
           docker exec api node dist/seed.js
           test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM documents')" = 0
+      - name: Approve and reject claims, where of two decisions at once only one wins, then fill the database again
+        run: |
+          # The decision functions of the built API, as the API's own user, against the database the seed filled.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { answerClaim, answerClaimList, answerDecision, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          try {
+            const [jordan, riley] = makePeople(tenants);
+            const own = String(riley.tenantId);
+            const { claims } = makePolicies(tenants[1], size);
+            const undecided = claims.filter((claim) => ["open", "in review"].includes(claim.status));
+            const seededDecision = claims.find((claim) => claim.status === "approved");
+            const [first, ...rest] = undecided;
+            const today = new Date().toISOString().slice(0, 10);
+
+            const note = "Made-up roofer's quote checks out.";
+            const approved = await answerDecision(riley.email, own, String(first.id), "approved", { note }, parts);
+            ensure(approved.status === 200 && approved.body.status === "approved" && approved.body.decidedOn === today, "an open claim is approved today");
+            ensure(approved.body.decidedBy === riley.name && approved.body.decisionNote === note, "the answer names who decided and the note");
+            const { rows } = await query("SELECT tenant_id, decided_by FROM claims WHERE id = $1", [first.id]);
+            ensure(rows[0]?.tenant_id === riley.tenantId && rows[0]?.decided_by === riley.id, "the row names the person who decided");
+            const again = await answerDecision(riley.email, own, String(first.id), "rejected", {}, parts);
+            ensure(again.status === 409 && again.body.error.code === "already_decided", "a decided claim cannot be decided again");
+            const shown = await answerClaim(riley.email, own, String(first.id), parts);
+            ensure(shown.body.status === "approved" && shown.body.decidedBy === riley.name && shown.body.decisionNote === note, "the detail shows the decision");
+            const listed = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
+            ensure(listed.body.data.some((claim) => claim.id === first.id && claim.decidedBy === riley.name), "the list shows the decision");
+
+            const seeded = await answerClaim(riley.email, own, String(seededDecision.id), parts);
+            ensure(seeded.body.decidedOn !== null && seeded.body.decidedBy === null && seeded.body.decisionNote === null, "a seeded decision names nobody");
+            ensure((await answerDecision(riley.email, own, String(seededDecision.id), "rejected", {}, parts)).status === 409, "a seeded decision cannot be changed");
+
+            ensure((await answerDecision(riley.email, own, String(rest[0].id), "approved", { note: "x".repeat(1_001) }, parts)).status === 400, "a note that is too long is 400");
+            for (const organisation of [own, String(jordan.tenantId)]) {
+              ensure((await answerDecision(jordan.email, organisation, String(rest[0].id), "approved", {}, parts)).status === 404, "another organisation cannot decide");
+            }
+
+            // Two people at once on each of several claims, each on its own connection: exactly one wins every time.
+            for (const claim of rest.slice(0, 6)) {
+              const answers = await Promise.all(["approved", "rejected"].map((status) => answerDecision(riley.email, own, String(claim.id), status, {}, parts)));
+              const statuses = answers.map((answer) => answer.status).sort();
+              const winner = answers.find((answer) => answer.status === 200);
+              const { rows: stored } = await query("SELECT status FROM claims WHERE id = $1", [claim.id]);
+              ensure(statuses.join() === "200,409" && stored[0]?.status === winner?.body.status, `of two decisions at once on claim ${claim.id}, only one wins`);
+            }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # A new seed removes the decisions with the claims, before the people they name.
+          docker exec api node dist/seed.js
+          test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM claims WHERE decided_by IS NOT NULL')" = 0
       - name: The user of the API cannot change tables
         run: |
           as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }
