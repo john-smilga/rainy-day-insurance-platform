@@ -4,7 +4,10 @@ import { text } from "node:stream/consumers";
 import { DatabaseError } from "pg";
 import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuditActor } from "../audit.js";
 import type { Claim, ClaimStore } from "../claims.js";
+import type { Transaction } from "../database.js";
+import type { Query } from "../fill-database.js";
 import type { FindOrganisation, Membership } from "../organisations.js";
 import { ROLES } from "../roles.js";
 import {
@@ -61,13 +64,13 @@ function memoryFiles() {
 }
 
 function memoryRows(fail?: unknown) {
-  const rows: (ClaimDocument & { tenantId: number; uploaderEmail: string })[] = [];
+  const rows: (ClaimDocument & { tenantId: number; uploaderEmail: string; actor: AuditActor })[] = [];
   const documents: DocumentStore = {
     list: async (tenant, claim) => rows.filter((row) => row.tenantId === tenant && row.claimId === claim).reverse(),
     find: async (tenant, claim, id) => rows.find((row) => row.tenantId === tenant && row.claimId === claim && row.id === id),
-    add: async (document) => {
+    add: async (document, actor) => {
       if (fail !== undefined) throw fail;
-      const row = { ...document, createdAt: "2026-12-01T10:00:00.000Z" };
+      const row = { ...document, actor, createdAt: "2026-12-01T10:00:00.000Z" };
       rows.push(row);
       return row;
     },
@@ -100,7 +103,7 @@ describe("an upload", () => {
     });
     expect([...kept.keys()]).toEqual([`organisations/1/claims/4/documents/${ID}`]);
     expect(kept.get(`organisations/1/claims/4/documents/${ID}`)).toEqual({ bytes: PDF, contentType: "application/pdf" });
-    expect(rows[0]).toMatchObject({ tenantId: 1, claimId: 4, uploaderEmail: "jordan@example.com" });
+    expect(rows[0]).toMatchObject({ tenantId: 1, claimId: 4, uploaderEmail: "jordan@example.com", actor: { kind: "person", personId: 1 } });
   });
 
   it("stores an image as a cleaned WebP", async () => {
@@ -197,6 +200,14 @@ describe("an upload", () => {
 
   it("removes the file again when PostgreSQL refuses the row", async () => {
     const refusal = Object.assign(new DatabaseError("made-up refusal", 0, "error"), { code: "23503" });
+    const { kept, files, parts } = setup(refusal);
+    await expect(upload(parts, { name: "made-up.pdf", bytes: PDF })).rejects.toBe(refusal);
+    expect(files.remove).toHaveBeenCalledOnce();
+    expect(kept.size).toBe(0);
+  });
+
+  it("removes the file again when the history refuses the row, which undoes the row with it", async () => {
+    const refusal = Object.assign(new DatabaseError("audit: the person is not of this organisation", 0, "error"), { code: "P0001" });
     const { kept, files, parts } = setup(refusal);
     await expect(upload(parts, { name: "made-up.pdf", bytes: PDF })).rejects.toBe(refusal);
     expect(files.remove).toHaveBeenCalledOnce();
@@ -324,19 +335,51 @@ describe("the names of files", () => {
 describe("the rows", () => {
   it("are asked for inside the tenant and claim, and the uploader is found inside the tenant", async () => {
     const asked: { sql: string; values: unknown[] | undefined }[] = [];
-    const store = createDocumentStore(async (sql, values) => {
+    const query: Query = async (sql, values) => {
       asked.push({ sql, values });
       return {
         rows: [{ id: ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 10, createdAt: new Date("2026-12-01T10:00:00Z") }],
       };
-    });
+    };
+    const store = createDocumentStore(query, async (work) => work(query));
     expect(await store.list(1, 4)).toEqual([{ id: ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 10, createdAt: "2026-12-01T10:00:00.000Z" }]);
     await store.find(1, 4, ID);
-    await store.add({ id: ID, tenantId: 1, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 10, uploaderEmail: "Jordan@Example.com" });
+    await store.add(
+      { id: ID, tenantId: 1, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 10, uploaderEmail: "Jordan@Example.com" },
+      { kind: "person", personId: 1 },
+    );
     expect(asked[0]?.sql).toMatch(/WHERE tenant_id = \$1 AND claim_id = \$2 ORDER BY created_at DESC/);
     expect(asked[1]?.values).toEqual([1, 4, ID]);
-    expect(asked[2]?.sql).toMatch(/WHERE people\.tenant_id = \$2 AND people\.email = \$7/);
-    expect(asked[2]?.values?.at(-1)).toBe("jordan@example.com");
+    expect(asked[3]?.sql).toMatch(/WHERE people\.tenant_id = \$2 AND people\.email = \$7/);
+    expect(asked[3]?.values?.at(-1)).toBe("jordan@example.com");
+  });
+
+  it("are added in a transaction of their own that names the person and the request first; reads are not", async () => {
+    const said: { where: string; sql: string; values: unknown[] | undefined }[] = [];
+    const ends: string[] = [];
+    const ask = (where: string): Query => async (sql, values) => {
+      said.push({ where, sql, values });
+      return { rows: [] };
+    };
+    const transaction: Transaction = async (work) => {
+      const result = await work(ask("inside"));
+      ends.push("commit");
+      return result;
+    };
+    const store = createDocumentStore(ask("outside"), transaction, () => "made-up-request");
+    await store.list(1, 4);
+    await store.find(1, 4, ID);
+    expect(ends).toEqual([]);
+    await store.add({ id: ID, tenantId: 1, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 10, uploaderEmail: "jordan@example.com" }, {
+      kind: "person",
+      personId: 1,
+    });
+    expect(ends).toEqual(["commit"]);
+    expect(said.map(({ where }) => where)).toEqual(["outside", "outside", "inside", "inside"]);
+    expect(said[2]?.sql).toContain("set_config('rainy_day.actor_type', $1, true)");
+    expect(said[2]?.values).toEqual(["person", "1", "made-up-request"]);
+    expect(said[3]?.sql).toContain("INSERT INTO documents");
+    expect(said.every(({ sql }) => !sql.includes("audit"))).toBe(true);
   });
 });
 

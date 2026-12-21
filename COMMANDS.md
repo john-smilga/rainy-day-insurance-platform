@@ -21,14 +21,14 @@ The API starts without a database too, and then says "unavailable" there. With D
 pnpm db:start
 ```
 
-It is at `127.0.0.1:5433`, database `rainy_day`. The API signs in as `rainy_day_api`, who can only read and write rows, and the migrations as `rainy_day`. Each password is the name of its user. This fills the tables with made-up insurance companies, policies and claims, which the start page shows. It empties them first. The second line makes half a million policies, to try out slow queries:
+It is at `127.0.0.1:5433`, database `rainy_day`. The API signs in as `rainy_day_api`, who can read rows and write only some of them, and the migrations and the seed as `rainy_day`. Each password is the name of its user. This fills the tables with made-up insurance companies, policies and claims, which the start page shows, with their history. It empties them first. The second line makes half a million policies, to try out slow queries:
 
 ```
 pnpm db:seed
 POLICIES_PER_TENANT=100000 pnpm db:seed
 ```
 
-To use another local one, set `DATABASE_URL`, and `MAIN_DATABASE_URL` for the migrations. To start over with an empty database, which deletes the local data:
+To use another local one, set both `DATABASE_URL` and `MAIN_DATABASE_URL`: the migrations and the seed refuse to run when only one of them is set. To start over with an empty database, which deletes the local data:
 
 ```
 docker compose down --volumes
@@ -283,7 +283,7 @@ aws ecs describe-services --region us-east-1 --cluster rainy-day --services rain
 
 ### When GitHub is down
 
-Staging can be released from a computer, with the commit that is checked out:
+Staging can be released from a computer, with the newest `main` checked out. The API refuses any other commit, and points to the workflow:
 
 ```
 pnpm api:release staging

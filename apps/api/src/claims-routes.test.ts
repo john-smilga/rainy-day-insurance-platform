@@ -6,6 +6,7 @@ import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Assignment, Claim, ClaimStore, Owner } from "./claims.js";
+import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
 const UMBRELLA = { id: 1, name: "Umbrella & Sons" };
@@ -201,7 +202,7 @@ describe("the claim routes", () => {
     const { cookie, csrf } = await signIn(app);
     const res = await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(NEW);
     expect([res.status, res.body]).toEqual([201, expect.objectContaining({ ...NEW, id: 501, status: "open", channel: "web", filedBy: "Jordan Made-up" })]);
-    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), "jordan@example.com");
+    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), "jordan@example.com", { kind: "person", personId: 1 });
   });
 
   it.each([
@@ -218,7 +219,7 @@ describe("the claim routes", () => {
       .send({ ...NEW, filedBy: name, filedById: id, email });
     expect([res.status, res.body.filedBy]).toEqual([201, "Jordan Made-up"]);
     expect(claims.file).toHaveBeenCalledTimes(1);
-    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.any(String), "jordan@example.com");
+    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.any(String), "jordan@example.com", { kind: "person", personId: 1 });
   });
 
   it("refuses a filing without the CSRF token, and stores nothing", async () => {
@@ -241,7 +242,7 @@ describe("the claim routes", () => {
     const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(body);
     expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
     expect(res.body).toMatchObject({ id: 4, status, decidedBy: "Jordan Made-up", decisionNote: note, decidedOn: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
-    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status, note }, "jordan@example.com", res.body.decidedOn);
+    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status, note }, "jordan@example.com", res.body.decidedOn, { kind: "person", personId: 1 });
   });
 
   it.each(["approve", "reject"])("refuses to %s without the CSRF token, before the sign-in, and decides nothing", async (action) => {
@@ -457,7 +458,7 @@ describe("the owner routes", () => {
     const res = await request(app).post(`${LIST}/4/take`).set("Cookie", cookie).set("X-CSRF-Token", csrf);
     expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
     expect(res.body).toMatchObject({ id: 4, owner: "Avery Made-up", ownerId: 3, assignedBy: "Avery Made-up" });
-    expect(claims.take).toHaveBeenCalledWith(1, 4, "avery@example.com", ["handler", "adjuster"]);
+    expect(claims.take).toHaveBeenCalledWith(1, 4, "avery@example.com", ["handler", "adjuster"], { kind: "person", personId: 3 });
   });
 
   it("lets a manager assign and unassign a claim", async () => {
@@ -466,7 +467,7 @@ describe("the owner routes", () => {
     const { cookie, csrf } = await signIn(app);
     const res = await request(app).post(`${LIST}/4/assign`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 4, currentOwnerId: null });
     expect([res.status, res.body.owner, res.body.ownerId, res.body.assignedBy]).toEqual([200, "Morgan Made-up", 4, "Jordan Made-up"]);
-    expect(claims.assign).toHaveBeenCalledWith(1, 4, { ownerId: 4, currentOwnerId: null }, "jordan@example.com", ["handler", "adjuster"]);
+    expect(claims.assign).toHaveBeenCalledWith(1, 4, { ownerId: 4, currentOwnerId: null }, "jordan@example.com", ["handler", "adjuster"], { kind: "person", personId: 1 });
   });
 
   it.each([
@@ -573,5 +574,43 @@ describe("the error shape of /api/v1", () => {
     const res = await request(app).get(LIST);
     expect(res.status).toBe(404);
     expectErrorShape(res.body, "not_found");
+  });
+});
+
+describe("the request a write belongs to", () => {
+  /** A store whose filing notes the request it runs in, by description. The first waits until the second has started. */
+  function notingStore() {
+    const claims = oneClaim();
+    const noted = new Map<string, string | undefined>();
+    const file = claims.file;
+    let secondStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
+    let calls = 0;
+    claims.file = vi.fn(async (...args: Parameters<ClaimStore["file"]>) => {
+      calls += 1;
+      if (calls === 1) await started;
+      else secondStarted();
+      noted.set(args[1].description, currentRequestId());
+      return file(...args);
+    });
+    return { claims, noted };
+  }
+
+  it("is the id the answer sends back, also for two filings at once", async () => {
+    const { claims, noted } = notingStore();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const descriptions = ["Made-up first filing", "Made-up second filing"];
+    const answers = await Promise.all(
+      descriptions.map((description) => request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ...NEW, description })),
+    );
+    expect(answers.map((res) => res.status)).toEqual([201, 201]);
+    for (const [index, res] of answers.entries()) {
+      expect(res.headers["x-request-id"]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(noted.get(descriptions[index] ?? "")).toBe(res.headers["x-request-id"]);
+    }
+    expect(answers[0]?.headers["x-request-id"]).not.toBe(answers[1]?.headers["x-request-id"]);
   });
 });

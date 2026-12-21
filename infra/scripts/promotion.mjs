@@ -23,16 +23,25 @@ function checkOnGitHub(io, commit) {
   }
 }
 
-function checkOnComputer(io, commit) {
+function checkOnComputer(io, commit, { name = "Production", otherwise = "" } = {}) {
   if (io.run("git", ["rev-parse", "--abbrev-ref", "HEAD"]) !== "main") {
-    throw new PublicError("Production takes only main. Switch to it first.");
+    throw new PublicError(`${name} takes only main. Switch to it first${otherwise}.`);
   }
   let newest = newestMain(io);
   if (!newest) {
     newest = io.run("git", ["rev-parse", "origin/main"]);
     io.log("GitHub gives no answer, so this compares with the main that this computer saw last.");
   }
-  if (newest !== commit) throw new PublicError("This is not the newest main. Pull it first.");
+  if (newest !== commit) throw new PublicError(`This is not the newest main. Pull it first${otherwise}.`);
+}
+
+/**
+ * A release of staging from a computer takes only the newest main, as the workflow does, so older code with its older
+ * migration program never runs against a newer database.
+ */
+export function checkStagingFromComputer(io, commit) {
+  if (io.onGitHub) return;
+  checkOnComputer(io, commit, { name: "Staging from a computer", otherwise: ", or start the workflow: gh workflow run release-api.yml --ref main" });
 }
 
 /** Stops unless this commit may go to production at all. */

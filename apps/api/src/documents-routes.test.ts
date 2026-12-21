@@ -13,6 +13,7 @@ import type { Claim, ClaimStore } from "./claims.js";
 import { type ClaimDocument, createUploadGate, type DocumentStore } from "./documents/documents.js";
 import type { FileStore } from "./documents/file-store.js";
 import { SIZE_LIMIT } from "./documents/upload.js";
+import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
 /** Jordan (manager) and Quinn (admin) are in organisation 1, which has claim 4. Riley is in organisation 2. */
@@ -37,12 +38,13 @@ const claims: ClaimStore = {
 const PDF = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");
 const PATH = "/api/v1/organisations/1/claims/4/documents";
 
-function appWith({ files }: { files: FileStore | undefined } = { files: memoryFiles() }) {
+function appWith({ files, noted = [] }: { files: FileStore | undefined; noted?: (string | undefined)[] } = { files: memoryFiles() }) {
   const rows: (ClaimDocument & { tenantId: number })[] = [];
   const store: DocumentStore = {
     list: async (tenant, claim) => rows.filter((row) => row.tenantId === tenant && row.claimId === claim),
     find: async (tenant, claim, id) => rows.find((row) => row.tenantId === tenant && row.claimId === claim && row.id === id),
     add: async ({ uploaderEmail: _email, ...document }) => {
+      noted.push(currentRequestId());
       const row = { ...document, createdAt: "2026-12-01T10:00:00.000Z" };
       rows.push(row);
       return row;
@@ -293,5 +295,17 @@ describe("the document routes", () => {
       server.closeAllConnections();
       server.close();
     }
+  });
+});
+
+describe("the request an upload belongs to", () => {
+  it("is the id the answer sends back, after the multipart body was read", async () => {
+    const noted: (string | undefined)[] = [];
+    const app = appWith({ files: memoryFiles(), noted });
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(PATH).set("Cookie", cookie).set("X-CSRF-Token", csrf).attach("file", PDF, "made-up.pdf");
+    expect(res.status).toBe(201);
+    expect(res.headers["x-request-id"]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(noted).toEqual([res.headers["x-request-id"]]);
   });
 });

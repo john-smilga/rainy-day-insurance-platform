@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { expect, test } from "vitest";
-import { assignersOf, filersOf, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
+import { describe, expect, it, test } from "vitest";
+import { AUDIT_FIELDS } from "./audit.js";
+import { assignersOf, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Person } from "./made-up-data.js";
 import { can, isRole, ROLES } from "./roles.js";
 
 const size = { tenants: 7, policiesPerTenant: 20 };
@@ -200,4 +201,57 @@ test("nothing is owned without people who may own claims, or without a manager",
     expect(claims.every(({ ownerId }) => ownerId === null)).toBe(true);
     expect(assignments).toEqual([]);
   }
+});
+
+describe("the history of the seed", () => {
+  const tenants = makeTenants({ tenants: 3, policiesPerTenant: 30 });
+  const people = makePeople(tenants);
+  const seeded = (index: number) => {
+    const tenant = tenants[index];
+    if (tenant === undefined) throw new Error("no such tenant");
+    const own = people.filter((person) => person.tenantId === tenant.id);
+    return makePolicies(tenant, { tenants: 3, policiesPerTenant: 30 }, filersOf(own), ownersOf(own), assignersOf(own)[0]);
+  };
+
+  it("files each claim with a filer by that filer at 9:00 UTC of its day, then each change of owner, then every state last", () => {
+    const { claims, assignments } = seeded(0);
+    const entries = makeAuditEntries(claims, assignments);
+    const filings = entries.filter((entry) => entry.action === "claim.filed");
+    expect(filings.map((entry) => [entry.claimId, entry.actorType, entry.actorId, entry.occurredAt])).toEqual(
+      claims.filter((claim) => claim.filedBy !== null).map((claim) => [claim.id, "person", claim.filedBy, `${claim.reportedOn}T09:00:00.000Z`]),
+    );
+    const changes = entries.filter((entry) => entry.action === "claim.owner_changed");
+    expect(changes.map((entry) => [entry.claimId, entry.actorId, entry.occurredAt, entry.oldValues, entry.newValues])).toEqual(
+      assignments.map((assignment) => [assignment.claimId, assignment.assignedBy, assignment.assignedAt, { ownerId: null }, { ownerId: assignment.ownerId }]),
+    );
+    const states = entries.filter((entry) => entry.action === "claim.recorded");
+    expect(states.map((entry) => [entry.claimId, entry.actorType, entry.actorId, entry.occurredAt])).toEqual(claims.map((claim) => [claim.id, "system", null, null]));
+    expect(states.map((entry) => entry.newValues)).toEqual(
+      claims.map((claim) => ({ status: claim.status, decisionNote: null, decidedOn: claim.decidedOn, decidedById: null, ownerId: claim.ownerId })),
+    );
+    expect(entries.map((entry) => entry.action)).toEqual([...filings, ...changes, ...states].map((entry) => entry.action));
+    expect(entries.some((entry) => entry.action === "claim.decided")).toBe(false);
+  });
+
+  it("names each claim and its tenant, keeps only the keys of each action, and never an email", () => {
+    for (const index of [0, 1, 2]) {
+      const { claims, assignments } = seeded(index);
+      for (const entry of makeAuditEntries(claims, assignments)) {
+        expect([entry.tenantId, entry.entityType, entry.entityId]).toEqual([tenants[index]?.id, "claim", String(entry.claimId)]);
+        expect(Object.keys(entry.newValues)).toEqual([...AUDIT_FIELDS[entry.action]]);
+        if (entry.oldValues !== null) expect(Object.keys(entry.oldValues)).toEqual([...AUDIT_FIELDS[entry.action]]);
+        expect(JSON.stringify(entry)).not.toContain("@");
+      }
+    }
+  });
+
+  it("gives a tenant without people only the states of its claims", () => {
+    const { claims, assignments } = seeded(2);
+    expect(new Set(makeAuditEntries(claims, assignments).map((entry) => entry.action))).toEqual(new Set(["claim.recorded"]));
+  });
+
+  it("gives the same rows twice", () => {
+    const { claims, assignments } = seeded(1);
+    expect(makeAuditEntries(claims, assignments)).toEqual(makeAuditEntries([...claims].reverse(), [...assignments].reverse()));
+  });
 });

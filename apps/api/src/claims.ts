@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { audited, type AuditActor, auditedWrite } from "./audit.js";
 import { apiError, type ErrorAnswer } from "./errors.js";
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
+import { currentRequestId } from "./log.js";
 import { checkOrganisation, type FindOrganisation, LARGEST_ID, readId } from "./organisations.js";
 import { ROLES, type Role } from "./roles.js";
 
@@ -187,14 +189,14 @@ export type ClaimStore = {
   find(organisationId: number, claimId: number): Promise<Claim | undefined>;
   /**
    * Stores the claim on the organisation's policy with that number, filed by the person of the organisation with this
-   * email. Nothing when it has no such policy or no such person.
+   * email. Nothing when it has no such policy or no such person. `actor` is who the history names.
    */
-  file(organisationId: number, claim: NewClaim, reportedOn: string, filerEmail: string): Promise<Claim | undefined>;
+  file(organisationId: number, claim: NewClaim, reportedOn: string, filerEmail: string, actor: AuditActor): Promise<Claim | undefined>;
   /**
    * Decides an undecided claim of the organisation, by the person of the organisation with this email. Nothing when no
    * claim changed: it is not there, it was already decided, the person filed it, or there is no such person.
    */
-  decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string): Promise<Claim | undefined>;
+  decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string, actor: AuditActor): Promise<Claim | undefined>;
   /** The people of the organisation with one of these roles, in id order. */
   owners(organisationId: number, roles: readonly Role[]): Promise<Owner[]>;
   /** That one person, only inside the organisation and only with one of these roles. */
@@ -203,13 +205,20 @@ export type ClaimStore = {
    * Makes the person of the organisation with this email, when their role is one of these, the owner of a claim nobody
    * owns, and records the change. Nothing when no claim changed.
    */
-  take(organisationId: number, claimId: number, takerEmail: string, roles: readonly Role[]): Promise<Claim | undefined>;
+  take(organisationId: number, claimId: number, takerEmail: string, roles: readonly Role[], actor: AuditActor): Promise<Claim | undefined>;
   /**
    * Gives a claim of the organisation whose owner is still `currentOwnerId` to `ownerId`, a person of the organisation
    * with one of these roles, or to nobody, by the person with this email, and records the change. Nothing when no claim
    * changed.
    */
-  assign(organisationId: number, claimId: number, assignment: Assignment, assignerEmail: string, roles: readonly Role[]): Promise<Claim | undefined>;
+  assign(
+    organisationId: number,
+    claimId: number,
+    assignment: Assignment,
+    assignerEmail: string,
+    roles: readonly Role[],
+    actor: AuditActor,
+  ): Promise<Claim | undefined>;
 };
 
 /**
@@ -412,8 +421,12 @@ const claimRow = z.object({
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
 
-/** The claims in the database. A decision and the read of its answer run in `transaction`, together or not at all. */
-export function createClaimStore(query: Query, transaction: Transaction): ClaimStore {
+/**
+ * The claims in the database. Every write runs in a transaction of its own, which tells the triggers of the database
+ * who writes and in which request; the triggers then write the history. A decision and the read of its answer run in
+ * the same transaction, together or not at all. Reads run on `query`.
+ */
+export function createClaimStore(query: Query, transaction: Transaction, requestId: () => string | undefined = currentRequestId): ClaimStore {
   return {
     async list(organisationId, { status, owner, after, limit }, personId) {
       const { rows } = await query(LIST, [organisationId, status, after?.reportedOn ?? null, after?.id ?? null, limit, owner, personId]);
@@ -423,15 +436,16 @@ export function createClaimStore(query: Query, transaction: Transaction): ClaimS
       const { rows } = await query(FIND, [organisationId, claimId]);
       return readRows(rows)[0];
     },
-    async file(organisationId, { policyNumber, description, amountCents }, reportedOn, filerEmail) {
-      const { rows } = await query(FILE, [organisationId, policyNumber, description, amountCents, reportedOn, filerEmail.trim().toLowerCase()]);
+    async file(organisationId, { policyNumber, description, amountCents }, reportedOn, filerEmail, actor) {
+      const values = [organisationId, policyNumber, description, amountCents, reportedOn, filerEmail.trim().toLowerCase()];
+      const { rows } = await auditedWrite(transaction, actor, requestId(), FILE, values);
       return readRows(rows)[0];
     },
-    async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn) {
+    async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn, actor) {
       // One transaction, so a read that fails also undoes the decision, and the error answered is true. The read is a
       // statement of its own: a decision that waited for a change of owner made at the same moment would otherwise
       // answer the new owner with the history as it was before that change, which one statement cannot see.
-      return transaction(async (inside) => {
+      return audited(transaction, actor, requestId(), async (inside) => {
         const { rows } = await inside(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase()]);
         const decided = readRows(rows)[0];
         if (decided === undefined) return undefined;
@@ -447,12 +461,13 @@ export function createClaimStore(query: Query, transaction: Transaction): ClaimS
       const { rows } = await query(FIND_OWNER, [organisationId, personId, roles]);
       return rows.map((row) => ownerRow.parse(row))[0];
     },
-    async take(organisationId, claimId, takerEmail, roles) {
-      const { rows } = await query(TAKE, [organisationId, claimId, takerEmail.trim().toLowerCase(), roles]);
+    async take(organisationId, claimId, takerEmail, roles, actor) {
+      const { rows } = await auditedWrite(transaction, actor, requestId(), TAKE, [organisationId, claimId, takerEmail.trim().toLowerCase(), roles]);
       return readRows(rows)[0];
     },
-    async assign(organisationId, claimId, { ownerId, currentOwnerId }, assignerEmail, roles) {
-      const { rows } = await query(ASSIGN, [organisationId, claimId, ownerId, currentOwnerId, assignerEmail.trim().toLowerCase(), roles]);
+    async assign(organisationId, claimId, { ownerId, currentOwnerId }, assignerEmail, roles, actor) {
+      const values = [organisationId, claimId, ownerId, currentOwnerId, assignerEmail.trim().toLowerCase(), roles];
+      const { rows } = await auditedWrite(transaction, actor, requestId(), ASSIGN, values);
       return readRows(rows)[0];
     },
   };
@@ -502,7 +517,7 @@ export async function answerFiling(
   const read = readNewClaim(body);
   if (!read.ok) return read.answer;
   const today = now().toISOString().slice(0, 10);
-  const claim = await store.file(checked.id, read.claim, today, email);
+  const claim = await store.file(checked.id, read.claim, today, email, { kind: "person", personId: checked.personId });
   if (claim !== undefined) return { status: 201, body: claim };
   // Nothing filed: tell a person removed a moment ago from a policy number the organisation does not have.
   return (await find(email)) === undefined ? apiError("no_organisation") : apiError("unknown_policy", { field: "policyNumber" });
@@ -528,7 +543,7 @@ export async function answerDecision(
   const read = readDecisionNote(body);
   if (!read.ok) return read.answer;
   const today = now().toISOString().slice(0, 10);
-  const decided = await store.decide(checked.id, id, { status, note: read.note }, email, today);
+  const decided = await store.decide(checked.id, id, { status, note: read.note }, email, today, { kind: "person", personId: checked.personId });
   if (decided !== undefined) return { status: 200, body: decided };
   // Nothing changed: tell a claim that is not there from one that was decided already or one the person filed.
   const claim = await store.find(checked.id, id);

@@ -138,7 +138,7 @@ describe("answerTaking", () => {
   it("makes the person the owner, asked with the roles that own claims", async () => {
     const { store } = storeOf({ changed: claimOf(6) });
     expect(await answerTaking("taylor@example.com", "2", "4", undefined, { find, store })).toEqual({ status: 200, body: claimOf(6) });
-    expect(store.take).toHaveBeenCalledWith(2, 4, "taylor@example.com", ["handler", "adjuster"]);
+    expect(store.take).toHaveBeenCalledWith(2, 4, "taylor@example.com", ["handler", "adjuster"], { kind: "person", personId: 6 });
   });
 
   it.each(["riley@example.com", "drew@example.com"])("refuses %s, whose role cannot own claims, before the body, and changes nothing", async (email) => {
@@ -174,7 +174,7 @@ describe("answerAssignment", () => {
   it("gives the claim to the new owner, asked with the roles that own claims, before any lookup of owners", async () => {
     const { store, order } = storeOf({ changed: claimOf(7) });
     expect(await answerAssignment("riley@example.com", "2", "4", { ownerId: 7, currentOwnerId: 6 }, { find, store })).toEqual({ status: 200, body: claimOf(7) });
-    expect(store.assign).toHaveBeenCalledWith(2, 4, { ownerId: 7, currentOwnerId: 6 }, "riley@example.com", ["handler", "adjuster"]);
+    expect(store.assign).toHaveBeenCalledWith(2, 4, { ownerId: 7, currentOwnerId: 6 }, "riley@example.com", ["handler", "adjuster"], { kind: "person", personId: 2 });
     expect(order).toEqual(["assign"]);
   });
 

@@ -11,11 +11,25 @@ function fakeDatabase(failAt?: string) {
   return { done, query };
 }
 
-test("fills the tables in one go and counts the rows", async () => {
+test("fills the tables in one go, with the history off and on again, and counts the rows", async () => {
   const { done, query } = fakeDatabase();
-  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 8, policies: 60, claims: 20, assignments: 18 });
-  expect(done[0]).toBe("BEGIN");
-  expect(done.slice(1, 7)).toEqual([
+  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({
+    tenants: 2,
+    people: 8,
+    policies: 60,
+    claims: 20,
+    assignments: 18,
+    // Every claim filed by someone, every change of owner, and every claim's state.
+    auditEntries: 20 + 18 + 20,
+  });
+  expect(done.slice(0, 5)).toEqual([
+    "BEGIN",
+    "ALTER TABLE claims",
+    "ALTER TABLE claims",
+    "ALTER TABLE documents",
+    "TRUNCATE audit_log RESTART",
+  ]);
+  expect(done.slice(5, 11)).toEqual([
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
     "DELETE FROM claims",
@@ -23,11 +37,85 @@ test("fills the tables in one go and counts the rows", async () => {
     "DELETE FROM people",
     "DELETE FROM tenants",
   ]);
-  expect(done.slice(-3)).toEqual(["SELECT setval('claims_id_seq', coalesce(max(id),", "SELECT setval('claim_assignments_id_seq', coalesce(max(id),", "COMMIT"]);
   const inserts = done.filter((sql) => sql.startsWith("INSERT"));
-  expect(new Set(inserts)).toEqual(new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims", "INSERT INTO claim_assignments"]));
+  expect(new Set(inserts)).toEqual(
+    new Set(["INSERT INTO tenants", "INSERT INTO people", "INSERT INTO policies", "INSERT INTO claims", "INSERT INTO claim_assignments", "INSERT INTO audit_log", "INSERT INTO audit_log_start"]),
+  );
   expect(inserts.lastIndexOf("INSERT INTO claim_assignments")).toBeGreaterThan(inserts.indexOf("INSERT INTO claims"));
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
+  expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
+  expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
+  expect(done.slice(-6)).toEqual(["ALTER SEQUENCE claims_id_seq", "ALTER SEQUENCE claim_assignments_id_seq", "ALTER TABLE claims", "ALTER TABLE claims", "ALTER TABLE documents", "COMMIT"]);
+  expect(done.some((sql) => sql.includes("setval"))).toBe(false);
+});
+
+test("turns exactly the three triggers of the history off, then on again, and moves the numbers past the seed's", async () => {
+  const said: { sql: string; values: unknown[] | undefined }[] = [];
+  await fillDatabase(
+    async (sql, values) => {
+      said.push({ sql, values });
+      return { rows: [] };
+    },
+    { tenants: 2, policiesPerTenant: 30 },
+  );
+  const triggers = said.filter(({ sql }) => sql.startsWith("ALTER TABLE")).map(({ sql }) => sql);
+  expect(triggers).toEqual([
+    "ALTER TABLE claims DISABLE TRIGGER audit_claims_insert",
+    "ALTER TABLE claims DISABLE TRIGGER audit_claims_update",
+    "ALTER TABLE documents DISABLE TRIGGER audit_documents_insert",
+    "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
+    "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
+    "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
+  ]);
+  // The highest seeded claim is policy 58, the highest change of owner that claim too.
+  expect(said.filter(({ sql }) => sql.startsWith("ALTER SEQUENCE")).map(({ sql }) => sql)).toEqual([
+    "ALTER SEQUENCE claims_id_seq RESTART WITH 59",
+    "ALTER SEQUENCE claim_assignments_id_seq RESTART WITH 59",
+  ]);
+  const start = said.find(({ sql }) => sql.startsWith("INSERT INTO audit_log_start"));
+  expect(start?.sql).toContain("now()");
+  expect(start?.values).toEqual([58]);
+  // The boundary of the history is the highest row the seed wrote itself.
+  expect(start?.sql).toContain("last_audit_before");
+  expect(start?.sql).toContain("(SELECT coalesce(max(id), 0) FROM audit_log)");
+});
+
+test("writes the history of each tenant in batches right after its rows, never all of it at once", async () => {
+  const done: { table: string; rows: number }[] = [];
+  await fillDatabase(
+    async (sql, values) => {
+      const table = /^INSERT INTO (\w+)/.exec(sql)?.[1];
+      if (table !== undefined && table !== "audit_log_start") done.push({ table, rows: JSON.parse(String(values?.[0])).length });
+      return { rows: [] };
+    },
+    { tenants: 2, policiesPerTenant: 3_100 },
+  );
+  const history = done.filter(({ table }) => table === "audit_log");
+  expect(history.length).toBeGreaterThan(4);
+  expect(history.every(({ rows }) => rows <= 1_000)).toBe(true);
+  // The first tenant's history goes in before the second tenant's policies.
+  const tables = done.map(({ table }) => table);
+  expect(tables.indexOf("audit_log")).toBeLessThan(tables.lastIndexOf("policies"));
+  expect(tables.at(-1)).toBe("audit_log");
+});
+
+test("writes the history by tenant, the rows with their own moment before those at the moment of the seed", async () => {
+  const batches: { sql: string; rows: { tenant_id: number; action: string; occurred_at?: string }[] }[] = [];
+  await fillDatabase(
+    async (sql, values) => {
+      if (sql.startsWith("INSERT INTO audit_log ")) batches.push({ sql, rows: JSON.parse(String(values?.[0])) });
+      return { rows: [] };
+    },
+    { tenants: 2, policiesPerTenant: 30 },
+  );
+  expect(batches.map(({ sql, rows }) => [rows[0]?.tenant_id, sql.includes("occurred_at")])).toEqual([
+    [1, true],
+    [1, false],
+    [2, true],
+    [2, false],
+  ]);
+  expect(batches.filter(({ sql }) => sql.includes("occurred_at")).every(({ rows }) => rows.every((row) => row.action !== "claim.recorded"))).toBe(true);
+  expect(batches.filter(({ sql }) => !sql.includes("occurred_at")).every(({ rows }) => rows.every((row) => row.action === "claim.recorded" && !("occurred_at" in row)))).toBe(true);
 });
 
 test("a failure leaves the tables as they were", async () => {

@@ -18,6 +18,7 @@ const authMode = readAuthMode(process.env);
 const fileStore = chooseFileStore(process.env);
 const database = createPool(poolSettings(readDatabaseConfig(process.env)));
 const query = (sql: string, values?: unknown[]) => database.query(sql, values);
+const transaction = createTransaction(database);
 const findOrganisation = createOrganisationLookup(query);
 const app = createApp({
   checkDatabase: createDatabaseCheck((sql) => database.query(sql)),
@@ -25,8 +26,8 @@ const app = createApp({
   environmentName: readEnvironmentName(process.env),
   auth: authRoutesFor(authMode, process.env, findOrganisation),
   organisations: { find: findOrganisation, loadOverview: createOrganisationOverview(query) },
-  claims: createClaimStore(query, createTransaction(database)),
-  documents: { store: createDocumentStore(query), files: fileStoreFor(fileStore), gate: createUploadGate() },
+  claims: createClaimStore(query, transaction),
+  documents: { store: createDocumentStore(query, transaction), files: fileStoreFor(fileStore), gate: createUploadGate() },
 });
 
 const server = app.listen(port, () => {

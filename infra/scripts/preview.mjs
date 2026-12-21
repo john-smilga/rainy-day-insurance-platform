@@ -111,7 +111,7 @@ export async function makePreview(io, number) {
   if (!version) throw new PublicError(`Pulumi did not name the version of ${name}.`);
   await changeDatabase(io, settings, name, version, "create");
   await runCommand(io, settings, { name, version, what: "update the tables", command: ["dist/migrate.js"], asMainUser: true });
-  await runCommand(io, settings, { name, version, what: "fill the database", command: ["dist/seed.js"] });
+  await runCommand(io, settings, { name, version, what: "fill the database", command: ["dist/seed.js"], asMainUser: true });
   io.log(`The database of ${name} holds made-up data.`);
   update(1);
   io.log(`The API of ${name} runs.`);

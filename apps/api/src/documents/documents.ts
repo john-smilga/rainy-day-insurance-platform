@@ -4,9 +4,11 @@ import { pipeline } from "node:stream/promises";
 import { DatabaseError } from "pg";
 import { z } from "zod";
 import type { Answer, ClaimStore } from "../claims.js";
+import { type AuditActor, auditedWrite } from "../audit.js";
+import type { Transaction } from "../database.js";
 import { apiError, type ErrorAnswer } from "../errors.js";
 import type { Query } from "../fill-database.js";
-import { log } from "../log.js";
+import { currentRequestId, log } from "../log.js";
 import { checkOrganisation, type FindOrganisation, readId } from "../organisations.js";
 import type { Permission } from "../roles.js";
 import { cleanImage, ImageRefused } from "./clean-image.js";
@@ -34,8 +36,11 @@ export type DocumentStore = {
   /** The claim's documents, newest first. */
   list(tenantId: number, claimId: number): Promise<ClaimDocument[]>;
   find(tenantId: number, claimId: number, documentId: string): Promise<ClaimDocument | undefined>;
-  /** Stores the row, uploaded by the person of the tenant with this email. Nothing when there is no such person. */
-  add(document: NewDocument): Promise<ClaimDocument | undefined>;
+  /**
+   * Stores the row, uploaded by the person of the tenant with this email. Nothing when there is no such person. `actor`
+   * is who the history names.
+   */
+  add(document: NewDocument, actor: AuditActor): Promise<ClaimDocument | undefined>;
 };
 
 const COLUMNS = `
@@ -71,7 +76,11 @@ const documentRow = z.object({
 
 const readRows = (rows: unknown[]): ClaimDocument[] => rows.map((row) => documentRow.parse(row));
 
-export function createDocumentStore(query: Query): DocumentStore {
+/**
+ * The documents in the database. An upload runs in a transaction of its own, which tells the triggers of the database
+ * who writes and in which request; the triggers then write the history.
+ */
+export function createDocumentStore(query: Query, transaction: Transaction, requestId: () => string | undefined = currentRequestId): DocumentStore {
   return {
     async list(tenantId, claimId) {
       return readRows((await query(LIST, [tenantId, claimId])).rows);
@@ -79,8 +88,9 @@ export function createDocumentStore(query: Query): DocumentStore {
     async find(tenantId, claimId, documentId) {
       return readRows((await query(FIND, [tenantId, claimId, documentId])).rows)[0];
     },
-    async add({ id, tenantId, claimId, fileName, contentType, sizeBytes, uploaderEmail }) {
-      const { rows } = await query(ADD, [id, tenantId, claimId, fileName, contentType, sizeBytes, uploaderEmail.trim().toLowerCase()]);
+    async add({ id, tenantId, claimId, fileName, contentType, sizeBytes, uploaderEmail }, actor) {
+      const values = [id, tenantId, claimId, fileName, contentType, sizeBytes, uploaderEmail.trim().toLowerCase()];
+      const { rows } = await auditedWrite(transaction, actor, requestId(), ADD, values);
       return readRows(rows)[0];
     },
   };
@@ -163,7 +173,9 @@ async function checkClaim(email: string, organisationId: unknown, claimId: unkno
   if (!checked.ok) return checked;
   const id = readId(claimId);
   const claim = id === undefined ? undefined : await claims.find(checked.id, id);
-  return claim === undefined ? { ok: false as const, answer: apiError("not_found") } : { ok: true as const, tenantId: checked.id, claimId: claim.id };
+  return claim === undefined
+    ? { ok: false as const, answer: apiError("not_found") }
+    : { ok: true as const, tenantId: checked.id, claimId: claim.id, personId: checked.personId };
 }
 
 /** The file as it is kept, or the answer that refuses it. */
@@ -271,15 +283,18 @@ export async function answerUpload(
       });
     let added: ClaimDocument | undefined;
     try {
-      added = await parts.documents.add({
-        id,
-        tenantId: checked.tenantId,
-        claimId: checked.claimId,
-        fileName: cleanFileName(upload.name),
-        contentType: prepared.contentType,
-        sizeBytes: prepared.bytes.length,
-        uploaderEmail: email,
-      });
+      added = await parts.documents.add(
+        {
+          id,
+          tenantId: checked.tenantId,
+          claimId: checked.claimId,
+          fileName: cleanFileName(upload.name),
+          contentType: prepared.contentType,
+          sizeBytes: prepared.bytes.length,
+          uploaderEmail: email,
+        },
+        { kind: "person", personId: checked.personId },
+      );
     } catch (error) {
       if (refusedByDatabase(error)) await removeFile();
       throw error;

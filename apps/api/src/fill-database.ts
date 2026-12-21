@@ -1,4 +1,4 @@
-import { assignersOf, filersOf, makePeople, makePolicies, makeTenants, ownersOf, type Size } from "./made-up-data.js";
+import { type AuditEntry, assignersOf, filersOf, makeAuditEntries, makePeople, makePolicies, makeTenants, ownersOf, type Size } from "./made-up-data.js";
 
 export type Query = (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
 
@@ -23,15 +23,62 @@ export interface Counts {
   policies: number;
   claims: number;
   assignments: number;
+  auditEntries: number;
 }
 
-/** Empties the tables and fills them. All or nothing. */
+/** The triggers that write the history. The seed turns them off and writes its own rows. */
+const AUDIT_TRIGGERS = [
+  ["claims", "audit_claims_insert"],
+  ["claims", "audit_claims_update"],
+  ["documents", "audit_documents_insert"],
+] as const;
+
+async function insertAuditEntries(query: Query, entries: readonly AuditEntry[], timed: boolean): Promise<void> {
+  const columns: Record<string, string> = {
+    tenant_id: "integer",
+    actor_type: "text",
+    actor_id: "integer",
+    action: "text",
+    entity_type: "text",
+    entity_id: "text",
+    claim_id: "integer",
+    old_values: "jsonb",
+    new_values: "jsonb",
+    ...(timed ? { occurred_at: "timestamptz" } : {}),
+  };
+  await insert(
+    query,
+    "audit_log",
+    columns,
+    entries.map((entry) => ({
+      tenant_id: entry.tenantId,
+      actor_type: entry.actorType,
+      actor_id: entry.actorId,
+      action: entry.action,
+      entity_type: entry.entityType,
+      entity_id: entry.entityId,
+      claim_id: entry.claimId,
+      old_values: entry.oldValues,
+      new_values: entry.newValues,
+      ...(timed ? { occurred_at: entry.occurredAt } : {}),
+    })),
+  );
+}
+
+/**
+ * Empties the tables and the history and fills them, with a history of its own. All or nothing: turning the triggers
+ * off and moving the numbers are part of the transaction too, and other connections wait for it instead of writing
+ * without history.
+ */
 export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
-  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0, assignments: 0 };
+  const counts: Counts = { tenants: size.tenants, people: 0, policies: 0, claims: 0, assignments: 0, auditEntries: 0 };
   await query("BEGIN");
   try {
-    // Not TRUNCATE, which the user of the API may not do. Documents and changes of owner first: they point at claims and
-    // people. The files stay in the store, as made-up uploads nothing points at any more.
+    for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
+    await query("TRUNCATE audit_log RESTART IDENTITY");
+    // The seed signs in as the main user, the only one who may empty tables and the history. Documents and changes of
+    // owner first: they point at claims and people. The files stay in the store, as made-up uploads nothing points at
+    // any more.
     for (const table of ["documents", "claim_assignments", "claims", "policies", "people", "tenants"]) await query(`DELETE FROM ${table}`);
     const tenants = makeTenants(size);
     await insert(query, "tenants", { id: "integer", name: "text" }, tenants);
@@ -43,6 +90,8 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       people.map((person) => ({ id: person.id, tenant_id: person.tenantId, email: person.email, name: person.name, role: person.role })),
     );
     counts.people = people.length;
+    let lastClaim = 0;
+    let lastAssignment = 0;
     for (const tenant of tenants) {
       const own = people.filter((person) => person.tenantId === tenant.id);
       const { policies, claims, assignments } = makePolicies(tenant, size, filersOf(own), ownersOf(own), assignersOf(own)[0]);
@@ -114,10 +163,27 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
       counts.policies += policies.length;
       counts.claims += claims.length;
       counts.assignments += assignments.length;
+      // The tenant's history right after its rows, so the ids follow the tenants. The rows without a moment come last in
+      // each tenant, so the order holds when they go in apart.
+      const entries = makeAuditEntries(claims, assignments);
+      await insertAuditEntries(query, entries.filter((entry) => entry.occurredAt !== null), true);
+      await insertAuditEntries(query, entries.filter((entry) => entry.occurredAt === null), false);
+      counts.auditEntries += entries.length;
+      lastClaim = claims.reduce((highest, claim) => Math.max(highest, claim.id), lastClaim);
+      lastAssignment = assignments.reduce((highest, assignment) => Math.max(highest, assignment.id), lastAssignment);
     }
-    // The seed gives its own claim ids, so the next claim a person files gets the one after the highest.
-    await query("SELECT setval('claims_id_seq', coalesce(max(id), 0) + 1, false) FROM claims");
-    await query("SELECT setval('claim_assignments_id_seq', coalesce(max(id), 0) + 1, false) FROM claim_assignments");
+    // From now on the triggers record every change: every row above the seed's own, every claim above the highest.
+    await query(
+      `INSERT INTO audit_log_start (id, started_at, last_claim_before, last_audit_before)
+       SELECT 1, now(), $1, (SELECT coalesce(max(id), 0) FROM audit_log)
+       ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at, last_claim_before = excluded.last_claim_before, last_audit_before = excluded.last_audit_before`,
+      [lastClaim],
+    );
+    // The seed gives its own ids, so the next claim a person files gets the one after the highest. A restart, unlike
+    // setval, is undone with the transaction. PostgreSQL takes no parameters here; both are whole numbers made here.
+    await query(`ALTER SEQUENCE claims_id_seq RESTART WITH ${lastClaim + 1}`);
+    await query(`ALTER SEQUENCE claim_assignments_id_seq RESTART WITH ${lastAssignment + 1}`);
+    for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`);
     await query("COMMIT");
   } catch (error) {
     await query("ROLLBACK");
