@@ -20,6 +20,10 @@ import {
   heldAfterChange,
   searchOf,
   SHOW_EVERY_OWNER,
+  SHOW_EVERY_STAGE,
+  STAGE_FILTER_NOT_AVAILABLE,
+  listAddresses,
+  UNKNOWN_STAGE,
   ClaimDetails,
   ClaimForm,
   ClaimListTools,
@@ -57,6 +61,7 @@ import {
   type ListView,
   loadClaims,
   ownerFromSearch,
+  stageFromSearch,
   statusFromSearch,
   type Outcome,
   UNCONFIRMED_MESSAGE,
@@ -151,6 +156,53 @@ describe("the claim list", () => {
     [{ kind: "shown", claims: [], nextCursor: null, more: "idle" }, "There are no claims here."],
   ] as [ListView, string][])("says what stands in place of the claims (%j)", (view, text) => {
     expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} />)).toContain(text);
+  });
+});
+
+describe("the stage in the claim list", () => {
+  const STAGED: Claim = { ...CLAIM, stage: "paying" };
+  const table = (claims: Claim[]) => renderToStaticMarkup(<ClaimTable view={{ kind: "shown", claims, nextCursor: null, more: "idle" }} onLoadMore={() => undefined} />);
+
+  it("shows the stage column after the status with each stage in words, and leaves it out for an older API", () => {
+    const html = table([STAGED, { ...STAGED, id: 8, stage: "gathering_evidence" }]);
+    for (const text of [">Stage<", ">Paying<", ">Gathering evidence<"]) expect(html).toContain(text);
+    expect(html.indexOf(">Status<")).toBeLessThan(html.indexOf(">Stage<"));
+    expect(table([CLAIM])).not.toContain(">Stage<");
+  });
+
+  it("shows unknown for a row of an older API on a page mixed with newer rows", () => {
+    const html = table([STAGED, CLAIM]);
+    const rows = [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].slice(1).map((row) => row[1] ?? "");
+    expect(rows[0]).toContain(">Paying<");
+    expect(rows[1]).toContain(`>${UNKNOWN_STAGE}<`);
+  });
+
+  it("says filtering by stage is not available, and offers to show every stage", () => {
+    const view: ListView = { kind: "stage-filter-not-available" };
+    expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} />)).toContain(STAGE_FILTER_NOT_AVAILABLE);
+    expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} onClearStage={() => undefined} />)).toMatch(new RegExp(`<button[^>]*>.*${SHOW_EVERY_STAGE}</button>`));
+    expect(renderToStaticMarkup(<ClaimTable view={view} onLoadMore={() => undefined} />)).not.toContain(SHOW_EVERY_STAGE);
+  });
+
+  it("offers every stage in the stage select, with the chosen one selected", () => {
+    const html = renderToStaticMarkup(
+      <ClaimListTools status={undefined} owner={undefined} stage="in_review" view={{ kind: "loading" }} canFile={false} canOwn onStatus={() => undefined} onOwner={() => undefined} onStage={() => undefined} />,
+    );
+    for (const text of [">Stage<", "Every stage", 'value="filed"', 'value="gathering_evidence"', 'value="paying"', 'value="closed"', ">Gathering evidence<"]) expect(html).toContain(text);
+    expect(html).toMatch(/<option value="in_review" selected="">In review<\/option>/);
+  });
+
+  it("keeps the other two filters when any one of them changes or is cleared", () => {
+    const read = (address: string) => [statusFromSearch(searchOf(address)), ownerFromSearch(searchOf(address)), stageFromSearch(searchOf(address))];
+    const addresses = listAddresses({ status: "approved", owner: "mine", stage: "paying" });
+    expect(read(addresses.status("rejected"))).toEqual(["rejected", "mine", "paying"]);
+    expect(read(addresses.status(""))).toEqual([undefined, "mine", "paying"]);
+    expect(read(addresses.owner("unassigned"))).toEqual(["approved", "unassigned", "paying"]);
+    expect(read(addresses.owner(""))).toEqual(["approved", undefined, "paying"]);
+    expect(read(addresses.stage("closed"))).toEqual(["approved", "mine", "closed"]);
+    expect(read(addresses.stage(""))).toEqual(["approved", "mine", undefined]);
+    expect(read(addresses.clearOwner)).toEqual(["approved", undefined, "paying"]);
+    expect(read(addresses.clearStage)).toEqual(["approved", "mine", undefined]);
   });
 });
 
@@ -537,7 +589,7 @@ describe("the decision on a claim", () => {
     expect(decisionMessage(undefined)).toBeUndefined();
   });
 
-  it("draws the incident details, the owner, the decision, the documents and the history as sections without keys of their own, so they never share one", () => {
+  it("draws the incident details, the stage, the owner, the decision, the documents and the history as sections without keys of their own, so they never share one", () => {
     const props = {
       organisationId: 2,
       claim: { ...OPEN, ownerId: null, owner: null },
@@ -549,6 +601,8 @@ describe("the decision on a claim", () => {
       canOwn: true,
       canAssign: false,
       canEdit: false,
+      canStage: false,
+      canClose: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),
@@ -559,7 +613,7 @@ describe("the decision on a claim", () => {
     };
     const sections = SectionStack({ ...props, busy: false, onBusy: () => undefined });
     const children: unknown = sections.props.children;
-    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null]);
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null, null, null, null, null]);
     const html = renderToStaticMarkup(<ClaimSections {...props} />);
     for (const text of ["Owner", "Take this claim", "Decision", "Approve", "Documents", "History"]) expect(html).toContain(text);
     expect(html.indexOf("Take this claim")).toBeLessThan(html.indexOf("Approve"));
@@ -588,6 +642,8 @@ describe("the decision on a claim", () => {
       canUpload: true,
       canOwn: true,
       canAssign: false,
+      canStage: false,
+      canClose: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),
@@ -599,6 +655,11 @@ describe("the decision on a claim", () => {
     const html = renderToStaticMarkup(<ClaimSections {...props} canEdit />);
     expect(html.indexOf("Incident details")).toBeGreaterThan(-1);
     expect(html.indexOf("Incident details")).toBeLessThan(html.indexOf(">Owner<"));
+    // The stage comes after the incident details and before the owner.
+    const staged = renderToStaticMarkup(<ClaimSections {...props} claim={{ ...props.claim, stage: "filed" }} canEdit canStage />);
+    expect(staged.indexOf("Incident details")).toBeLessThan(staged.indexOf(">Stage<"));
+    expect(staged.indexOf(">Stage<")).toBeLessThan(staged.indexOf(">Owner<"));
+    expect(staged).toContain("Move to Gathering evidence");
     expect(html).toMatch(/>Edit</);
     expect(renderToStaticMarkup(<ClaimSections {...props} canEdit={false} />)).not.toContain("Incident details");
   });
@@ -657,6 +718,8 @@ describe("the decision on a claim", () => {
       canOwn: true,
       canAssign: false,
       canEdit: true,
+      canStage: false,
+      canClose: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),
@@ -947,7 +1010,7 @@ describe("the owner of a claim on the pages", () => {
       <ClaimListTools status={undefined} owner={undefined} view={{ kind: "loading" }} canFile canOwn onStatus={() => undefined} onOwner={() => undefined} />,
     );
     expect(html).toMatch(/^<div class="[^"]*\bflex-col\b[^"]*\bsm:flex-row\b[^"]*"><div class="[^"]*\bflex-col\b[^"]*\bsm:flex-row\b/);
-    expect(html.match(/w-full sm:w-48/g)).toHaveLength(2);
+    expect(html.match(/w-full sm:w-48/g)).toHaveLength(3);
     expect(html).not.toMatch(/class="w-48/);
   });
 
@@ -963,6 +1026,8 @@ describe("the owner of a claim on the pages", () => {
       canOwn: true,
       canAssign: false,
       canEdit: false,
+      canStage: false,
+      canClose: false,
       personId: 6,
       onAttempt: () => 1,
       onAnswered: () => ({ at: 2, current: true }),

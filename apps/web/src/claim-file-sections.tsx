@@ -33,6 +33,7 @@ import {
 import { type Claim, isUndecided } from "./claims";
 import { money } from "./money";
 import { type Answered, type Reloading, settleAnswer } from "./owner-section";
+import { stageColor, stageLabel } from "./stages";
 
 type Row = [string, ReactNode];
 
@@ -81,6 +82,8 @@ export function ClaimFacts({ claim, today }: { claim: Claim; today: string }) {
   const undecided = isUndecided(claim);
   const handling: Row[] = [
     ["Status", <Badge color={statusColor[claim.status] ?? "zinc"}>{claim.status}</Badge>],
+    // An older API names no stage, so the row is left out.
+    ...rowIf("Stage", claim.stage, (stage) => <Badge color={stageColor(stage)}>{stageLabel(stage)}</Badge>),
     // An older API names no filer, so the row is left out rather than guessed.
     ...rowIf("Filed by", claim.filedBy, (name) => name ?? NOT_RECORDED),
     // An older API names no owner, so both rows are left out.

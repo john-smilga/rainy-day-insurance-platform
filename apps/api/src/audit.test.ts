@@ -4,12 +4,17 @@ import { AUDIT_ACTIONS, AUDIT_FIELDS, auditedWrite, ENTITY_TYPES } from "./audit
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 import { COVER } from "./made-up-data.js";
+import { STAGE_MOVES } from "./stages.js";
 
 const MIGRATION = readFileSync(new URL("../migrations/0010_audit_log.sql", import.meta.url), "utf8");
 const CLAIM_FILE = readFileSync(new URL("../migrations/0011_claim_file.sql", import.meta.url), "utf8");
+const CLAIM_STAGES = readFileSync(new URL("../migrations/0012_claim_stages.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
+
+/** The keys of the state of a claim in 0010, before the stage. */
+const RECORDED_IN_0010 = ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"];
 
 /** Each call of a function in the text, with what stands between its parentheses. */
 function callsOf(name: string, text: string): string[] {
@@ -46,12 +51,22 @@ describe("the fields of the history", () => {
       "claim.decided": ["status", "decisionNote", "decidedOn", "decidedById"],
       "claim.owner_changed": ["ownerId"],
       "document.uploaded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
-      "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"],
+      "claim.recorded": ["status", "decisionNote", "decidedOn", "decidedById", "ownerId", "stage"],
       "document.recorded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
       "claim.details_changed": ["incidentOn", "incidentPlace", "cause"],
+      "claim.stage_changed": ["stage"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
-    expect(AUDIT_ACTIONS).toEqual(["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed"]);
+    expect(AUDIT_ACTIONS).toEqual([
+      "claim.filed",
+      "claim.decided",
+      "claim.owner_changed",
+      "document.uploaded",
+      "claim.recorded",
+      "document.recorded",
+      "claim.details_changed",
+      "claim.stage_changed",
+    ]);
     expect(ENTITY_TYPES).toEqual(["claim", "document"]);
   });
 
@@ -70,7 +85,7 @@ describe("the fields of the history", () => {
         AUDIT_FIELDS["claim.owner_changed"],
         AUDIT_FIELDS["claim.owner_changed"],
         // The state of each claim and each document when the history begins.
-        AUDIT_FIELDS["claim.recorded"],
+        RECORDED_IN_0010,
         AUDIT_FIELDS["document.recorded"],
         // The triggers: a filing, a decision old and new, a change of owner old and new, an upload.
         FILED_IN_0010,
@@ -193,6 +208,73 @@ describe("the claim file migration", () => {
       expect(CLAIM_FILE).toContain(`WHEN '${product}' THEN ${coverLimitCents} `);
       expect(CLAIM_FILE).toMatch(new RegExp(`WHEN '${product}' THEN ${deductibleCents}( |\n)`));
     }
+  });
+});
+
+describe("the claim stages migration", () => {
+  const made = functionsOf(CLAIM_STAGES);
+  const claimFile = functionsOf(CLAIM_FILE);
+  const at = (text: string) => CLAIM_STAGES.indexOf(text);
+  const stageFunction = made.claim_stage ?? "";
+
+  it("makes the stage function and replaces the update function of the history", () => {
+    expect(Object.keys(made).toSorted()).toEqual(["audit_claim_update", "claim_stage"]);
+    expect(CLAIM_STAGES).toMatch(/CREATE OR REPLACE FUNCTION public\.audit_claim_update\(\)/);
+    expect(CLAIM_STAGES).toMatch(/CREATE FUNCTION public\.claim_stage\(\)/);
+  });
+
+  it("keeps the update function of the history running as its owner with a fixed search path, schema names and no caller", () => {
+    const text = made.audit_claim_update ?? "";
+    expect(text).toContain("SECURITY DEFINER");
+    expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+    for (const [, table] of text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN)\s+([\w.]+)/g)) expect(table).toMatch(/^public\./);
+    expect(text).toContain("public.audit_write(");
+    expect(CLAIM_STAGES).toMatch(/REVOKE EXECUTE ON FUNCTION public\.audit_claim_update\(\) FROM PUBLIC;/);
+  });
+
+  it("keeps the three blocks of 0011, and adds a move of the stage with only its key", () => {
+    const calls = callsOf("jsonb_build_object", made.audit_claim_update ?? "").map((call) => keysOf(call));
+    const before = callsOf("jsonb_build_object", claimFile.audit_claim_update ?? "").map((call) => keysOf(call));
+    expect(calls.slice(0, before.length)).toEqual(before);
+    expect(calls.slice(before.length)).toEqual([[...AUDIT_FIELDS["claim.stage_changed"]], [...AUDIT_FIELDS["claim.stage_changed"]]]);
+    expect(made.audit_claim_update).toContain("'claim.stage_changed'");
+    const blocks = (text: string) => text.slice(text.indexOf("BEGIN"), text.indexOf("  IF OLD.stage"));
+    expect(blocks(made.audit_claim_update ?? "")).toBe((claimFile.audit_claim_update ?? "").slice((claimFile.audit_claim_update ?? "").indexOf("BEGIN"), (claimFile.audit_claim_update ?? "").indexOf("  RETURN NULL;")));
+  });
+
+  it("gives the stage function a fixed search path and no caller, without running as its owner", () => {
+    expect(stageFunction).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(stageFunction).not.toContain("SECURITY DEFINER");
+    expect(CLAIM_STAGES).toMatch(/REVOKE EXECUTE ON FUNCTION public\.claim_stage\(\) FROM PUBLIC;/);
+    expect(CLAIM_STAGES).toContain('CREATE TRIGGER "claims_stage" BEFORE UPDATE ON "claims" FOR EACH ROW EXECUTE FUNCTION public.claim_stage();');
+  });
+
+  it("holds the moves of STAGE_MOVES, in order, each with the status it needs", () => {
+    const moves = [...stageFunction.matchAll(/\('(\w+)', '(\w+)', (?:NULL::text|'(\w+)')\)/g)].map(([, from, to, status]) => ({ from, to, status: status ?? null }));
+    expect(moves).toEqual(STAGE_MOVES.map(({ from, to, status }) => ({ from, to, status })));
+  });
+
+  it("refuses any change of a decision, its status, note, day or decider, and compares a move's status with the one before the update", () => {
+    const guard = stageFunction.slice(stageFunction.indexOf("IF OLD.status IN ('approved', 'rejected')"), stageFunction.indexOf("END IF;"));
+    for (const column of ["status", "decision_note", "decided_on", "decided_by"]) expect(guard).toContain(`NEW.${column} IS DISTINCT FROM OLD.${column}`);
+    expect(guard).toMatch(/\) THEN\s+RAISE EXCEPTION USING ERRCODE = 'check_violation', MESSAGE = 'claims: a decision cannot change';\s+$/);
+    expect(stageFunction).toContain("moves.needed_status = OLD.status");
+    expect(stageFunction).not.toMatch(/needed_status = NEW\.status/);
+    expect(stageFunction).toContain("moves.from_stage = OLD.stage AND moves.to_stage = NEW.stage");
+    expect(stageFunction).toMatch(/OLD\.status IN \('open', 'in review'\) AND NEW\.status IN \('approved', 'rejected'\) THEN\s+NEW\.stage := 'decided';/);
+  });
+
+  it("fills the stage and adds the fit check before the trigger, and changes the table before every function", () => {
+    expect(at('ALTER TABLE "claims" ADD COLUMN "stage"')).toBe(0);
+    expect(at('UPDATE "claims" SET "stage"')).toBeLessThan(at('ADD CONSTRAINT "claims_stage_status"'));
+    expect(at('ADD CONSTRAINT "claims_stage_status"')).toBeLessThan(at("CREATE TRIGGER"));
+    expect(at("CREATE FUNCTION")).toBeGreaterThan(CLAIM_STAGES.lastIndexOf('ALTER TABLE "claims"'));
+    expect(at("CREATE OR REPLACE FUNCTION")).toBeGreaterThan(at("CREATE TRIGGER"));
+  });
+
+  it("writes no history itself and never builds a whole row", () => {
+    expect(CLAIM_STAGES).not.toMatch(/INSERT INTO "?audit_log/);
+    expect(CLAIM_STAGES).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
   });
 });
 

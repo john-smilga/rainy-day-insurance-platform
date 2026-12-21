@@ -71,6 +71,7 @@ const CLAIM: Claim = {
   deductibleCents: null,
   assignBy: null,
   decideBy: null,
+  stage: "filed",
 };
 
 const NOW = new Date("2026-12-21T14:05:09.876Z");
@@ -114,6 +115,7 @@ const claimsWith = (): ClaimStore => ({
   take: vi.fn(async () => undefined),
   assign: vi.fn(async () => undefined),
   editDetails: vi.fn(async () => undefined),
+  moveStage: vi.fn(async () => undefined),
 });
 
 const NAMES: Record<number, string> = { 1: "Jordan Made-up", 3: "Avery Made-up", 4: "Morgan Made-up" };
@@ -274,14 +276,21 @@ describe("headRows", () => {
       ["Filed by", "Avery Made-up"],
       ["Owner", "Morgan Made-up"],
       ["Status", "Open"],
+      ["Stage", "Filed"],
     ]);
-    expect(labelsOf({ ...CLAIM, status: "in review" }).at(-1)).toEqual(["Status", "In review"]);
+    expect(labelsOf({ ...CLAIM, status: "in review", stage: "in_review" }).slice(-2)).toEqual([
+      ["Status", "In review"],
+      ["Stage", "In review"],
+    ]);
+    // A stage of a newer API still reads.
+    expect(labelsOf({ ...CLAIM, stage: "on_hold" }).at(-1)).toEqual(["Stage", "On hold"]);
   });
 
   it("adds who decided, when and the note for a decided claim", () => {
-    const decided: Claim = { ...CLAIM, status: "approved", decidedBy: "Morgan Made-up", decidedOn: "2026-07-20", decisionNote: "Checked with the @fieldteam" };
-    expect(labelsOf(decided).slice(-4)).toEqual([
+    const decided: Claim = { ...CLAIM, status: "approved", stage: "paying", decidedBy: "Morgan Made-up", decidedOn: "2026-07-20", decisionNote: "Checked with the @fieldteam" };
+    expect(labelsOf(decided).slice(-5)).toEqual([
       ["Status", "Approved"],
+      ["Stage", "Paying"],
       ["Decided by", "Morgan Made-up"],
       ["Decided on", "2026-07-20"],
       ["Decision note", "Checked with the @fieldteam"],
@@ -289,12 +298,13 @@ describe("headRows", () => {
   });
 
   it("says Unknown, Not recorded and Unassigned where the claim names nothing, and leaves out an empty note", () => {
-    const rejected: Claim = { ...CLAIM, status: "rejected", decidedBy: null, decidedOn: null, decisionNote: null, filedBy: null, owner: null };
+    const rejected: Claim = { ...CLAIM, status: "rejected", stage: "closed", decidedBy: null, decidedOn: null, decisionNote: null, filedBy: null, owner: null };
     const labels = labelsOf(rejected);
     expect(labels).toContainEqual(["Filed by", "Unknown"]);
     expect(labels).toContainEqual(["Owner", "Unassigned"]);
-    expect(labels.slice(-3)).toEqual([
+    expect(labels.slice(-4)).toEqual([
       ["Status", "Rejected"],
+      ["Stage", "Closed"],
       ["Decided by", "Unknown"],
       ["Decided on", "Not recorded"],
     ]);
@@ -365,6 +375,16 @@ describe("documentRows and historyRows", () => {
         "Avery Made-up changed the incident details.",
         "Date of the incident: not recorded to 2026-12-20. Cause: Storm, wind or hail to Flood.",
       ],
+    ]);
+  });
+  it("gives a move of the stage, and the stage of the state when the history began, as their sentences", () => {
+    const entries: HistoryEntry[] = [
+      { id: "1", action: "claim.recorded", occurredAt: "2026-12-21T14:05:00.000Z", actor: { kind: "system" }, before: null, after: { status: "open", ownerId: null, stage: "filed" } },
+      { id: "2", action: "claim.stage_changed", occurredAt: "2026-12-21T14:06:00.000Z", actor: { kind: "person", id: 3 }, before: { stage: "filed" }, after: { stage: "gathering_evidence" } },
+    ];
+    expect(parseCsv(historyRows(entries, (id) => NAMES[id] ?? "Unknown"))).toEqual([
+      ["History", "2026-12-21 14:05:00", "System", "System recorded the claim when its history began.", "Status open, stage Filed, owner Unassigned."],
+      ["History", "2026-12-21 14:06:00", "Avery Made-up", "Avery Made-up moved the claim to Gathering evidence.", "From Filed."],
     ]);
   });
 });

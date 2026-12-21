@@ -4,6 +4,7 @@ import { AUDIT_FIELDS, type AuditAction } from "./audit.js";
 import type { Cause } from "./claims.js";
 import madeUpPeople from "./auth/made-up-people.json" with { type: "json" };
 import { can, isRole, type Role } from "./roles.js";
+import type { Stage } from "./stages.js";
 
 export interface Tenant {
   id: number;
@@ -42,6 +43,8 @@ export interface Claim {
   incidentOn: string;
   incidentPlace: string;
   cause: Cause;
+  /** Where it is in its handling, one that fits its status. */
+  stage: Stage;
 }
 
 /** A change of a claim's owner. The seed gives each owned claim one, from nobody to its owner. */
@@ -110,6 +113,17 @@ const FIRST_DAY = Date.UTC(2026, 0, 1);
 /** Walks through a list again and again. */
 function pick<T>(list: readonly [T, ...T[]], index: number): T {
   return list[index % list.length] ?? list[0];
+}
+
+/**
+ * A stage that fits the status, taking turns by round, so every stage shows in every organisation: open claims filed or
+ * gathering evidence, claims in review in review, approved ones decided, paying or closed, rejected ones decided or closed.
+ */
+export function stageFor(status: Claim["status"], round: number): Stage {
+  if (status === "open") return pick(["filed", "gathering_evidence"], round);
+  if (status === "in review") return "in_review";
+  if (status === "approved") return pick(["decided", "paying", "closed"], round);
+  return pick(["decided", "closed"], round);
 }
 
 const day = (number: number): string => new Date(FIRST_DAY + number * DAY_MS).toISOString().slice(0, 10);
@@ -198,6 +212,8 @@ export function makePolicies(
       incidentOn: day(reported - (id % 6)),
       incidentPlace: pick(PLACES[product], damage),
       cause: pick(CAUSES_OF[product], damage),
+      // Each round of twelve policies holds one claim of each status.
+      stage: stageFor(status, Math.floor(index / 12)),
     });
   }
   return { policies, claims, assignments };
@@ -305,7 +321,7 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
       actorId: null,
       action: "claim.recorded",
       oldValues: null,
-      newValues: valuesOf("claim.recorded", { status: claim.status, decidedOn: claim.decidedOn, ownerId: claim.ownerId }),
+      newValues: valuesOf("claim.recorded", { status: claim.status, decidedOn: claim.decidedOn, ownerId: claim.ownerId, stage: claim.stage }),
       occurredAt: null,
     }),
   );

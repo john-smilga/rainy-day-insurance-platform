@@ -50,7 +50,7 @@ test("takes everything away first, then grants reading, and writing only of the 
     'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "made_up"',
     'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "made_up"',
     'GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel", "filed_by", "incident_on", "incident_place", "cause") ON "claims" TO "made_up"',
-    'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause") ON "claims" TO "made_up"',
+    'GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by", "owner_id", "incident_on", "incident_place", "cause", "stage") ON "claims" TO "made_up"',
     'GRANT INSERT ("id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by") ON "documents" TO "made_up"',
     'GRANT INSERT ("tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by") ON "claim_assignments" TO "made_up"',
     'GRANT USAGE ON SEQUENCE "claims_id_seq" TO "made_up"',
@@ -66,14 +66,20 @@ test("takes everything away first, then grants reading, and writing only of the 
 });
 
 test("on an older database, grants only the columns and sequences that exist", async () => {
-  const later = ["owner_id", "filed_by", "incident_on", "incident_place", "cause"];
+  const later = ["owner_id", "filed_by", "incident_on", "incident_place", "cause", "stage"];
   const older = ALL_COLUMNS.filter(({ table, column }) => table !== "claim_assignments" && !(table === "claims" && later.includes(column)));
   const { done, query } = fakeDatabase(["made_up"], older, ["claims_id_seq"]);
   await prepareApiUser(query, "made_up", async () => "unused");
   const grants = done.filter((sql) => sql.startsWith("GRANT"));
   expect(grants).toContain('GRANT INSERT ("tenant_id", "policy_id", "status", "description", "amount_cents", "reported_on", "channel") ON "claims" TO "made_up"');
   expect(grants).toContain('GRANT UPDATE ("status", "decision_note", "decided_on", "decided_by") ON "claims" TO "made_up"');
-  expect(grants.join()).not.toMatch(/claim_assignments|owner_id|filed_by|incident|cause/);
+  expect(grants.join()).not.toMatch(/claim_assignments|owner_id|filed_by|incident|cause|stage/);
+});
+
+test("lets the API's user change the stage of a claim, never set it on a new one", () => {
+  const writes = (privilege: "INSERT" | "UPDATE") => API_WRITES.filter((write) => write.table === "claims" && write.privilege === privilege).flatMap((write) => write.columns);
+  expect(writes("UPDATE")).toContain("stage");
+  expect(writes("INSERT")).not.toContain("stage");
 });
 
 test("undoes everything when a statement fails, so the user never keeps half of it", async () => {

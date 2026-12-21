@@ -197,6 +197,25 @@ describe("describeEntry", () => {
     expect(changed(null, null)).toEqual({ text: "Avery Made-up changed the incident details." });
   });
 
+  it("tells a move of the stage, with the stage it came from", () => {
+    const moved = (before: Record<string, unknown> | null, after: Record<string, unknown> | null) =>
+      say({ action: "claim.stage_changed", actor: { kind: "person", id: 3 }, before, after });
+    expect(moved({ stage: "filed" }, { stage: "gathering_evidence" })).toEqual({ text: "Avery Made-up moved the claim to Gathering evidence.", detail: "From Filed." });
+    expect(moved({ stage: "in_review" }, { stage: "decided" })).toEqual({ text: "Avery Made-up moved the claim to Decided.", detail: "From In review." });
+    expect(moved({ stage: "decided" }, { stage: "on_hold" })).toEqual({ text: "Avery Made-up moved the claim to On hold.", detail: "From Decided." });
+    expect(moved({ stage: "filed" }, {})).toEqual({ text: "Avery Made-up changed the stage." });
+    expect(moved(null, { stage: "closed" })).toEqual({ text: "Avery Made-up changed the stage." });
+    expect(moved({ stage: 3 }, { stage: "closed" })).toEqual({ text: "Avery Made-up changed the stage." });
+  });
+
+  it("tells the stage of the state when the history began, when the row has one", () => {
+    const system = { kind: "system" } as const;
+    expect(say({ action: "claim.recorded", actor: system, before: null, after: { status: "approved", ownerId: 4, stage: "paying" } }).detail).toBe(
+      "Status approved, stage Paying, owner Morgan Made-up.",
+    );
+    expect(say({ action: "claim.recorded", actor: system, before: null, after: { status: "open", ownerId: null } }).detail).toBe("Status open, owner Unassigned.");
+  });
+
   it("tells an action it does not know only by who", () => {
     expect(say({ action: "claim.renamed", before: null, after: null })).toEqual({ text: "Jordan Made-up changed the claim." });
   });
@@ -208,8 +227,8 @@ describe("describeEntry", () => {
 
   it("never shows a key or raw JSON", () => {
     const strange = { ownerId: { nested: "made-up" }, status: { kind: "x" }, decisionNote: ["x"], fileName: { name: "x" } };
-    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "made.up"]) {
-      const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 } }, after: { ...strange, incidentPlace: ["x"] } });
+    for (const action of ["claim.filed", "claim.decided", "claim.owner_changed", "document.uploaded", "claim.recorded", "document.recorded", "claim.details_changed", "claim.stage_changed", "made.up"]) {
+      const { text, detail = "" } = say({ action, before: { ...strange, cause: { x: 1 }, stage: { x: 1 } }, after: { ...strange, incidentPlace: ["x"], stage: ["x"] } });
       expect(`${text} ${detail}`).not.toMatch(/[{}[\]"]|ownerId|fileName|decisionNote|incidentPlace|cause:/);
     }
   });

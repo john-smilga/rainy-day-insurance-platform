@@ -51,6 +51,7 @@ const CLAIM: Claim = {
   deductibleCents: null,
   assignBy: null,
   decideBy: null,
+  stage: "filed",
 };
 
 const AT = new Date("2026-12-21T14:05:00.000Z");
@@ -77,6 +78,7 @@ const claimsWith = (): ClaimStore => ({
   take: vi.fn(async () => undefined),
   assign: vi.fn(async () => undefined),
   editDetails: vi.fn(async () => undefined),
+  moveStage: vi.fn(async () => undefined),
 });
 
 const NAMES: Record<number, string> = { 1: "Jordan Made-up", 3: "Avery Made-up", 4: "Morgan Made-up", 7: "Casey Made-up" };
@@ -163,6 +165,20 @@ describe("pickFields", () => {
       ...facts,
     });
     expect(pickFields("claim.details_changed", { cause: "flood", detailsVersion: 2, assignBy: "2026-12-02" })).toEqual({ cause: "flood" });
+  });
+
+  it("lets out only the stage of a move, and of the state when the history began", () => {
+    expect(Object.keys(HISTORY_FIELDS["claim.stage_changed"])).toEqual(["stage"]);
+    expect(Object.keys(HISTORY_FIELDS["claim.recorded"])).toEqual(["status", "ownerId", "stage"]);
+    expect(pickFields("claim.stage_changed", { stage: "in_review", status: "open" })).toEqual({ stage: "in_review" });
+    expect(pickFields("claim.recorded", { status: "open", ownerId: 3, stage: "gathering_evidence" })).toEqual({ status: "open", ownerId: 3, stage: "gathering_evidence" });
+    // The rows of 0010 hold no stage.
+    expect(pickFields("claim.recorded", { status: "open", ownerId: 3 })).toEqual({ status: "open", ownerId: 3 });
+  });
+
+  it("keeps a stage of the right form even when it is not known yet, and drops any other", () => {
+    for (const stage of ["in_review", "on_hold"]) expect(pickFields("claim.stage_changed", { stage })).toEqual({ stage });
+    for (const stage of ["In review", "../x", "in review", "_x", "x".repeat(41), null, 7]) expect(pickFields("claim.stage_changed", { stage })).toEqual({});
   });
 
   it("keeps a place of 200 code points and drops 201, keeps null, and keeps a cause of the right form even when it is not known yet", () => {

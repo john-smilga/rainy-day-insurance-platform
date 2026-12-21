@@ -28,7 +28,7 @@ export interface Counts {
 
 /**
  * The triggers that write the history. The seed turns them off and writes its own rows. The triggers that set the
- * deadlines and the version of the incident facts stay on.
+ * deadlines, the version of the incident facts and the stage stay on: the seed only inserts.
  */
 const AUDIT_TRIGGERS = [
   ["claims", "audit_claims_insert"],
@@ -147,6 +147,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           incident_on: "date",
           incident_place: "text",
           cause: "text",
+          stage: "text",
         },
         claims.map((claim) => ({
           id: claim.id,
@@ -163,6 +164,7 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
           incident_on: claim.incidentOn,
           incident_place: claim.incidentPlace,
           cause: claim.cause,
+          stage: claim.stage,
         })),
       );
       await insert(

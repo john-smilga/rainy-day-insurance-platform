@@ -6,9 +6,20 @@ export type Role = (typeof ROLES)[number];
 /**
  * `claims.edit`: may correct the incident facts of a claim that is not decided yet. `claims.own`: may be a claim's
  * owner, and may take a claim nobody owns. `claims.assign`: may give any claim of the organisation to anyone who may
- * own claims, take it away again, and list those people.
+ * own claims, take it away again, and list those people. `claims.stage`: may move a claim's stage before its decision.
+ * `claims.close`: may move a decided claim on, to paying or to closed.
  */
-export const PERMISSIONS = ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.assign"] as const;
+export const PERMISSIONS = [
+  "claims.view",
+  "claims.file",
+  "claims.edit",
+  "documents.upload",
+  "claims.decide",
+  "claims.own",
+  "claims.assign",
+  "claims.stage",
+  "claims.close",
+] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 /**
@@ -16,9 +27,9 @@ export type Permission = (typeof PERMISSIONS)[number];
  * apart from the people who decide claims.
  */
 const GRANTS: Record<Role, readonly Permission[]> = {
-  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own"],
-  adjuster: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own"],
-  manager: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign"],
+  handler: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage"],
+  adjuster: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage"],
+  manager: ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign", "claims.stage", "claims.close"],
   admin: ["claims.view"],
 };
 

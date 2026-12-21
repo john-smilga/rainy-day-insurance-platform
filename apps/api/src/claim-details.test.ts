@@ -43,6 +43,7 @@ const CLAIM: Claim = {
   deductibleCents: 100_000,
   assignBy: "2026-07-14",
   decideBy: "2026-08-02",
+  stage: "filed",
 };
 
 /** A store whose edit gives `edited`, and whose claim 4 of organisation 1 is `shown` when asked again. */
@@ -64,6 +65,7 @@ function storeOf({ edited, shown }: { edited?: Claim; shown?: Claim | undefined 
     take: vi.fn(noted("take", undefined)),
     assign: vi.fn(noted("assign", undefined)),
     editDetails: vi.fn(noted("editDetails", edited)),
+    moveStage: vi.fn(noted("moveStage", undefined)),
   };
   return { store, order };
 }

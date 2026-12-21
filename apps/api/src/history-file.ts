@@ -7,7 +7,7 @@ import { PIXEL_LIMIT, LONGEST_SIDE } from "./documents/clean-image.js";
 import { contentDisposition, SIZE_LIMIT, type StoredType } from "./documents/documents.js";
 import { apiError, type ErrorAnswer } from "./errors.js";
 import { type DocumentRecord, type HistoryEntry, type HistoryStore, personIdsOf, toEntries } from "./history.js";
-import { actorName, describeEntry, fileSize, kindOf, money, UNKNOWN } from "./history-sentences.js";
+import { actorName, describeEntry, fileSize, kindOf, money, stageLabel, UNKNOWN } from "./history-sentences.js";
 import { checkOrganisation, type FindOrganisation, readId } from "./organisations.js";
 
 /** How many rows are read, and written, at a time. */
@@ -78,6 +78,7 @@ export function headRows(claim: Claim, downloadedBy: string, now: Date): string 
     claimRow("Filed by", claim.filedBy ?? UNKNOWN),
     claimRow("Owner", claim.owner ?? "Unassigned"),
     claimRow("Status", STATUS_LABELS[claim.status]),
+    claimRow("Stage", stageLabel(claim.stage)),
   ];
   if (claim.status === "approved" || claim.status === "rejected") {
     rows.push(claimRow("Decided by", claim.decidedBy ?? UNKNOWN), claimRow("Decided on", claim.decidedOn ?? "Not recorded"));

@@ -65,6 +65,7 @@ const CLAIM: Claim = {
   deductibleCents: null,
   assignBy: null,
   decideBy: null,
+  stage: "filed",
 };
 
 const DOCUMENT: ClaimDocument = { id: DOCUMENT_ID, claimId: 4, fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: PDF.length, createdAt: "2026-12-01T10:00:00.000Z" };
@@ -82,6 +83,7 @@ function fakes() {
     take: vi.fn(async () => ({ ...CLAIM, owner: "Avery Example", ownerId: 3, assignedBy: "Avery Example", assignedOn: "2026-12-20" })),
     assign: vi.fn(async () => ({ ...CLAIM, owner: "Morgan Example", ownerId: 4, assignedBy: "Jordan Example", assignedOn: "2026-12-20" })),
     editDetails: vi.fn(async () => ({ ...CLAIM, cause: "flood", detailsVersion: 2 })),
+    moveStage: vi.fn(async () => ({ ...CLAIM, stage: "gathering_evidence" })),
   };
   const documents: DocumentStore = {
     list: vi.fn(async () => [DOCUMENT]),
@@ -189,6 +191,12 @@ const ROUTES: { method: "get" | "post" | "patch"; path: string; call: (app: App,
     call: (app, { cookie, csrf }) =>
       request(app).post("/api/v1/organisations/1/claims/4/assign").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ownerId: 4, currentOwnerId: null }),
   },
+  {
+    method: "post",
+    path: `${BASE}/claims/:claimId/stage`,
+    call: (app, { cookie, csrf }) =>
+      request(app).post("/api/v1/organisations/1/claims/4/stage").set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ stage: "gathering_evidence", currentStage: "filed" }),
+  },
   { method: "get", path: DOCUMENTS, call: (app, { cookie }) => request(app).get("/api/v1/organisations/1/claims/4/documents").set("Cookie", cookie) },
   {
     method: "post",
@@ -223,6 +231,7 @@ const EXPECTED: Record<string, Record<Role, number>> = {
   [`GET ${BASE}/claim-owners`]: { handler: 403, adjuster: 403, manager: 200, admin: 403 },
   [`POST ${BASE}/claims/:claimId/take`]: { handler: 200, adjuster: 200, manager: 403, admin: 403 },
   [`POST ${BASE}/claims/:claimId/assign`]: { handler: 403, adjuster: 403, manager: 200, admin: 403 },
+  [`POST ${BASE}/claims/:claimId/stage`]: { handler: 200, adjuster: 200, manager: 200, admin: 403 },
   [`GET ${DOCUMENTS}`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
   [`POST ${DOCUMENTS}`]: { handler: 201, adjuster: 201, manager: 201, admin: 403 },
   [`GET ${DOCUMENTS}/:documentId/content`]: { handler: 200, adjuster: 200, manager: 200, admin: 200 },
@@ -274,6 +283,17 @@ describe("the edit of the incident details", () => {
     const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
     expect(res?.status).toBe(403);
     expect(claims.editDetails).not.toHaveBeenCalled();
+    expect(claims.find).not.toHaveBeenCalled();
+  });
+});
+
+describe("the move of a stage", () => {
+  it("changes nothing for an admin", async () => {
+    const { app, claims } = fakes();
+    const route = ROUTES.find((item) => item.path.endsWith("/stage"));
+    const res = await route?.call(app, await signIn(app, PEOPLE.admin.email));
+    expect(res?.status).toBe(403);
+    expect(claims.moveStage).not.toHaveBeenCalled();
     expect(claims.find).not.toHaveBeenCalled();
   });
 });

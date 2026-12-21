@@ -10,6 +10,8 @@ const TABLE: [Role, Permission, boolean][] = [
   ["handler", "claims.decide", false],
   ["handler", "claims.own", true],
   ["handler", "claims.assign", false],
+  ["handler", "claims.stage", true],
+  ["handler", "claims.close", false],
   ["adjuster", "claims.view", true],
   ["adjuster", "claims.file", true],
   ["adjuster", "claims.edit", true],
@@ -17,6 +19,8 @@ const TABLE: [Role, Permission, boolean][] = [
   ["adjuster", "claims.decide", true],
   ["adjuster", "claims.own", true],
   ["adjuster", "claims.assign", false],
+  ["adjuster", "claims.stage", true],
+  ["adjuster", "claims.close", false],
   ["manager", "claims.view", true],
   ["manager", "claims.file", true],
   ["manager", "claims.edit", true],
@@ -24,6 +28,8 @@ const TABLE: [Role, Permission, boolean][] = [
   ["manager", "claims.decide", true],
   ["manager", "claims.own", false],
   ["manager", "claims.assign", true],
+  ["manager", "claims.stage", true],
+  ["manager", "claims.close", true],
   ["admin", "claims.view", true],
   ["admin", "claims.file", false],
   ["admin", "claims.edit", false],
@@ -31,6 +37,8 @@ const TABLE: [Role, Permission, boolean][] = [
   ["admin", "claims.decide", false],
   ["admin", "claims.own", false],
   ["admin", "claims.assign", false],
+  ["admin", "claims.stage", false],
+  ["admin", "claims.close", false],
 ];
 
 describe("can", () => {
@@ -39,16 +47,16 @@ describe("can", () => {
   });
 
   it("covers every role and permission in the table", () => {
-    expect(TABLE).toHaveLength(28);
+    expect(TABLE).toHaveLength(36);
     expect(TABLE).toHaveLength(ROLES.length * PERMISSIONS.length);
   });
 });
 
 describe("permissionsOf", () => {
   it.each([
-    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own"]],
-    ["adjuster", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own"]],
-    ["manager", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign"]],
+    ["handler", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.own", "claims.stage"]],
+    ["adjuster", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.own", "claims.stage"]],
+    ["manager", ["claims.view", "claims.file", "claims.edit", "documents.upload", "claims.decide", "claims.assign", "claims.stage", "claims.close"]],
     ["admin", ["claims.view"]],
   ] as const)("gives the %s its permissions in order", (role, permissions) => {
     expect(permissionsOf(role)).toEqual(permissions);
@@ -69,6 +77,11 @@ describe("rolesWith", () => {
 
   it("gives the roles that may correct the incident details: handler, adjuster and manager, never the admin", () => {
     expect(rolesWith("claims.edit")).toEqual(["handler", "adjuster", "manager"]);
+  });
+
+  it("gives the roles that may move a stage before the decision, and the manager alone after it", () => {
+    expect(rolesWith("claims.stage")).toEqual(["handler", "adjuster", "manager"]);
+    expect(rolesWith("claims.close")).toEqual(["manager"]);
   });
 });
 
