@@ -1,7 +1,7 @@
 // The history of changes. Triggers of the database write it, in the same transaction as each change; see the
 // migrations 0010_audit_log.sql, 0011_claim_file.sql, 0012_claim_stages.sql, 0013_claim_conditions.sql,
-// 0014_condition_library.sql, 0015_condition_evidence.sql and 0017_claim_notes.sql. The API only says who makes the change
-// and in which request.
+// 0014_condition_library.sql, 0015_condition_evidence.sql and 0017_claim_notes.sql. 0018_event_outbox.sql turns each row
+// into an event, in the same transaction too. The API only says who makes the change and in which request.
 
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";

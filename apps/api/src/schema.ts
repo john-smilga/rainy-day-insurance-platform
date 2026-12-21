@@ -448,3 +448,80 @@ export const auditLogStart = pgTable(
   },
   (table) => [check("audit_log_start_one_row", sql`${table.id} = 1`)],
 );
+
+/**
+ * The events of committed changes: one for each row of the history, written by a trigger on `audit_log` in the same
+ * transaction as the change, so a change never commits without its event. A relay publishes them. An event holds ids and
+ * the kind of change, never the changed values. No foreign keys, so neither a fill nor a deleted organisation is ever
+ * held up by it. The rules every writer keeps are in 0018_event_outbox.sql.
+ */
+export const eventOutbox = pgTable(
+  "event_outbox",
+  {
+    // The order of publishing. Never restarted, not even by the seed, so an id is never given twice.
+    id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "event_outbox_id_seq" }),
+    // The event's own id, on which every consumer drops a second delivery.
+    eventId: uuid("event_id").notNull(),
+    // The row of the history it came from. Not unique: a fill restarts the ids of the history, not those of the events.
+    auditId: bigint("audit_id", { mode: "number" }).notNull(),
+    tenantId: integer("tenant_id").notNull(),
+    // Empty for a change that belongs to no claim, such as one of the library.
+    claimId: integer("claim_id"),
+    // The action of the history row.
+    type: text().notNull(),
+    version: integer().notNull(),
+    // The message exactly as it is sent.
+    payload: jsonb().notNull(),
+    // The moment of the history row.
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    attempts: integer().notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    // The code of the last failure to publish, never its message.
+    lastError: text("last_error"),
+  },
+  (table) => [
+    unique("event_outbox_event_id").on(table.eventId),
+    index("event_outbox_audit_id").on(table.auditId),
+    // What waits to be published, oldest first.
+    index("event_outbox_unpublished").on(table.id).where(sql`${table.publishedAt} IS NULL`),
+    check("event_outbox_type", sql`${table.type} ~ '^[a-z]+(_[a-z]+)*\\.[a-z]+(_[a-z]+)*$'`),
+    check("event_outbox_version", sql`${table.version} >= 1`),
+    check("event_outbox_payload", sql`jsonb_typeof(${table.payload}) = 'object'`),
+    check("event_outbox_attempts", sql`${table.attempts} >= 0`),
+    check("event_outbox_last_error", sql`char_length(${table.lastError}) BETWEEN 1 AND 100`),
+  ],
+);
+
+/**
+ * Where the events begin: every row of the history above `last_audit_before` has exactly one event. One row, set by the
+ * migration and the seed; the moment is only shown.
+ */
+export const eventOutboxStart = pgTable(
+  "event_outbox_start",
+  {
+    id: integer().primaryKey(),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    lastAuditBefore: bigint("last_audit_before", { mode: "number" }).notNull(),
+  },
+  (table) => [check("event_outbox_start_one_row", sql`${table.id} = 1`)],
+);
+
+/**
+ * What the database needs of the consumers of its events: the lowest version of their handlers, and the last event the
+ * newest handlers leave alone. One row, written only by migrations; the seed leaves it as it is.
+ */
+export const eventConsumerRequirement = pgTable(
+  "event_consumer_requirement",
+  {
+    id: integer().primaryKey(),
+    handlersVersion: integer("handlers_version").notNull(),
+    // An id of `event_outbox`: events up to it are older than the newest handlers.
+    lastExcludedOutboxId: bigint("last_excluded_outbox_id", { mode: "number" }).notNull(),
+    setAt: timestamp("set_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    check("event_consumer_requirement_one_row", sql`${table.id} = 1`),
+    check("event_consumer_requirement_handlers_version", sql`${table.handlersVersion} >= 1`),
+  ],
+);

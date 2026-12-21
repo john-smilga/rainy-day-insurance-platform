@@ -1,4 +1,6 @@
+import type { PoolConfig } from "pg";
 import { type DatabaseConfig, readDatabaseConfig, readMainDatabaseConfig } from "./database-config.js";
+import { poolSettings } from "./database.js";
 import { checkSameDatabase } from "./migrations.js";
 
 /**
@@ -14,4 +16,18 @@ export function readSeedConfig(env: Record<string, string | undefined>): Databas
   const main = readMainDatabaseConfig(env);
   checkSameDatabase(main, readDatabaseConfig(env));
   return main;
+}
+
+/** The longest a whole fill may take. */
+export const SEED_TIME_LIMIT_MS = 5 * 60_000;
+
+/**
+ * A statement of the seed that waits this long for a lock fails with 55P03, and the whole fill runs again, instead of
+ * queueing behind a long reader or writer and holding up everyone behind it.
+ */
+export const SEED_LOCK_TIMEOUT_MS = 5_000;
+
+/** The settings of the seed's own connection: those of every connection, with the seed's time limit and lock timeout. */
+export function seedClientSettings(config: DatabaseConfig): PoolConfig {
+  return { ...poolSettings(config), query_timeout: SEED_TIME_LIMIT_MS, lock_timeout: SEED_LOCK_TIMEOUT_MS };
 }
