@@ -27,6 +27,8 @@ export interface Claim {
   reportedOn: string;
   channel: "web" | "phone" | "agent";
   decidedOn: string | null;
+  /** The id of the person who filed it, or nothing in an organisation without people. */
+  filedBy: number | null;
 }
 
 /** Someone who signs in, in one organisation. */
@@ -73,8 +75,17 @@ export function makeTenants({ tenants }: Size): Tenant[] {
   });
 }
 
-/** The policies of one tenant, with a claim for every third of them. */
-export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { policies: Policy[]; claims: Claim[] } {
+/**
+ * The filer of the claim at this position among a tenant's claims. The statuses repeat every four claims, so the turn
+ * moves on by one more after each round of people, and every person files claims of every status.
+ */
+function filerAt<T>(filers: readonly T[], position: number): T | undefined {
+  if (filers.length === 0) return undefined;
+  return filers[(position + Math.floor(position / filers.length)) % filers.length];
+}
+
+/** The policies of one tenant, with a claim for every third of them, each filed by one of the tenant's people. */
+export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size, filers: readonly Person[] = []): { policies: Policy[]; claims: Claim[] } {
   const policies: Policy[] = [];
   const claims: Claim[] = [];
   for (let index = 0; index < policiesPerTenant; index += 1) {
@@ -103,6 +114,7 @@ export function makePolicies(tenant: Tenant, { policiesPerTenant }: Size): { pol
       reportedOn: day(reported),
       channel: pick(CHANNELS, Math.floor(index / 3)),
       decidedOn: status === "approved" || status === "rejected" ? day(reported + 3 + (id % 20)) : null,
+      filedBy: filerAt(filers, claims.length)?.id ?? null,
     });
   }
   return { policies, claims };

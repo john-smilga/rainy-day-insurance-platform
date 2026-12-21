@@ -140,6 +140,83 @@ jobs:
             --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day rainy-day-api:check
           wait_for /health 200 "$healthy"
           wait_for /api/health/database 200 '^\{"status":"ok"\}$'
+      - name: The people migration over a filled database
+        run: |
+          # A second database on the same server, made as it was before the filers, then filled the old way and migrated.
+          as_main() { docker compose exec -T database psql -U rainy_day -d "${2:-rainy_day_upgrade}" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day_upgrade -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day_upgrade \
+              --env MAIN_DATABASE_URL=postgres://rainy_day:rainy_day@database:5432/rainy_day_upgrade rainy-day-api:check node dist/migrate.js
+          }
+          as_main 'CREATE DATABASE rainy_day_upgrade' rainy_day
+
+          # 1. Only the migrations up to 0006, so a later one never changes what this check starts from.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 6 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 6))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 7
+          test "$(find "$older" -name '*.sql' | wc -l)" -eq 7
+          # The image runs as another user, which must be able to read the copy.
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.columns WHERE table_name = 'claims' AND column_name = 'filed_by'")" = 0
+
+          # 2. Rows as the API before this step made them: two companies, one person each, a policy and two claims each.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name) VALUES (1, 1, 'jordan@example.com', 'Jordan Example'), (2, 2, 'riley@example.com', 'Riley Example')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 3000, '2026-01-02')"
+          as_main "INSERT INTO claims (id, tenant_id, policy_id, status, description, amount_cents, reported_on, channel, decided_on, decided_by, decision_note) VALUES (1, 1, 1, 'approved', 'Made-up leak', 5000, '2026-03-01', 'web', '2026-03-04', 1, 'Made-up note'), (2, 1, 1, 'open', 'Made-up hail', 6000, '2026-03-02', 'phone', NULL, NULL, NULL), (3, 2, 2, 'rejected', 'Made-up bite', 7000, '2026-03-03', 'agent', '2026-03-05', NULL, NULL), (4, 2, 2, 'in review', 'Made-up cold', 8000, '2026-03-04', 'web', NULL, NULL, NULL)"
+          as_main "SELECT setval('claims_id_seq', 5, false)"
+          before_columns='id, tenant_id, policy_id, status, description, amount_cents, reported_on, channel, decided_on, decided_by, decision_note'
+          before=$(as_main "SELECT $before_columns FROM claims ORDER BY id" | sha256sum)
+
+          # 3. The image's own migrations, with this step's.
+          migrate_with
+
+          # 4. Eight people, the claims as they were with no filer, the answers of the API, and an insert as the old API makes it.
+          test "$(as_main "SELECT string_agg(id || ' ' || email || ' ' || tenant_id || ' ' || name, ',' ORDER BY id) FROM people")" = '1 jordan@example.com 1 Jordan Example,2 riley@example.com 2 Riley Example,3 avery@example.com 1 Avery Example,4 morgan@example.com 1 Morgan Example,5 quinn@example.com 1 Quinn Example,6 taylor@example.com 2 Taylor Example,7 casey@example.com 2 Casey Example,8 drew@example.com 2 Drew Example'
+          test "$(as_main "SELECT $before_columns FROM claims ORDER BY id" | sha256sum)" = "$before"
+          test "$(as_main 'SELECT count(*) FROM claims WHERE filed_by IS NOT NULL')" = 0
+          docker run --rm -i --read-only --network rainy-day --env DATABASE_IN_DOCKER=true \
+            --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day_upgrade rainy-day-api:check node --input-type=module - <<'EOF'
+          import pg from "pg";
+          import { answerClaim, answerClaimList, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const parts = { find: createOrganisationLookup(query), store: createClaimStore(query) };
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          try {
+            const decided = await answerClaim("avery@example.com", "1", "1", parts);
+            ensure(decided.status === 200 && decided.body.filedBy === null && decided.body.decidedBy === "Jordan Example", "an older decided claim names no filer and keeps its decider");
+            const list = await answerClaimList("riley@example.com", "2", {}, parts);
+            ensure(list.status === 200 && list.body.data.map((claim) => claim.id).join() === "4,3", "a new person of the second company sees its claims");
+            ensure(list.body.data.every((claim) => claim.filedBy === null && claim.decidedBy === null), "older claims name no filer");
+            ensure((await answerClaim("taylor@example.com", "2", "2", parts)).status === 404, "a new person cannot see a claim of the other company");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          id=$(as_api "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel) SELECT tenant_id, id, 'open', 'Made-up claim filed the old way', 100, current_date, 'web' FROM policies WHERE tenant_id = 1 RETURNING id")
+          test "$(as_main "SELECT coalesce(filed_by::text, 'none') FROM claims WHERE id = $id")" = none
+
+          # 5. Gone again.
+          rm -rf "$older"
+          as_main 'DROP DATABASE rainy_day_upgrade' rainy_day
       - name: Fill the database twice with the same data
         run: |
           query() { docker compose exec -T database psql -U rainy_day -d rainy_day -tAc "$1"; }
@@ -149,7 +226,23 @@ jobs:
           docker exec api node dist/seed.js
           test "$(rows)" = "$first"
           test "$(query 'SELECT count(*) FROM policies')" = 500
-          test "$(query "SELECT string_agg(email || ' ' || tenant_id, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1,riley@example.com 2'
+          test "$(query "SELECT string_agg(email || ' ' || tenant_id, ',' ORDER BY id) FROM people")" = 'jordan@example.com 1,riley@example.com 2,avery@example.com 1,morgan@example.com 1,quinn@example.com 1,taylor@example.com 2,casey@example.com 2,drew@example.com 2'
+          # Every claim of the first two companies is filed by a person of its own, all four of them file, and the others name nobody.
+          test "$(query 'SELECT count(*) FROM claims LEFT JOIN people ON people.tenant_id = claims.tenant_id AND people.id = claims.filed_by WHERE claims.tenant_id IN (1, 2) AND people.id IS NULL')" = 0
+          test "$(query "SELECT string_agg(filers::text, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(DISTINCT filed_by) AS filers FROM claims WHERE tenant_id IN (1, 2) GROUP BY tenant_id) AS counted")" = '4,4'
+          test "$(query 'SELECT count(*) FROM claims WHERE tenant_id NOT IN (1, 2) AND filed_by IS NOT NULL')" = 0
+          # The database itself refuses a filer of another company, on the constraint that names the filer, and takes one of the same.
+          claim_by() {
+            docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc \
+              "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, filed_by) SELECT tenant_id, id, 'open', 'Made-up check of the filer', 100, current_date, (SELECT min(id) FROM people WHERE tenant_id = $1) FROM policies WHERE tenant_id = 1 ORDER BY id LIMIT 1 RETURNING id" 2>&1
+          }
+          if refused=$(claim_by 2); then echo "A filer of another company was taken." >&2; exit 1; fi
+          printf '%s\n' "$refused" | grep -q '^ERROR:  23503: '
+          printf '%s\n' "$refused" | grep -q '^CONSTRAINT NAME:  claims_filed_by$'
+          taken=$(claim_by 1)
+          test "$(query "SELECT filed_by FROM claims WHERE id = $taken")" = 1
+          query "DELETE FROM claims WHERE id = $taken"
+          test "$(rows)" = "$first"
           # The public overview counts policies only, and shows no claims.
           docker exec api node -e '
             fetch("http://127.0.0.1:4000/api/overview").then(async (response) => {
@@ -196,7 +289,8 @@ jobs:
           const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
           try {
             const people = makePeople(tenants);
-            ensure(people.length === 2, "two made-up people");
+            ensure(people.length === 8, "eight made-up people");
+            ensure([1, 2].every((id) => people.filter((person) => person.tenantId === id).length === 4), "four made-up people in each of the first two tenants");
             for (const person of people) {
               const organisation = await createOrganisationLookup(query)(person.email.toUpperCase());
               const tenant = tenants.find(({ id }) => id === person.tenantId);
@@ -243,21 +337,28 @@ jobs:
           const failures = [];
           const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
           try {
-            const riley = makePeople(tenants).find((person) => person.tenantId === 2);
+            const people = makePeople(tenants);
+            const filers = people.filter((person) => person.tenantId === 2);
+            const riley = filers.find((person) => person.email === "riley@example.com");
+            const taylor = filers.find((person) => person.email === "taylor@example.com");
             const own = String(riley.tenantId);
-            const { policies, claims } = makePolicies(tenants[1], size);
+            const { policies, claims } = makePolicies(tenants[1], size, filers);
             const newestFirst = [...claims].sort((a, b) => b.reportedOn.localeCompare(a.reportedOn) || b.id - a.id).map((claim) => claim.id);
+            const filerOf = new Map(claims.map((claim) => [claim.id, filers.find((person) => person.id === claim.filedBy)?.name]));
 
             const walked = [];
+            const named = [];
             let cursor;
             for (let page = 0; page < 20; page += 1) {
               const { status, body } = await answerClaimList(riley.email, own, { limit: "7", ...(cursor ? { cursor } : {}) }, parts);
               ensure(status === 200, "every page answers 200");
               walked.push(...body.data.map((claim) => claim.id));
+              named.push(...body.data.map((claim) => claim.filedBy === filerOf.get(claim.id) && typeof claim.filedBy === "string"));
               cursor = body.nextCursor;
               if (cursor === null) break;
             }
             ensure(JSON.stringify(walked) === JSON.stringify(newestFirst), "the pages hold every claim of the seed once, newest first");
+            ensure(named.length === claims.length && named.every(Boolean), "the pages name the filer of every claim as the seed made it");
 
             const approved = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
             ensure(approved.body.data.length === claims.filter((claim) => claim.status === "approved").length, "the filter gives every approved claim");
@@ -271,12 +372,19 @@ jobs:
             const body = { policyNumber: policies[1].policyNumber, description: "Made-up water in the made-up cellar", amountCents: 4_200 };
             const filed = await answerFiling(riley.email, own, body, parts);
             ensure(filed.status === 201 && filed.body.status === "open" && filed.body.channel === "web", "a filed claim is stored, open and from the web");
+            ensure(filed.body.filedBy === riley.name, "a filed claim names the person who filed it");
             ensure(filed.body.id > Math.max(...claims.map((claim) => claim.id), otherClaim.id), "a filed claim gets an id after those of the seed");
             const first = await answerClaimList(riley.email, own, { limit: "1" }, parts);
             ensure(first.body.data[0]?.id === filed.body.id, "a filed claim comes first in the list");
-            const { rows } = await query("SELECT tenant_id FROM claims WHERE id = $1", [filed.body.id]);
+            const { rows } = await query("SELECT tenant_id, filed_by FROM claims WHERE id = $1", [filed.body.id]);
             ensure(rows[0]?.tenant_id === riley.tenantId, "a filed claim is stored in the person's tenant");
+            ensure(rows[0]?.filed_by === riley.id, "a filed claim stores the id of the person who filed it");
             ensure(JSON.stringify(await createOverview(query)()) === before, "a filed claim leaves the public overview as it was");
+
+            const byTaylor = await answerFiling(taylor.email, own, { ...body, description: "Made-up hail on the made-up shed" }, parts);
+            ensure(byTaylor.status === 201 && byTaylor.body.filedBy === taylor.name, "another person of the organisation files as themselves");
+            const { rows: taylorRows } = await query("SELECT filed_by FROM claims WHERE id = $1", [byTaylor.body.id]);
+            ensure(taylorRows[0]?.filed_by === taylor.id, "the row names the other person who filed");
 
             const elsewhere = makePolicies(tenants[0], size).policies[0].policyNumber;
             ensure((await answerFiling(riley.email, own, { ...body, policyNumber: elsewhere }, parts)).status === 422, "a policy of another organisation is 422");
@@ -361,7 +469,7 @@ jobs:
           # The decision functions of the built API, as the API's own user, against the database the seed filled.
           docker exec -i api node --input-type=module - <<'EOF'
           import pg from "pg";
-          import { answerClaim, answerClaimList, answerDecision, createClaimStore } from "/app/dist/claims.js";
+          import { answerClaim, answerClaimList, answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
           import { poolSettings } from "/app/dist/database.js";
           import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
@@ -375,9 +483,11 @@ jobs:
           const failures = [];
           const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
           try {
-            const [jordan, riley] = makePeople(tenants);
+            const people = makePeople(tenants);
+            const [jordan, riley] = people;
+            const taylor = people.find((person) => person.email === "taylor@example.com");
             const own = String(riley.tenantId);
-            const { claims } = makePolicies(tenants[1], size);
+            const { policies, claims } = makePolicies(tenants[1], size);
             const undecided = claims.filter((claim) => ["open", "in review"].includes(claim.status));
             const seededDecision = claims.find((claim) => claim.status === "approved");
             const [first, ...rest] = undecided;
@@ -395,6 +505,18 @@ jobs:
             ensure(shown.body.status === "approved" && shown.body.decidedBy === riley.name && shown.body.decisionNote === note, "the detail shows the decision");
             const listed = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
             ensure(listed.body.data.some((claim) => claim.id === first.id && claim.decidedBy === riley.name), "the list shows the decision");
+
+            // One person files, another decides, and both are kept and shown everywhere.
+            const filed = await answerFiling(taylor.email, own, { policyNumber: policies[2].policyNumber, description: "Made-up flood in the made-up hall", amountCents: 7_700 }, parts);
+            ensure(filed.status === 201 && filed.body.filedBy === taylor.name, "taylor files a claim");
+            const decided = await answerDecision(riley.email, own, String(filed.body.id), "approved", {}, parts);
+            ensure(decided.status === 200 && decided.body.filedBy === taylor.name && decided.body.decidedBy === riley.name, "the decision names the filer and the decider");
+            const { rows: both } = await query("SELECT filed_by, decided_by FROM claims WHERE id = $1", [filed.body.id]);
+            ensure(both[0]?.filed_by === taylor.id && both[0]?.decided_by === riley.id, "the row keeps the filer and the decider apart");
+            const detail = await answerClaim(riley.email, own, String(filed.body.id), parts);
+            ensure(detail.body.filedBy === taylor.name && detail.body.decidedBy === riley.name, "the detail names the filer and the decider");
+            const newest = await answerClaimList(riley.email, own, { status: "approved", limit: "50" }, parts);
+            ensure(newest.body.data.some((claim) => claim.id === filed.body.id && claim.filedBy === taylor.name && claim.decidedBy === riley.name), "the list names the filer and the decider");
 
             const seeded = await answerClaim(riley.email, own, String(seededDecision.id), parts);
             ensure(seeded.body.decidedOn !== null && seeded.body.decidedBy === null && seeded.body.decisionNote === null, "a seeded decision names nobody");

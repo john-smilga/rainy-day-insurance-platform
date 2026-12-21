@@ -1,6 +1,6 @@
 # The sign-in of each environment: a user pool and one app client for the API. People sign in on the site's own page,
 # which sends the email and password to the API, and the API asks Cognito. Cognito's own pages are never used. Nobody
-# can sign up; each environment has two made-up people whose passwords are kept in Secrets Manager.
+# can sign up; each environment has a few made-up people whose passwords are kept in Secrets Manager.
 
 locals {
   # Like the databases, the sign-in stays while staging is switched off: its last version of the API names the client

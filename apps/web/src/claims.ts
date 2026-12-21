@@ -17,6 +17,8 @@ export interface Claim {
   /** Who decided: null for a claim decided before people could sign in. Missing from an older API. */
   decidedBy?: string | null;
   decisionNote?: string | null;
+  /** Who filed it: null for a claim filed before filers were recorded. Missing from an older API. */
+  filedBy?: string | null;
 }
 
 export interface ClaimPage {
@@ -56,8 +58,8 @@ export function isClaim(value: unknown): value is Claim {
   if (fields === undefined) return false;
   const texts = ["policyNumber", "product", "holderName", "description", "status", "reportedOn", "channel"];
   const decidedOn = fields.get("decidedOn");
-  // An older API has no decision fields, so they may be missing, but never of another type.
-  const optional = ["decidedBy", "decisionNote"].every((name) => isOptionalText(fields.get(name)));
+  // An older API has no decision or filer fields, so they may be missing, but never of another type.
+  const optional = ["decidedBy", "decisionNote", "filedBy"].every((name) => isOptionalText(fields.get(name)));
   return (
     Number.isInteger(fields.get("id")) &&
     Number.isInteger(fields.get("amountCents")) &&

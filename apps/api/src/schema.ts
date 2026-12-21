@@ -28,6 +28,24 @@ export const policies = pgTable(
   ],
 );
 
+/** The people who sign in, each in one organisation. The email is the one of their ID token, in lower case. */
+export const people = pgTable(
+  "people",
+  {
+    id: integer().primaryKey(),
+    tenantId: integer("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    email: text().notNull().unique(),
+    name: text().notNull(),
+  },
+  (table) => [
+    check("people_email", sql`${table.email} = lower(${table.email})`),
+    // Lets a claim name the person who filed it together with its tenant, which the database then checks.
+    unique("people_tenant_id_id").on(table.tenantId, table.id),
+  ],
+);
+
 export const claims = pgTable(
   "claims",
   {
@@ -46,10 +64,14 @@ export const claims = pgTable(
     // Who approved or rejected it. Empty while nobody has decided, and for claims decided before people could sign in.
     decidedBy: integer("decided_by").references(() => people.id),
     decisionNote: text("decision_note"),
+    // Who filed it, a person of the same organisation. Empty for claims filed before this column.
+    filedBy: integer("filed_by"),
   },
   (table) => [
     // A claim names its tenant too, and the database checks that it is the tenant of the policy.
     foreignKey({ name: "claims_policy", columns: [table.tenantId, table.policyId], foreignColumns: [policies.tenantId, policies.id] }),
+    // The person who filed it belongs to the tenant of the claim.
+    foreignKey({ name: "claims_filed_by", columns: [table.tenantId, table.filedBy], foreignColumns: [people.tenantId, people.id] }),
     // Lets the documents of a claim name its tenant, which the database then checks.
     unique("claims_tenant_id_id").on(table.tenantId, table.id),
     index("claims_tenant_id_policy_id").on(table.tenantId, table.policyId),
@@ -61,20 +83,6 @@ export const claims = pgTable(
     check("claims_amount_cents", sql`${table.amountCents} > 0`),
     check("claims_decision_note", sql`char_length(${table.decisionNote}) <= 1000`),
   ],
-);
-
-/** The people who sign in, each in one organisation. The email is the one of their ID token, in lower case. */
-export const people = pgTable(
-  "people",
-  {
-    id: integer().primaryKey(),
-    tenantId: integer("tenant_id")
-      .notNull()
-      .references(() => tenants.id),
-    email: text().notNull().unique(),
-    name: text().notNull(),
-  },
-  (table) => [check("people_email", sql`${table.email} = lower(${table.email})`)],
 );
 
 /** The files kept on a claim. The file itself is in the document store under a key made of the tenant, claim and id. */

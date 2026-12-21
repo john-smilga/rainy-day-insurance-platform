@@ -357,4 +357,12 @@ describe("a claim from the API", () => {
     expect(isClaim({ ...claimOf(7), decidedBy: 4 })).toBe(false);
     expect(isClaim({ ...claimOf(7), decisionNote: {} })).toBe(false);
   });
+
+  it("may name who filed it, or nobody, or come from an older API without the filer, but never as a number", () => {
+    expect("filedBy" in claimOf(7)).toBe(false);
+    expect(isClaim(claimOf(7))).toBe(true);
+    expect(isClaim({ ...claimOf(7), filedBy: null })).toBe(true);
+    expect(isClaim({ ...claimOf(7), filedBy: "Avery Made-up" })).toBe(true);
+    expect(isClaim({ ...claimOf(7), filedBy: 3 })).toBe(false);
+  });
 });

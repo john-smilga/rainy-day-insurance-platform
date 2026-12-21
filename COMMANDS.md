@@ -39,9 +39,9 @@ A local database whose tables are older than the migrations needs this once, bec
 
 ## Sign in
 
-On a computer there is no Cognito. The sign-in page takes `jordan@example.com` or `riley@example.com`, both with the password `local`. The API offers this only with `NODE_ENV` unset or `development`, and never on AWS.
+On a computer there is no Cognito. The sign-in page takes any of the made-up people, all with the password `local`: `jordan@example.com`, `avery@example.com`, `morgan@example.com` and `quinn@example.com` in the first company, `riley@example.com`, `taylor@example.com`, `casey@example.com` and `drew@example.com` in the second. The API offers this only with `NODE_ENV` unset or `development`, and never on AWS.
 
-On staging and production, two made-up people can sign in: `jordan@example.com` and `riley@example.com`. Each environment has its own passwords. This copies the password of one of them to the clipboard without showing it. Change `staging` and `jordan` as needed:
+On staging and production, the same eight made-up people can sign in. Each environment has its own passwords. This copies the password of one of them to the clipboard without showing it. Change `staging` and `jordan` as needed:
 
 ```
 aws secretsmanager get-secret-value --region us-east-1 --query SecretString --output text --secret-id "$(aws secretsmanager list-secrets --region us-east-1 --filters Key=name,Values=rainy-day-sign-in-staging-jordan- --query 'SecretList[0].ARN' --output text)" | pbcopy

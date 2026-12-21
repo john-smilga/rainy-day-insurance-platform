@@ -601,6 +601,18 @@ describe("the decision on a claim", () => {
     expect([olderNoDay.includes(NOT_RECORDED), olderNoDay.includes("Decided by")]).toEqual([true, false]);
   });
 
+  it("shows who filed it after how it was reported, not recorded for an older claim, and no row for an older API", () => {
+    const filed = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, filedBy: "Avery Made-up" } }} />);
+    expect(filed).toContain("Filed by");
+    expect(filed).toContain("Avery Made-up");
+    expect(filed.indexOf("Reported through")).toBeLessThan(filed.indexOf("Filed by"));
+    expect(filed.indexOf("Filed by")).toBeLessThan(filed.indexOf("Decided"));
+    const before = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, filedBy: null } }} />);
+    expect([before.includes("Filed by"), before.includes(NOT_RECORDED)]).toEqual([true, true]);
+    const older = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: CLAIM }} />);
+    expect([older.includes("Filed by"), older.includes(NOT_RECORDED)]).toEqual([false, false]);
+  });
+
   it("says a seeded decision came before sign-in, and leaves the row out for an older API", () => {
     const seeded = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, decidedBy: null, decisionNote: null } }} />);
     expect([seeded.includes(DECIDED_BEFORE_SIGN_IN), seeded.includes("Decision note")]).toEqual([true, false]);

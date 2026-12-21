@@ -21,6 +21,8 @@ export type Claim = {
   /** The name of the person who decided, or nothing while undecided and for claims decided before people could sign in. */
   decidedBy: string | null;
   decisionNote: string | null;
+  /** The name of the person who filed it, or nothing for claims filed before the filer was recorded. */
+  filedBy: string | null;
 };
 
 export type ClaimPage = { data: Claim[]; nextCursor: string | null };
@@ -155,8 +157,11 @@ export type ClaimStore = {
   /** Up to `limit` claims of one organisation, newest first, after the cursor. */
   list(organisationId: number, request: ListRequest): Promise<Claim[]>;
   find(organisationId: number, claimId: number): Promise<Claim | undefined>;
-  /** Stores the claim on the organisation's policy with that number. Nothing when it has no such policy. */
-  file(organisationId: number, claim: NewClaim, reportedOn: string): Promise<Claim | undefined>;
+  /**
+   * Stores the claim on the organisation's policy with that number, filed by the person of the organisation with this
+   * email. Nothing when it has no such policy or no such person.
+   */
+  file(organisationId: number, claim: NewClaim, reportedOn: string, filerEmail: string): Promise<Claim | undefined>;
   /**
    * Decides an undecided claim of the organisation, by the person of the organisation with this email. Nothing when no
    * claim changed: it is not there, it was already decided, or there is no such person.
@@ -177,13 +182,15 @@ const columns = (claims: string) => `
   ${claims}.channel,
   ${claims}.decided_on::text AS "decidedOn",
   deciders.name AS "decidedBy",
-  ${claims}.decision_note AS "decisionNote"
+  ${claims}.decision_note AS "decisionNote",
+  filers.name AS "filedBy"
 `;
 
-/** The policy of a claims row under this name, and the person who decided it, if anyone did. */
+/** The policy of a claims row under this name, the person who decided it, if anyone did, and the person who filed it. */
 const withPolicy = (claims: string) => `
   JOIN policies ON policies.tenant_id = ${claims}.tenant_id AND policies.id = ${claims}.policy_id
   LEFT JOIN people AS deciders ON deciders.tenant_id = ${claims}.tenant_id AND deciders.id = ${claims}.decided_by
+  LEFT JOIN people AS filers ON filers.tenant_id = ${claims}.tenant_id AND filers.id = ${claims}.filed_by
 `;
 
 const LIST = `
@@ -204,12 +211,14 @@ const FIND = `
   WHERE claims.tenant_id = $1 AND claims.id = $2
 `;
 
-// The policy is looked up inside the organisation, so a claim can only ever join a policy of its own tenant.
+// The policy and the person who files are looked up inside the organisation, so a claim can only ever join a policy and
+// a filer of its own tenant.
 const FILE = `
   WITH filed AS (
-    INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel)
-    SELECT policies.tenant_id, policies.id, 'open', $3::text, $4::int, $5::date, 'web'
+    INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by)
+    SELECT policies.tenant_id, policies.id, 'open', $3::text, $4::int, $5::date, 'web', people.id
     FROM policies
+    JOIN people ON people.tenant_id = policies.tenant_id AND people.email = $6
     WHERE policies.tenant_id = $1 AND policies.policy_number = $2
     RETURNING *
   )
@@ -247,6 +256,7 @@ const claimRow = z.object({
   decidedOn: z.string().nullable(),
   decidedBy: z.string().nullable(),
   decisionNote: z.string().nullable(),
+  filedBy: z.string().nullable(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
@@ -261,8 +271,8 @@ export function createClaimStore(query: Query): ClaimStore {
       const { rows } = await query(FIND, [organisationId, claimId]);
       return readRows(rows)[0];
     },
-    async file(organisationId, { policyNumber, description, amountCents }, reportedOn) {
-      const { rows } = await query(FILE, [organisationId, policyNumber, description, amountCents, reportedOn]);
+    async file(organisationId, { policyNumber, description, amountCents }, reportedOn, filerEmail) {
+      const { rows } = await query(FILE, [organisationId, policyNumber, description, amountCents, reportedOn, filerEmail.trim().toLowerCase()]);
       return readRows(rows)[0];
     },
     async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn) {
@@ -299,7 +309,7 @@ export async function answerClaim(email: string, organisationId: unknown, claimI
   return claim === undefined ? apiError("not_found") : { status: 200, body: claim };
 }
 
-/** Files a new claim, open and reported on the web today. */
+/** Files a new claim, open and reported on the web today, by the signed-in person. */
 export async function answerFiling(
   email: string,
   organisationId: unknown,
@@ -312,8 +322,10 @@ export async function answerFiling(
   const read = readNewClaim(body);
   if (!read.ok) return read.answer;
   const today = now().toISOString().slice(0, 10);
-  const claim = await store.file(checked.id, read.claim, today);
-  return claim === undefined ? apiError("unknown_policy", { field: "policyNumber" }) : { status: 201, body: claim };
+  const claim = await store.file(checked.id, read.claim, today, email);
+  if (claim !== undefined) return { status: 201, body: claim };
+  // Nothing filed: tell a person removed a moment ago from a policy number the organisation does not have.
+  return (await find(email)) === undefined ? apiError("no_organisation") : apiError("unknown_policy", { field: "policyNumber" });
 }
 
 /**
