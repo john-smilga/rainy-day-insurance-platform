@@ -35,6 +35,7 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   decidedOn: null,
   decidedBy: null,
   decisionNote: null,
+  filedBy: null,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -57,9 +58,10 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
         .slice(0, limit),
     ),
     find: vi.fn(async (tenant: number, id: number) => stored.find((row) => row.tenant === tenant && row.claim.id === id)?.claim),
-    file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string) => {
-      if (input.policyNumber !== "RD-00000001") return undefined;
-      const claim = { ...claimOf(stored.length + 1, reportedOn), ...input };
+    // Like the statement: only on the organisation's policy, and only by a person of it.
+    file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string, email: string) => {
+      if (input.policyNumber !== "RD-00000001" || email !== "riley@example.com") return undefined;
+      const claim = { ...claimOf(stored.length + 1, reportedOn), ...input, filedBy: "Riley Made-up" };
       stored.push({ tenant, claim });
       return claim;
     }),
@@ -250,15 +252,29 @@ describe("answerFiling", () => {
   it("stores an open claim of the person's organisation, reported today in UTC", async () => {
     const { store, stored } = memoryStore([]);
     const answer = await answerFiling("riley@example.com", "2", body, { find, store }, today);
-    expect(answer).toMatchObject({ status: 201, body: { ...body, status: "open", channel: "web", reportedOn: "2026-08-02", decidedOn: null } });
+    expect(answer).toMatchObject({ status: 201, body: { ...body, status: "open", channel: "web", reportedOn: "2026-08-02", decidedOn: null, filedBy: "Riley Made-up" } });
     expect(stored.map((row) => row.tenant)).toEqual([2]);
-    expect(store.file).toHaveBeenCalledWith(2, body, "2026-08-02");
+    expect(store.file).toHaveBeenCalledWith(2, body, "2026-08-02", "riley@example.com");
   });
 
-  it("answers 422 for a policy the organisation does not have", async () => {
+  it("answers 422 for a policy the organisation does not have, while the person is still found", async () => {
     const { store } = memoryStore([]);
     const answer = await answerFiling("riley@example.com", "2", { ...body, policyNumber: "RD-99999999" }, { find, store }, today);
     expect(answer).toMatchObject({ status: 422, body: { error: { code: "unknown_policy", field: "policyNumber" } } });
+  });
+
+  it("answers 403 when nothing was filed because the person was removed a moment ago", async () => {
+    const { store, stored } = memoryStore([]);
+    let asked = 0;
+    // Found for the check before filing, gone when asked again after it.
+    const removed: FindOrganisation = async () => {
+      asked += 1;
+      return asked === 1 ? { id: 2, name: "Puddle Mutual" } : undefined;
+    };
+    const answer = await answerFiling("removed@example.com", "2", body, { find: removed, store }, today);
+    expect(answer).toMatchObject({ status: 403, body: { error: { code: "no_organisation" } } });
+    expect(asked).toBe(2);
+    expect(stored).toEqual([]);
   });
 
   it("answers 400 for a wrong body, and stores nothing", async () => {
@@ -402,11 +418,14 @@ describe("createClaimStore", () => {
     expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2");
   });
 
-  it("files on a policy of the organisation, looked up by its number", async () => {
+  it("files on a policy of the organisation, looked up by its number, by a person of the organisation", async () => {
     const { store, asked } = recording();
-    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02");
-    expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02"]);
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", " Riley@Example.com ");
+    expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02", "riley@example.com"]);
     expect(asked[0]?.sql).toContain("WHERE policies.tenant_id = $1 AND policies.policy_number = $2");
+    expect(asked[0]?.sql).toContain("JOIN people ON people.tenant_id = policies.tenant_id AND people.email = $6");
+    expect(asked[0]?.sql).toContain("filed_by)");
+    expect(asked[0]?.sql).toContain("'web', people.id");
   });
 
   it("decides one undecided claim of the organisation in one statement, by a person of the organisation", async () => {
@@ -422,6 +441,30 @@ describe("createClaimStore", () => {
     const { store, asked } = recording();
     await store.find(2, 4);
     expect(asked[0]?.sql).toContain("LEFT JOIN people AS deciders ON deciders.tenant_id = claims.tenant_id AND deciders.id = claims.decided_by");
+  });
+
+  it("names who filed, from the organisation's own people, in every answer", async () => {
+    const { store, asked } = recording();
+    await store.find(2, 4);
+    await store.list(2, { status: null, after: undefined, limit: 21 });
+    await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02", "riley@example.com");
+    await store.decide(2, 4, { status: "approved", note: null }, "riley@example.com", "2026-08-02");
+    const [found, listed, filed, decided] = asked.map(({ sql }) => sql);
+    for (const [sql, name] of [
+      [found, "claims"],
+      [listed, "claims"],
+      [filed, "filed"],
+      [decided, "decided"],
+    ] as const) {
+      expect(sql).toContain(`LEFT JOIN people AS filers ON filers.tenant_id = ${name}.tenant_id AND filers.id = ${name}.filed_by`);
+      expect(sql).toContain('filers.name AS "filedBy"');
+    }
+  });
+
+  it("reads the filer's name, or nothing for a claim from before filers were recorded", async () => {
+    expect(await recording([{ ...row, filedBy: "Riley Made-up" }]).store.find(2, 4)).toMatchObject({ filedBy: "Riley Made-up" });
+    expect(await recording([{ ...row, filedBy: null }]).store.find(2, 4)).toMatchObject({ filedBy: null });
+    await expect(recording([{ ...row, filedBy: 7 }]).store.find(2, 4)).rejects.toThrow();
   });
 
   it("fails on a row of another shape", async () => {

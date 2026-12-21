@@ -25,19 +25,23 @@ const CLAIM: Claim = {
   decidedOn: null,
   decidedBy: null,
   decisionNote: null,
+  filedBy: "Jordan Made-up",
 };
 
 /** Claim 6 of organisation 1, approved by Jordan. */
 const DECIDED: Claim = { ...CLAIM, id: 6, status: "approved", decidedOn: "2026-07-20", decidedBy: "Jordan Made-up", decisionNote: "The made-up vet bill checks out." };
 
-/** One open and one decided claim in organisation 1, and filing works on its policy only. */
+/** The names of the people the fake store knows, by email. */
+const NAMES: Record<string, string> = { "jordan@example.com": "Jordan Made-up", "riley@example.com": "Riley Made-up" };
+
+/** One open and one decided claim in organisation 1, and filing works on its policy only, filed by the given person. */
 function oneClaim(): ClaimStore {
   const claims = [CLAIM, DECIDED];
   return {
     list: vi.fn(async (tenant: number) => (tenant === 1 ? claims : [])),
     find: vi.fn(async (tenant: number, id: number) => (tenant === 1 ? claims.find((claim) => claim.id === id) : undefined)),
-    file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string) =>
-      tenant === 1 && input.policyNumber === CLAIM.policyNumber ? { ...CLAIM, ...input, id: 501, reportedOn, channel: "web" } : undefined,
+    file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string, email: string) =>
+      tenant === 1 && input.policyNumber === CLAIM.policyNumber ? { ...CLAIM, ...input, id: 501, reportedOn, channel: "web", filedBy: NAMES[email] ?? null } : undefined,
     ),
     decide: vi.fn(async (tenant: number, id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }, _email: string, decidedOn: string) =>
       tenant === 1 && id === CLAIM.id ? { ...CLAIM, status, decidedOn, decidedBy: "Jordan Made-up", decisionNote: note } : undefined,
@@ -109,6 +113,14 @@ describe("the claim routes", () => {
     expect(list.body.data[0]).toMatchObject({ decidedBy: null, decisionNote: null });
   });
 
+  it("names who filed a claim, in the list and the detail", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app);
+    const list = await request(app).get(LIST).set("Cookie", cookie);
+    const detail = await request(app).get(`${LIST}/4`).set("Cookie", cookie);
+    expect([list.body.data[0].filedBy, detail.body.filedBy]).toEqual(["Jordan Made-up", "Jordan Made-up"]);
+  });
+
   it("names the wrong input of a list", async () => {
     const app = appWith();
     const { cookie } = await signIn(app);
@@ -137,8 +149,25 @@ describe("the claim routes", () => {
     const app = appWith(claims);
     const { cookie, csrf } = await signIn(app);
     const res = await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(NEW);
-    expect([res.status, res.body]).toEqual([201, expect.objectContaining({ ...NEW, id: 501, status: "open", channel: "web" })]);
-    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/));
+    expect([res.status, res.body]).toEqual([201, expect.objectContaining({ ...NEW, id: 501, status: "open", channel: "web", filedBy: "Jordan Made-up" })]);
+    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), "jordan@example.com");
+  });
+
+  it.each([
+    ["of the same organisation", "avery@example.com", "Avery Example", 3],
+    ["of another organisation", "riley@example.com", "Riley Example", 2],
+  ])("files as the signed-in person even when the body names another person %s", async (_name, email, name, id) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app)
+      .post(LIST)
+      .set("Cookie", cookie)
+      .set("X-CSRF-Token", csrf)
+      .send({ ...NEW, filedBy: name, filedById: id, email });
+    expect([res.status, res.body.filedBy]).toEqual([201, "Jordan Made-up"]);
+    expect(claims.file).toHaveBeenCalledTimes(1);
+    expect(claims.file).toHaveBeenCalledWith(1, NEW, expect.any(String), "jordan@example.com");
   });
 
   it("refuses a filing without the CSRF token, and stores nothing", async () => {

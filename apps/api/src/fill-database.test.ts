@@ -13,7 +13,7 @@ function fakeDatabase(failAt?: string) {
 
 test("fills the tables in one go and counts the rows", async () => {
   const { done, query } = fakeDatabase();
-  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 2, policies: 60, claims: 20 });
+  expect(await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 })).toEqual({ tenants: 2, people: 8, policies: 60, claims: 20 });
   expect(done[0]).toBe("BEGIN");
   expect(done.slice(1, 6)).toEqual(["DELETE FROM documents", "DELETE FROM claims", "DELETE FROM policies", "DELETE FROM people", "DELETE FROM tenants"]);
   expect(done.slice(-2)).toEqual(["SELECT setval('claims_id_seq', coalesce(max(id),", "COMMIT"]);
@@ -44,4 +44,24 @@ test("seeded claims that are decided name nobody who decided, and carry no note"
   await fillDatabase(query, { tenants: 1, policiesPerTenant: 30 });
   expect(claimInserts.length).toBeGreaterThan(0);
   for (const sql of claimInserts) expect(sql).not.toMatch(/decided_by|decision_note/);
+});
+
+test("seeded claims name the person who filed them", async () => {
+  const claimInserts: { sql: string; rows: unknown }[] = [];
+  const query: Query = async (sql, values) => {
+    if (sql.startsWith("INSERT INTO claims")) claimInserts.push({ sql, rows: JSON.parse(String(values?.[0])) });
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 2, policiesPerTenant: 30 });
+  expect(claimInserts).toHaveLength(2);
+  const people = [
+    [1, 3, 4, 5],
+    [2, 6, 7, 8],
+  ];
+  claimInserts.forEach(({ sql, rows }, index) => {
+    expect(sql).toMatch(/INSERT INTO claims \([^)]*filed_by[^)]*\)/);
+    expect(sql).toContain("filed_by integer");
+    expect(Array.isArray(rows)).toBe(true);
+    for (const row of rows as { filed_by: unknown }[]) expect(people[index]).toContain(row.filed_by);
+  });
 });

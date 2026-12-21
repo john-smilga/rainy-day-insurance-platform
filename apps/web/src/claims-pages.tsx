@@ -416,6 +416,8 @@ export function ClaimDetails({ outcome, onRetry }: { outcome: Outcome<Claim> | "
     ["Amount", money(claim.amountCents)],
     ["Reported", claim.reportedOn],
     ["Reported through", claim.channel],
+    // An older API names no filer, so the row is left out rather than guessed.
+    ...(claim.filedBy === undefined ? [] : [["Filed by", claim.filedBy ?? NOT_RECORDED] satisfies [string, ReactNode]]),
     // The status says whether it was decided; an old decision may have no day.
     ["Decided", isUndecided(claim) ? "Not yet" : (claim.decidedOn ?? NOT_RECORDED)],
   ];

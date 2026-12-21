@@ -117,8 +117,8 @@ run "the_made_up_people_get_no_email_and_their_passwords_are_kept" {
   command = plan
 
   assert {
-    condition     = keys(aws_cognito_user.made_up) == ["production jordan", "production riley", "staging jordan", "staging riley"]
-    error_message = "Each environment needs its two made-up people."
+    condition     = keys(aws_cognito_user.made_up) == ["production avery", "production casey", "production drew", "production jordan", "production morgan", "production quinn", "production riley", "production taylor", "staging avery", "staging casey", "staging drew", "staging jordan", "staging morgan", "staging quinn", "staging riley", "staging taylor"]
+    error_message = "Each environment needs its made-up people."
   }
 
   assert {
@@ -191,7 +191,7 @@ run "staging_keeps_its_sign_in_while_it_is_switched_off" {
 
   assert {
     condition = (
-      keys(aws_cognito_user.made_up) == ["production jordan", "production riley", "staging jordan", "staging riley"] &&
+      keys(aws_cognito_user.made_up) == ["production avery", "production casey", "production drew", "production jordan", "production morgan", "production quinn", "production riley", "production taylor", "staging avery", "staging casey", "staging drew", "staging jordan", "staging morgan", "staging quinn", "staging riley", "staging taylor"] &&
       keys(aws_secretsmanager_secret.sign_in_person) == keys(aws_cognito_user.made_up) &&
       aws_cognito_user_pool.main["staging"].tags["Environment"] == "staging"
     )
