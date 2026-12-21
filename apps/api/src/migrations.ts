@@ -2,8 +2,10 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { escapeIdentifier, escapeLiteral } from "pg";
 import { z } from "zod";
 import type { DatabaseConfig } from "./database-config.js";
-import { errorCode } from "./database.js";
 import type { Query } from "./fill-database.js";
+
+// The retry on a lock, which the seed shares, is still found here by the migration and its tests.
+export { LOCK_ERRORS, MIGRATION_ATTEMPTS, originalError, type RetrySettings, retryOnLock, retryWaitMs } from "./lock-retry.js";
 
 /** What PostgreSQL stores instead of a password (SCRAM, RFC 5803), so the password itself is never in SQL or in its log. */
 export function passwordVerifier(password: string, salt: Buffer = randomBytes(16), rounds = 4096): string {
@@ -133,6 +135,11 @@ const NOTE_GUARD = [["claim_notes", "claim_notes_no_update"]] as const;
 
 /** The guard's own function, which must be there with the table. */
 const NOTE_GUARD_FUNCTIONS = ["public.claim_note_no_update()"] as const;
+
+/** The function and trigger that turn each row of the history into an event, held to the same rules once the outbox is there. */
+const OUTBOX_FUNCTIONS = ["public.audit_log_outbox()"] as const;
+
+const OUTBOX_TRIGGERS = [["audit_log", "audit_log_outbox"]] as const;
 
 const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
 
@@ -337,6 +344,26 @@ const NOTE_SETUP = `
     ${allOn(NOTE_GUARD)} AS "guardOn"
 `;
 
+const outboxPresence = z.object({ outboxTable: z.boolean(), otherTables: z.boolean(), functions: z.boolean(), outboxRan: z.boolean() });
+
+// Whether the outbox's migration ran comes from its moment in the journal ($1), nothing when the journal lacks it.
+const OUTBOX_PRESENCE = `
+  SELECT
+    to_regclass('public.event_outbox') IS NOT NULL AS "outboxTable",
+    to_regclass('public.event_outbox_start') IS NOT NULL AND to_regclass('public.event_consumer_requirement') IS NOT NULL AS "otherTables",
+    ${allThere(OUTBOX_FUNCTIONS)} AS functions,
+    $1::bigint IS NOT NULL AND EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= $1::bigint) AS "outboxRan"
+`;
+
+const outboxAnswers = z.object({ callsFunction: z.boolean(), functionsSafe: z.boolean(), triggersOn: z.boolean() });
+
+const OUTBOX_SETUP = `
+  SELECT
+    ${callsAny(OUTBOX_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(OUTBOX_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(OUTBOX_TRIGGERS)} AS "triggersOn"
+`;
+
 const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
 
 /**
@@ -348,7 +375,10 @@ const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean
  * them. Those of the library are asked for once its table is there. Once the migration of the links of documents to
  * conditions has run (`evidenceMigration`), their table and the count of a condition's links must be there; before
  * that, they are asked for once their table is. The notes follow the same rule with their own migration
- * (`noteMigration`). Throws naming the first rule that fails, never a value.
+ * (`noteMigration`), and so do the outbox of the events, its starting point and the requirement of its consumers
+ * (`outboxMigration`), whose trigger and function are held to the rules of the history. The API's user may only read
+ * the outbox: the exact list of its column grants already leaves it no write. Throws naming the first rule that fails,
+ * never a value.
  */
 export async function checkAuditSetup(
   query: Query,
@@ -357,6 +387,7 @@ export async function checkAuditSetup(
   conditionMigration: number | undefined,
   evidenceMigration: number | undefined,
   noteMigration: number | undefined,
+  outboxMigration: number | undefined,
 ): Promise<void> {
   if (auditMigration === undefined) return;
   const { rows } = await query(
@@ -389,6 +420,17 @@ export async function checkAuditSetup(
   if (answers.callsFunction) fail("the API's user can call a function of the history");
   if (!answers.functionsSafe) fail("a function of the history is not owned by the main user with a fixed search path");
   if (!answers.triggersOn) fail("a trigger of the history is missing or off");
+  // The events follow the history alone. A database migrated up to a migration before the outbox has none of it yet; one
+  // that ran it has it all.
+  const outbox = outboxPresence.parse((await query(OUTBOX_PRESENCE, [outboxMigration ?? null])).rows[0]);
+  if (outbox.outboxRan && (!outbox.outboxTable || !outbox.otherTables)) fail("a table of the events is missing");
+  if (outbox.outboxTable) {
+    if (!outbox.functions) fail("the function of the events is missing");
+    const evented = outboxAnswers.parse((await query(OUTBOX_SETUP, [user])).rows[0]);
+    if (evented.callsFunction) fail("the API's user can call the function of the events");
+    if (!evented.functionsSafe) fail("the function of the events is not owned by the main user with a fixed search path");
+    if (!evented.triggersOn) fail("the trigger of the events is missing or off");
+  }
   // A database migrated up to a migration before the conditions has none of these yet, nor anything that came after them.
   const conditions = conditionPresence.parse((await query(CONDITION_PRESENCE, [conditionMigration ?? null])).rows[0]);
   if (!conditions.conditionTable) {
@@ -456,6 +498,9 @@ export const EVIDENCE_MIGRATION = "0015_condition_evidence";
 /** The migration that makes the notes. */
 export const NOTE_MIGRATION = "0017_claim_notes";
 
+/** The migration that makes the outbox of the events. */
+export const OUTBOX_MIGRATION = "0018_event_outbox";
+
 /** The moment of the migration that makes the history, from Drizzle's journal, or nothing when the journal lacks it. */
 export const auditMigrationMoment = (contents: unknown) => migrationMoment(contents, AUDIT_MIGRATION);
 
@@ -467,6 +512,9 @@ export const evidenceMigrationMoment = (contents: unknown) => migrationMoment(co
 
 /** The moment of the migration that makes the notes, from Drizzle's journal, or nothing when the journal lacks it. */
 export const noteMigrationMoment = (contents: unknown) => migrationMoment(contents, NOTE_MIGRATION);
+
+/** The moment of the migration that makes the outbox, from Drizzle's journal, or nothing when the journal lacks it. */
+export const outboxMigrationMoment = (contents: unknown) => migrationMoment(contents, OUTBOX_MIGRATION);
 
 const sameList = (first: readonly string[], second: readonly string[]) => JSON.stringify(first.toSorted()) === JSON.stringify(second.toSorted());
 
@@ -496,46 +544,4 @@ export function checkSameDatabase(main: DatabaseConfig, api: DatabaseConfig): vo
   const place = (config: DatabaseConfig) => [config.kind, config.host, config.kind === "local" ? config.port : 5432, config.database].join(" ");
   if (place(main) !== place(api)) throw new Error("DATABASE_URL and MAIN_DATABASE_URL must lead to the same database.");
   if (main.user === api.user) throw new Error("The API must not use the main user of the database.");
-}
-
-/** Drizzle wraps the error of the database in one of its own, whose text holds the SQL. */
-export function originalError(error: unknown): unknown {
-  return error instanceof Error && error.cause !== undefined ? error.cause : error;
-}
-
-/** The errors of a migration run that only met a lock of someone else: a deadlock, or a lock not taken in time. */
-export const LOCK_ERRORS = ["40P01", "55P03"] as const;
-
-/** The most runs of a migration, the first included. */
-export const MIGRATION_ATTEMPTS = 5;
-
-/** The wait before run `attempt` + 1: about 0.5, 1, 2 and 4 seconds, each a quarter shorter or longer at random. */
-export const retryWaitMs = (attempt: number, random: number) => Math.round(500 * 2 ** (attempt - 1) * (0.75 + random * 0.5));
-
-export type RetrySettings = {
-  /** Waits this many milliseconds. */
-  wait: (ms: number) => Promise<void>;
-  /** A number from 0 up to 1. */
-  random: () => number;
-  /** A run that met a lock is about to run again. */
-  onRetry: (attempt: number, code: string, waitMs: number) => void;
-};
-
-/**
- * Runs `run` again when it failed only because of a lock, up to the most runs, after a growing wait. Every run of the
- * migration changes the tables in one transaction and the rights in another, so a failed run leaves nothing behind.
- * Any other error, and a lock error of the last run, is given back as it was.
- */
-export async function retryOnLock<T>(run: () => Promise<T>, { wait, random, onRetry }: RetrySettings): Promise<T> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await run();
-    } catch (error) {
-      const code = errorCode(originalError(error));
-      if (attempt >= MIGRATION_ATTEMPTS || !LOCK_ERRORS.some((lockError) => lockError === code)) throw error;
-      const waitMs = retryWaitMs(attempt, random());
-      onRetry(attempt, code, waitMs);
-      await wait(waitMs);
-    }
-  }
 }

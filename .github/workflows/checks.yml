@@ -262,6 +262,9 @@ jobs:
               for table in tenants people policies claims claim_assignments condition_templates claim_conditions condition_documents claim_notes; do query "SELECT * FROM $table ORDER BY id"; done
               query "SELECT id, tenant_id, actor_type, actor_id, action, entity_type, entity_id, claim_id, old_values, new_values, request_id, CASE WHEN actor_type = 'system' THEN NULL ELSE occurred_at END FROM audit_log ORDER BY id"
               query 'SELECT last_claim_before, last_audit_before FROM audit_log_start'
+              # The seed empties the outbox but never restarts its numbers, so after a seed there is nothing to compare.
+              query 'SELECT * FROM event_outbox ORDER BY id'
+              query 'SELECT last_audit_before FROM event_outbox_start'
             } | sha256sum
           }
           # The rules the history must keep, as plain questions. One line per broken rule, with its count; nothing when all hold.
@@ -490,6 +493,27 @@ jobs:
             SELECT 'row by a person of another organisation', count(*) FROM audit_log AS a
             WHERE a.actor_type = 'person' AND NOT EXISTS (SELECT 1 FROM people WHERE people.tenant_id = a.tenant_id AND people.id = a.actor_id)
             UNION ALL
+            -- Every row of the history above the start of the events has exactly one event, which names it as it is: its
+            -- organisation, claim, action and moment, version 1, and a message with its id, kinds and ids, never its values.
+            SELECT 'audit row without exactly one event', count(*) FROM audit_log AS a, event_outbox_start AS s
+            WHERE a.id > s.last_audit_before
+              AND (
+                SELECT count(*) FROM event_outbox AS e
+                WHERE e.audit_id = a.id AND e.tenant_id = a.tenant_id AND e.claim_id IS NOT DISTINCT FROM a.claim_id AND e.type = a.action
+                  AND e.occurred_at = a.occurred_at AND e.version = 1
+                  AND (e.payload ->> 'id') = e.event_id::text AND (e.payload -> 'version') = '1'::jsonb
+                  AND (e.payload ->> 'auditId') = a.id::text AND (e.payload ->> 'type') = a.action
+                  AND (e.payload -> 'tenantId') = to_jsonb(a.tenant_id) AND (e.payload -> 'claimId') = coalesce(to_jsonb(a.claim_id), 'null'::jsonb)
+                  AND (e.payload -> 'entity') = jsonb_build_object('type', a.entity_type, 'id', a.entity_id)
+                  AND (e.payload -> 'actor') = jsonb_build_object('type', a.actor_type, 'id', a.actor_id)
+              ) <> 1
+            UNION ALL
+            SELECT 'event without its audit row', count(*) FROM event_outbox AS e
+            WHERE NOT EXISTS (
+              SELECT 1 FROM audit_log AS a
+              WHERE a.id = e.audit_id AND a.tenant_id = e.tenant_id AND a.claim_id IS NOT DISTINCT FROM e.claim_id AND a.action = e.type AND a.occurred_at = e.occurred_at
+            )
+            UNION ALL
             SELECT 'row with a key outside its action', count(*) FROM audit_log AS a, fields
             WHERE NOT (fields.lists ? a.action)
               OR EXISTS (
@@ -548,7 +572,12 @@ jobs:
           test "$recorded" -le "$(query 'SELECT last_claim_before FROM audit_log_start')"
           corrected="UPDATE claims SET incident_place = 'Made-up first place' WHERE id = $recorded; UPDATE claims SET incident_place = 'Made-up second place' WHERE id = $recorded"
           test -z "$(audit_problems_after "$corrected")"
-          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $recorded)")" = 'claim whose version differs from its history: 1'
+          # The row of the correction came from a trigger after the start of the events, so its event is left without it too.
+          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $recorded)" | sort)" = \
+            "$(printf '%s\n' 'claim whose version differs from its history: 1' 'event without its audit row: 1' | sort)"
+          test "$(rows)" = "$first"
+          # And a change written with the trigger of the events off is a row of the history without its event.
+          audit_problems_after "ALTER TABLE audit_log DISABLE TRIGGER audit_log_outbox; $corrected" | grep -Fxq 'audit row without exactly one event: 2'
           test "$(rows)" = "$first"
           # The checks below change rows only inside a transaction they undo, so nothing of them stays, not even history.
           as_main_verbose() { docker compose exec -T database psql -U rainy_day -d rainy_day -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
@@ -623,11 +652,16 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE actor_type = 'unknown' OR request_id IS NOT NULL")" = 0
           test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O,audit_log_outbox O'
           # The two partial indexes of the task list, each with its condition. The quotes inside are left out for the shell.
           test "$(query "SELECT string_agg(replace(indexdef, chr(39), ''), ' | ' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('claim_conditions_open_tenant_id_owner_id_due_on', 'claims_undecided_tenant_id_owner_id_decide_by')")" = 'CREATE INDEX claim_conditions_open_tenant_id_owner_id_due_on ON public.claim_conditions USING btree (tenant_id, owner_id, due_on, id) WHERE (status = open::text) | CREATE INDEX claims_undecided_tenant_id_owner_id_decide_by ON public.claims USING btree (tenant_id, owner_id, decide_by, id) WHERE (status = ANY (ARRAY[open::text, in review::text]))'
           test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
           test "$(query 'SELECT last_audit_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM audit_log')"
+          # The seed's history never becomes events, and every later row of the history will have its own.
+          test "$(query 'SELECT count(*) FROM event_outbox')" = 0
+          test "$(query 'SELECT last_audit_before FROM event_outbox_start')" = "$(query 'SELECT max(id) FROM audit_log')"
+          # The requirement of the consumers is the migrations', which the seed leaves as it is.
+          test "$(query "SELECT handlers_version || ' ' || last_excluded_outbox_id FROM event_consumer_requirement")" = '1 0'
 
           # The conditions of the seed: only in the first two companies, every status and both kinds in the first, never an
           # approved claim held up, and undecided claims both with and without one that holds them up. The guards are on.
@@ -988,7 +1022,9 @@ jobs:
           # version no longer matches its history. Undone at once.
           corrected="UPDATE claims SET incident_place = 'Made-up first place' WHERE id = $open_claim; UPDATE claims SET incident_place = 'Made-up second place' WHERE id = $open_claim"
           test -z "$(audit_problems_after "$corrected" "$database")"
-          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $open_claim)" "$database")" = 'claim whose version differs from its history: 1'
+          # The row of the correction came from a trigger after the start of the events, so its event is left without it too.
+          test "$(audit_problems_after "$corrected; DELETE FROM audit_log WHERE id = (SELECT min(id) FROM audit_log WHERE action = 'claim.details_changed' AND claim_id = $open_claim)" "$database" | sort)" = \
+            "$(printf '%s\n' 'claim whose version differs from its history: 1' 'event without its audit row: 1' | sort)"
 
           # 10. Running the migration again changes nothing, and its checks of the history still pass.
           test -z "$(audit_problems "$database")"
@@ -1651,6 +1687,206 @@ jobs:
           test "$(everything)" = "$before"
 
           # 9. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
+      - name: The event-outbox migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_event_outbox_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for the API's user with this error code, with no row of history and no event written.
+          refused() {
+            local answer before
+            before=$(as_main 'SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')
+            if answer=$(as_api_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+            test "$(as_main 'SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')" = "$before"
+          }
+          # The image with both users of this database, running the command it is given.
+          image() {
+            docker run --rm --read-only --network rainy-day "${@:2}" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node "dist/$1.js"
+          }
+          migrate_with() { image migrate "$@"; }
+          # A write of the API naming a person and a request, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true), set_config('rainy_day.request_id', '${3:-}', true); $2; COMMIT"; }
+          # After the history row $1: each new row of the history has exactly one event, written in its own transaction.
+          one_event_each() {
+            test "$(as_main "SELECT count(*) FROM event_outbox WHERE audit_id > $1")" = "$(as_main "SELECT count(*) FROM audit_log WHERE id > $1")"
+            test "$(as_main "SELECT count(*) FROM audit_log AS a WHERE a.id > $1 AND (SELECT count(*) FROM event_outbox AS e WHERE e.audit_id = a.id AND e.xmin::text = a.xmin::text) <> 1")" = 0
+          }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0017, as the API of the notes left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 17 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 17))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 18
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'event%'")" = 0
+
+          # 2. Made-up rows, written as that API writes them: two companies, four people, a policy each, two claims, a
+          # condition moved to received, a document and a note.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler'), (4, 1, 'morgan@example.com', 'Morgan Example', 'adjuster')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01'), (2, 2, 'RD-90000002', 'pet', 'Bruno Mistral', 1500, '2026-01-02')"
+          filing() { echo "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause) VALUES (${2:-1}, ${2:-1}, 'open', 'Made-up claim', 5000, '2026-03-01', 'web', ${1:-3}, '2026-02-28', 'Made-up Lane 1, Drizzleton', 'theft') RETURNING id"; }
+          file() { as_api "$(named "${1:-3}" "$(filing "$@")" "${3:-}")" | tail -n 1; }
+          condition_row() { echo "INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, created_by) VALUES (1, $1, 'Made-up police report', 'Made-up reason', 3) RETURNING id"; }
+          document_row() { echo "INSERT INTO documents (id, tenant_id, claim_id, file_name, content_type, size_bytes, uploaded_by) VALUES ('$2', 1, $1, 'made-up-quote.pdf', 'application/pdf', 100, 3)"; }
+          claim=$(file)
+          file 2 2 > /dev/null
+          condition=$(as_api "$(named 3 "$(condition_row "$claim")")" | tail -n 1)
+          as_api "$(named 4 "UPDATE claim_conditions SET status = 'received' WHERE id = $condition")"
+          as_api "$(named 3 "$(document_row "$claim" 2c4e6a8b-1d3f-4a5b-8c7d-9e0f1a2b3c4d)")"
+          as_api "$(named 3 "INSERT INTO claim_notes (tenant_id, claim_id, author_id, body) VALUES (1, $claim, 3, 'Made-up note before the events')")"
+          history_before=$(as_main 'SELECT max(id) FROM audit_log')
+
+          # 3. The image's full migration: no events for the history that is there, which the start of the events says; the
+          # consumers need the first handlers and leave nothing alone.
+          migrate_with
+          test "$(as_main 'SELECT max(id) FROM audit_log')" = "$history_before"
+          test "$(as_main 'SELECT count(*) FROM event_outbox')" = 0
+          test "$(as_main 'SELECT last_audit_before FROM event_outbox_start')" = "$history_before"
+          test "$(as_main "SELECT handlers_version || ' ' || last_excluded_outbox_id FROM event_consumer_requirement")" = '1 0'
+          test "$(as_main "SELECT tgname || ' ' || tgenabled::text FROM pg_trigger WHERE tgname = 'audit_log_outbox'")" = 'audit_log_outbox O'
+          test -z "$(audit_problems "$database")"
+
+          # 4. As the API's user, a filing, a move of a condition and an upload each write one event per row of the history,
+          # in the same transaction, naming the row, the person and the request, and never a value.
+          request=3e5a7c9b-2d4f-4b6a-8c1e-5f7a9b2c4d6e
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          new_claim=$(file 3 1 "$request")
+          one_event_each "$last"
+          test "$(as_main "SELECT string_agg(type || ' ' || claim_id || ' ' || (payload ->> 'requestId') || ' ' || (payload -> 'actor')::text || ' ' || (payload -> 'entity')::text, ',') FROM event_outbox WHERE audit_id > $last")" = \
+            "claim.filed $new_claim $request {\"id\": 3, \"type\": \"person\"} {\"id\": \"$new_claim\", \"type\": \"claim\"}"
+          test "$(as_main "SELECT count(*) FROM event_outbox AS e JOIN audit_log AS a ON a.id = e.audit_id WHERE e.audit_id > $last AND (e.payload ->> 'auditId') = a.id::text AND (e.payload ->> 'id') = e.event_id::text")" = 1
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          other_condition=$(as_api "$(named 3 "$(condition_row "$new_claim")")" | tail -n 1)
+          as_api "$(named 4 "UPDATE claim_conditions SET status = 'received' WHERE id = $other_condition")"
+          as_api "$(named 3 "$(document_row "$new_claim" 4d6f8b0c-3e5a-4c7b-9d2e-6f8a0b1c2d3e)")"
+          one_event_each "$last"
+          test "$(as_main "SELECT string_agg(type, ',' ORDER BY id) FROM event_outbox WHERE audit_id > $last")" = 'condition.added,condition.status_changed,document.uploaded'
+          test "$(as_main "SELECT count(*) FROM event_outbox WHERE payload::text LIKE '%Made-up%' OR payload::text LIKE '%made-up%' OR payload::text LIKE '%received%'")" = 0
+          # The moment is in UTC, whatever the time zone of the session that wrote the change.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "BEGIN; SET LOCAL TIME ZONE 'Pacific/Auckland'; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '3', true); $(filing 3 1); COMMIT" > /dev/null
+          one_event_each "$last"
+          test "$(as_main "SELECT (e.payload ->> 'occurredAt') LIKE '%Z' AND (e.payload ->> 'occurredAt')::timestamptz = a.occurred_at FROM event_outbox AS e JOIN audit_log AS a ON a.id = e.audit_id WHERE e.audit_id > $last")" = t
+          test -z "$(audit_problems "$database")"
+
+          # 5. A write that is undone, or refused, leaves no row of the history and no event.
+          counts=$(as_main 'SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')
+          as_api "$(named 3 "$(filing 3 1)" | sed 's/COMMIT$/ROLLBACK/')" > /dev/null
+          test "$(as_main 'SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')" = "$counts"
+          refused "$(named 3 "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, filed_by) VALUES (1, 999999, 'open', 'Made-up claim', 5000, '2026-03-01', 3)")" 23503
+          # An event that cannot be written undoes its change: with a made-up failure on the outbox, a valid filing as the
+          # API's user leaves no claim, no row of the history and no event. The failure is removed again after.
+          as_main "CREATE FUNCTION made_up_refuse_event() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'made-up failure of an event'; END; \$\$"
+          as_main 'CREATE TRIGGER made_up_refuse_event BEFORE INSERT ON event_outbox FOR EACH ROW EXECUTE FUNCTION made_up_refuse_event()'
+          counts=$(as_main 'SELECT count(*) FROM claims UNION ALL SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')
+          if answer=$(as_api_verbose "$(named 3 "$(filing 3 1)")"); then echo "A change went through without its event." >&2; exit 1; fi
+          printf '%s\n' "$answer" | grep -q "^ERROR:  P0001: made-up failure of an event"
+          test "$(as_main 'SELECT count(*) FROM claims UNION ALL SELECT count(*) FROM audit_log UNION ALL SELECT count(*) FROM event_outbox')" = "$counts"
+          as_main 'DROP TRIGGER made_up_refuse_event ON event_outbox'
+          as_main 'DROP FUNCTION made_up_refuse_event()'
+          # The API's user may only read the events: no write, no number of its own, no call of the trigger's function.
+          as_api 'SELECT count(*) FROM event_outbox' > /dev/null
+          refused "INSERT INTO event_outbox (event_id, audit_id, tenant_id, type, version, payload, occurred_at) VALUES (gen_random_uuid(), 1, 1, 'claim.filed', 1, '{}', now())" 42501
+          refused 'UPDATE event_outbox SET published_at = now()' 42501
+          refused 'DELETE FROM event_outbox' 42501
+          refused 'TRUNCATE event_outbox' 42501
+          refused 'UPDATE event_outbox_start SET last_audit_before = 0' 42501
+          refused 'UPDATE event_consumer_requirement SET handlers_version = 2' 42501
+          refused "SELECT nextval('event_outbox_id_seq')" 42501
+          refused 'SELECT public.audit_log_outbox()' 42501
+          test "$(as_main "SELECT has_function_privilege('rainy_day_api', 'public.audit_log_outbox()', 'EXECUTE')")" = f
+
+          # 6. Every message passes the image's own check of an event of version 1.
+          test "$(as_main "SELECT count(DISTINCT type) FROM event_outbox")" = 4
+          # Counted first: a query inside the pipe below would read the messages meant for the check.
+          events=$(as_main 'SELECT count(*) FROM event_outbox')
+          as_main 'SELECT json_agg(payload ORDER BY id) FROM event_outbox' | docker run --rm -i --read-only rainy-day-api:check node --input-type=module -e '
+            import { isEventV1 } from "/app/dist/events/event.js";
+            let text = "";
+            for await (const chunk of process.stdin) text += chunk;
+            const payloads = JSON.parse(text);
+            process.exit(payloads.length > 0 && payloads.length === Number(process.argv[1]) && payloads.every(isEventV1) ? 0 : 1);
+          ' "$events"
+
+          # 7. Running the migration again changes nothing, and its checks of the trigger and its function still pass.
+          everything() {
+            for table in tenants claims claim_conditions documents claim_notes audit_log event_outbox event_outbox_start event_consumer_requirement; do as_main "SELECT * FROM $table ORDER BY id"; done
+            as_main 'SELECT last_value FROM event_outbox_id_seq'
+          }
+          before=$(everything | sha256sum)
+          migrate_with
+          test "$(everything | sha256sum)" = "$before"
+
+          # 8. Once this migration is in its journal, a release refuses a database without the outbox, with its trigger off,
+          # or whose function the API's user may call, naming what is wrong. Each is put back after.
+          refuses_setup() {
+            local answer
+            if answer=$(migrate_with 2>&1); then echo "The migration passed without: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "$1"
+          }
+          as_main 'ALTER TABLE event_outbox RENAME TO made_up_outbox'
+          refuses_setup 'a table of the events is missing'
+          as_main 'ALTER TABLE made_up_outbox RENAME TO event_outbox'
+          as_main 'ALTER TABLE audit_log DISABLE TRIGGER audit_log_outbox'
+          refuses_setup 'the trigger of the events is missing or off'
+          as_main 'ALTER TABLE audit_log ENABLE TRIGGER audit_log_outbox'
+          as_main 'GRANT EXECUTE ON FUNCTION public.audit_log_outbox() TO rainy_day_api'
+          refuses_setup 'can call the function of the events'
+          as_main 'REVOKE EXECUTE ON FUNCTION public.audit_log_outbox() FROM rainy_day_api'
+          migrate_with
+          test "$(everything | sha256sum)" = "$before"
+
+          # 9. The numbers of the events never start again: after two fills, a new change gets one above every earlier.
+          highest=$(as_main 'SELECT max(id) FROM event_outbox')
+          # The first fill meets a lock held for 7 seconds: it waits 5, fails with 55P03, and runs again until it gets it.
+          as_main 'BEGIN; LOCK TABLE audit_log IN ACCESS SHARE MODE; SELECT pg_sleep(7); COMMIT' < /dev/null > /dev/null &
+          holder=$!
+          sleep 1
+          image seed | tee "$RUNNER_TEMP/seed-on-lock.log"
+          wait "$holder"
+          jq --exit-status --slurp 'any(.[]; .code == "55P03" and .message == "the seed met a lock and runs again") and any(.[]; .message == "filled the database")' "$RUNNER_TEMP/seed-on-lock.log"
+          image seed
+          test "$(as_main 'SELECT count(*) FROM event_outbox')" = 0
+          test "$(as_main 'SELECT last_audit_before FROM event_outbox_start')" = "$(as_main 'SELECT max(id) FROM audit_log')"
+          test "$(as_main "SELECT handlers_version || ' ' || last_excluded_outbox_id FROM event_consumer_requirement")" = '1 0'
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          file > /dev/null
+          one_event_each "$last"
+          test "$(as_main 'SELECT min(id) FROM event_outbox')" -gt "$highest"
+          test -z "$(audit_problems "$database")"
+
+          # 10. A fill by an older seed, which knows no outbox, played twice by hand: it starts the history's numbers again
+          # with the trigger of the events on and leaves the events there. Two events then name the same row of the
+          # history, which is taken, and a filing after it works. The next fill by this seed empties the events again.
+          highest=$(as_main 'SELECT max(id) FROM event_outbox')
+          older_seed="BEGIN; TRUNCATE audit_log RESTART IDENTITY; INSERT INTO audit_log (tenant_id, actor_type, action, entity_type, entity_id, claim_id, new_values) SELECT tenant_id, 'system', 'claim.recorded', 'claim', id::text, id, jsonb_build_object('status', claims.status) FROM claims WHERE claims.tenant_id = 1 ORDER BY claims.id LIMIT 1; COMMIT"
+          as_main "$older_seed"
+          as_main "$older_seed"
+          test "$(as_main 'SELECT count(*) FROM event_outbox WHERE audit_id = 1')" = 2
+          test "$(as_main "SELECT count(*) FROM event_outbox WHERE id <= $highest")" -gt 0
+          file > /dev/null
+          image seed
+          test "$(as_main 'SELECT count(*) FROM event_outbox')" = 0
+          file > /dev/null
+          test "$(as_main 'SELECT min(id) FROM event_outbox')" -gt "$highest"
+          test -z "$(audit_problems "$database")"
+
+          # 11. Gone again.
           rm -rf "$older"
           query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
@@ -4432,7 +4668,13 @@ jobs:
             return { id, answer: await duringRequest(id, work) };
           };
           const lastId = async () => Number((await asMain("SELECT coalesce(max(id), 0) AS id FROM audit_log"))[0].id);
-          const rowsAfter = async (id) => asMain("SELECT * FROM audit_log WHERE id > $1 ORDER BY id", [id]);
+          // After every write, exactly as many new events as new rows of the history, one naming each; after a refused one, neither.
+          const rowsAfter = async (id) => {
+            const rows = await asMain("SELECT * FROM audit_log WHERE id > $1 ORDER BY id", [id]);
+            const events = await asMain("SELECT audit_id FROM event_outbox WHERE audit_id > $1 ORDER BY audit_id", [id]);
+            ensure(isDeepStrictEqual(events.map((event) => event.audit_id), rows.map((row) => row.id)), `the rows of the history after ${id} have one event each`);
+            return rows;
+          };
           const count = async (sql, values) => Number((await asMain(sql, values))[0].n);
           const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
           try {
@@ -4815,7 +5057,7 @@ jobs:
           test "$(query 'SELECT started_at FROM audit_log_start')" = "$start_before"
           query 'DROP TRIGGER made_up_refuse ON audit_log_start'
           query 'DROP FUNCTION made_up_refuse()'
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claim_notes_insert O,audit_claims_insert O,audit_claims_update O,audit_condition_documents_insert O,audit_condition_documents_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O,audit_log_outbox O'
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'claim_conditions_guard'")" = O
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = O
           test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'condition_documents_%'")" = 'condition_documents_guard O,condition_documents_step_insert O,condition_documents_step_update O'

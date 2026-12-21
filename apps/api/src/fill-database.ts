@@ -43,9 +43,10 @@ export interface Counts {
 }
 
 /**
- * The triggers that write the history, and the guards of the conditions and of the links of documents. The seed turns
- * them off and writes its own rows: seeded conditions of decided claims are already in their end state, and the seed
- * writes their history itself. It makes no links, as it has no documents, so the evidence steps are off with them. The
+ * The triggers that write the history and its events, and the guards of the conditions and of the links of documents.
+ * The seed turns them off and writes its own rows: seeded conditions of decided claims are already in their end state,
+ * and the seed writes their history itself. Its history never becomes events, so a fill never sends anything about
+ * made-up past changes. It makes no links, as it has no documents, so the evidence steps are off with them. The
  * triggers that set the deadlines, the version of the incident facts and the stage, the guard of approvals, the
  * version of library entries and the guard that refuses a change of a note stay on: the seed only inserts claims,
  * entries and notes.
@@ -65,6 +66,7 @@ const AUDIT_TRIGGERS = [
   ["condition_documents", "condition_documents_step_insert"],
   ["condition_documents", "condition_documents_step_update"],
   ["claim_notes", "audit_claim_notes_insert"],
+  ["audit_log", "audit_log_outbox"],
 ] as const;
 
 async function insertAuditEntries(query: Query, entries: readonly AuditEntry[], timed: boolean): Promise<void> {
@@ -110,6 +112,9 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
   try {
     for (const [table, trigger] of AUDIT_TRIGGERS) await query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
     await query("TRUNCATE audit_log RESTART IDENTITY");
+    // The events go with the history, but their numbers go on: an id of the outbox is never given twice, so a starting
+    // point written as one stays right across fills.
+    await query("TRUNCATE event_outbox");
     // The seed signs in as the main user, the only one who may empty tables and the history. Links of documents first,
     // then documents, changes of owner, conditions and notes: they point at claims, people and library entries. The
     // files stay in the store, as made-up uploads nothing points at any more.
@@ -323,6 +328,12 @@ export async function fillDatabase(query: Query, size: Size): Promise<Counts> {
        SELECT 1, now(), $1, (SELECT coalesce(max(id), 0) FROM audit_log)
        ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at, last_claim_before = excluded.last_claim_before, last_audit_before = excluded.last_audit_before`,
       [lastClaim],
+    );
+    // Every row of the history above the seed's own will have its event.
+    await query(
+      `INSERT INTO event_outbox_start (id, started_at, last_audit_before)
+       SELECT 1, now(), (SELECT coalesce(max(id), 0) FROM audit_log)
+       ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at, last_audit_before = excluded.last_audit_before`,
     );
     // The seed gives its own ids, so the next claim a person files gets the one after the highest. A restart, unlike
     // setval, is undone with the transaction. PostgreSQL takes no parameters here; both are whole numbers made here.

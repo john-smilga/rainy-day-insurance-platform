@@ -390,6 +390,10 @@ Never run a release, a rollback or a Terraform apply on a computer while another
 
 Wait until ECS has finished and look at what runs, with step 2. If the older version runs, the switch happened: find out why the check failed, and do not go back further because of it. If the version from before still runs, start again at 2. If another one runs, it is a new decision.
 
+### Filling a database after going back
+
+Every change also writes an event, since the migration `0018_event_outbox`. Fill a database only with an image of an API from that migration on, as `pnpm aws:up` does with the newest `main`. A fill by an older image knows nothing of the events: nothing fails, but it leaves the old events in place and turns its own made-up history into new ones. The next fill with a newer image empties them again.
+
 ### The pause
 
 After going back, merges still release the API to staging, but no longer to production. Their production jobs fail and say why. The web app is still released, so check every change to it against the API that runs on production before approving it.

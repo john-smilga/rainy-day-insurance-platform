@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import { fillDatabase, readSize, type Query } from "./fill-database.js";
+import { retryOnLock } from "./lock-retry.js";
 
 function fakeDatabase(failAt?: string) {
   const done: string[] = [];
@@ -29,7 +31,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
     // note, every claim's state, and every entry of the library.
     auditEntries: 20 + 18 + 24 + 8 + 12 + 20 + 20,
   });
-  expect(done.slice(0, 16)).toEqual([
+  expect(done.slice(0, 18)).toEqual([
     "BEGIN",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
@@ -45,10 +47,13 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
     "ALTER TABLE claim_notes",
+    "ALTER TABLE audit_log",
     "TRUNCATE audit_log RESTART",
+    // Without a restart: the numbers of the events go on.
+    "TRUNCATE event_outbox",
   ]);
   // The links first: they point at documents and conditions.
-  expect(done.slice(16, 26)).toEqual([
+  expect(done.slice(18, 28)).toEqual([
     "DELETE FROM condition_documents",
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
@@ -73,6 +78,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
       "INSERT INTO claim_notes",
       "INSERT INTO audit_log",
       "INSERT INTO audit_log_start",
+      "INSERT INTO event_outbox_start",
     ]),
   );
   expect(inserts.lastIndexOf("INSERT INTO claim_assignments")).toBeGreaterThan(inserts.indexOf("INSERT INTO claims"));
@@ -84,8 +90,9 @@ test("fills the tables in one go, with the history off and on again, and counts 
   expect(inserts.indexOf("INSERT INTO audit_log")).toBe(inserts.indexOf("INSERT INTO claim_notes") + 1);
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
   expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
-  expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
-  expect(done.slice(-21)).toEqual([
+  expect(inserts.at(-2)).toBe("INSERT INTO audit_log_start");
+  expect(inserts.at(-1)).toBe("INSERT INTO event_outbox_start");
+  expect(done.slice(-22)).toEqual([
     "ALTER SEQUENCE claims_id_seq",
     "ALTER SEQUENCE claim_assignments_id_seq",
     "ALTER SEQUENCE claim_conditions_id_seq",
@@ -106,6 +113,7 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE condition_documents",
     "ALTER TABLE condition_documents",
     "ALTER TABLE claim_notes",
+    "ALTER TABLE audit_log",
     "COMMIT",
   ]);
   expect(done.some((sql) => sql.includes("setval"))).toBe(false);
@@ -136,6 +144,7 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_insert",
     "ALTER TABLE condition_documents DISABLE TRIGGER condition_documents_step_update",
     "ALTER TABLE claim_notes DISABLE TRIGGER audit_claim_notes_insert",
+    "ALTER TABLE audit_log DISABLE TRIGGER audit_log_outbox",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
@@ -150,6 +159,7 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_insert",
     "ALTER TABLE condition_documents ENABLE TRIGGER condition_documents_step_update",
     "ALTER TABLE claim_notes ENABLE TRIGGER audit_claim_notes_insert",
+    "ALTER TABLE audit_log ENABLE TRIGGER audit_log_outbox",
   ]);
   // The guard of approvals, the version of library entries and the guard of the notes stay on: the seed only inserts
   // claims, entries and notes.
@@ -177,12 +187,81 @@ test("turns exactly the triggers of the history and the guard of the conditions 
   expect(start?.sql).toContain("(SELECT coalesce(max(id), 0) FROM audit_log)");
 });
 
+test("empties the events with the history, never restarting their numbers, and starts them after the seed's history", async () => {
+  const said: string[] = [];
+  await fillDatabase(
+    async (sql) => {
+      said.push(sql);
+      return { rows: [] };
+    },
+    { tenants: 2, policiesPerTenant: 30 },
+  );
+  const at = (sql: string) => said.indexOf(sql);
+  // The seed's history never becomes events: the trigger is off before the history is emptied, and on again after.
+  expect(at("ALTER TABLE audit_log DISABLE TRIGGER audit_log_outbox")).toBeLessThan(at("TRUNCATE audit_log RESTART IDENTITY"));
+  expect(at("TRUNCATE event_outbox")).toBe(at("TRUNCATE audit_log RESTART IDENTITY") + 1);
+  expect(said.filter((sql) => /event_outbox/.test(sql) && /RESTART|setval/.test(sql))).toEqual([]);
+  const start = said.findIndex((sql) => sql.startsWith("INSERT INTO event_outbox_start"));
+  expect(start).toBeGreaterThan(said.findIndex((sql) => sql.startsWith("INSERT INTO audit_log_start")));
+  expect(start).toBeLessThan(at("ALTER TABLE audit_log ENABLE TRIGGER audit_log_outbox"));
+  expect(said[start]).toContain("SELECT 1, now(), (SELECT coalesce(max(id), 0) FROM audit_log)");
+  expect(said[start]).toContain("ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at, last_audit_before = excluded.last_audit_before");
+  // The requirement of the consumers is the migrations' alone.
+  expect(said.join("\n")).not.toContain("event_consumer_requirement");
+});
+
+/** A database error with this code, as PostgreSQL gives it. */
+const failedWith = (code: string) => Object.assign(new Error("made up"), { code });
+
+/** The fill, run as the seed runs it: again when it met a lock. Fails once at its first truncate with this error. */
+async function fillOnLock(error: Error) {
+  const starts: string[] = [];
+  let failed = false;
+  const query: Query = async (sql) => {
+    if (sql === "BEGIN") starts.push(sql);
+    if (sql.startsWith("TRUNCATE audit_log") && !failed) {
+      failed = true;
+      throw error;
+    }
+    return { rows: [] };
+  };
+  const retries: string[] = [];
+  const fill = retryOnLock(() => fillDatabase(query, { tenants: 2, policiesPerTenant: 30 }), {
+    wait: async () => undefined,
+    random: () => 0.5,
+    onRetry: (_attempt, code) => retries.push(code),
+  });
+  return { fill, starts, retries };
+}
+
+test.each(["40P01", "55P03"])("a fill that met a lock with %s runs again from the start, and its second run counts", async (code) => {
+  const { fill, starts, retries } = await fillOnLock(failedWith(code));
+  await expect(fill).resolves.toMatchObject({ tenants: 2, claims: 20 });
+  expect(starts).toEqual(["BEGIN", "BEGIN"]);
+  expect(retries).toEqual([code]);
+});
+
+test("a fill that failed for another reason is not run again", async () => {
+  const error = failedWith("23505");
+  const { fill, starts, retries } = await fillOnLock(error);
+  await expect(fill).rejects.toBe(error);
+  expect(starts).toEqual(["BEGIN"]);
+  expect(retries).toEqual([]);
+});
+
+test("the seed runs the fill again when it met a lock, and logs each new run with its code", () => {
+  const seed = readFileSync(new URL("./seed.ts", import.meta.url), "utf8");
+  expect(seed).toContain("await retryOnLock(() => fillOnce(size), {");
+  expect(seed).toContain("new pg.Client(seedClientSettings(config))");
+  expect(seed).toContain('log.warn({ event: "seed", code, attempt, waitMs }, "the seed met a lock and runs again")');
+});
+
 test("writes the history of each tenant in batches right after its rows, never all of it at once", async () => {
   const done: { table: string; rows: number }[] = [];
   await fillDatabase(
     async (sql, values) => {
       const table = /^INSERT INTO (\w+)/.exec(sql)?.[1];
-      if (table !== undefined && table !== "audit_log_start") done.push({ table, rows: JSON.parse(String(values?.[0])).length });
+      if (table !== undefined && table !== "audit_log_start" && table !== "event_outbox_start") done.push({ table, rows: JSON.parse(String(values?.[0])).length });
       return { rows: [] };
     },
     { tenants: 2, policiesPerTenant: 3_100 },
@@ -303,7 +382,8 @@ test("seeds the deadline settings, the cover and the incident facts, and leaves 
   const inserts = new Map<string, { sql: string; rows: Record<string, unknown>[] }[]>();
   const query: Query = async (sql, values) => {
     const table = /^INSERT INTO (\w+)/.exec(sql)?.[1];
-    if (table !== undefined) inserts.set(table, [...(inserts.get(table) ?? []), { sql, rows: JSON.parse(String(values?.[0])) }]);
+    // The starting points of the history and of the events carry no rows.
+    if (table !== undefined && !table.endsWith("_start")) inserts.set(table, [...(inserts.get(table) ?? []), { sql, rows: JSON.parse(String(values?.[0])) }]);
     return { rows: [] };
   };
   await fillDatabase(query, { tenants: 2, policiesPerTenant: 12 });

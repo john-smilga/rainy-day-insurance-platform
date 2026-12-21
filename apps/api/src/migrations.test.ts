@@ -7,10 +7,7 @@ import {
   AUDIT_MIGRATION,
   auditMigrationMoment,
   checkAuditSetup,
-  LOCK_ERRORS,
-  MIGRATION_ATTEMPTS,
   retryOnLock,
-  retryWaitMs,
   CONDITION_MIGRATION,
   conditionMigrationMoment,
   EVIDENCE_MIGRATION,
@@ -21,10 +18,13 @@ import {
   NOTE_MIGRATION,
   noteMigrationMoment,
   originalError,
+  OUTBOX_MIGRATION,
+  outboxMigrationMoment,
   passwordVerifier,
   prepareApiUser,
   refuseNewerDatabase,
 } from "./migrations.js";
+import { originalError as sharedOriginalError, retryOnLock as sharedRetry } from "./lock-retry.js";
 
 const ALL_COLUMNS = API_WRITES.flatMap(({ table, columns }) => columns.map((column) => ({ table, column })));
 
@@ -177,10 +177,9 @@ test("both users must belong to the same database, and must not be the same", ()
   expect(() => checkSameDatabase(readMainDatabaseConfig(both), readDatabaseConfig(both))).toThrow("main user");
 });
 
-test("finds the error of the database inside the one of Drizzle", () => {
-  const inner = new Error("made up");
-  expect(originalError(new Error("Failed query", { cause: inner }))).toBe(inner);
-  expect(originalError(inner)).toBe(inner);
+test("the migration still finds the retry on a lock, which the seed shares, here", () => {
+  expect(retryOnLock).toBe(sharedRetry);
+  expect(originalError).toBe(sharedOriginalError);
 });
 
 /** The answers of a database whose history is set up as it should be. */
@@ -203,6 +202,7 @@ const PRESENT = { ran: true, log: true, start: true, functions: true };
 const CONDITION_MOMENT = 1798382400000;
 const EVIDENCE_MOMENT = 1799000000000;
 const NOTE_MOMENT = 1799500000000;
+const OUTBOX_MOMENT = 1799800000000;
 
 /** The answers of a database whose conditions are set up as they should be. */
 const CONDITIONS_RIGHT = { callsFunction: false, functionsSafe: true, triggersOn: true, guardOn: true };
@@ -219,6 +219,12 @@ const isEvidenceSetup = (sql: string) => sql.includes('AS "guardOn"') && sql.inc
 
 const NOTES_PRESENT = { noteTable: true, functions: true, notesRan: true };
 
+const OUTBOX_RIGHT = { callsFunction: false, functionsSafe: true, triggersOn: true };
+const OUTBOX_PRESENT = { outboxTable: true, otherTables: true, functions: true, outboxRan: true };
+
+/** The question about the outbox's setup, told apart by its function. */
+const isOutboxSetup = (sql: string) => sql.includes("'public.audit_log_outbox()'::regprocedure");
+
 /** The question about the notes' setup, told apart by their guard. */
 const isNoteSetup = (sql: string) => sql.includes('AS "guardOn"') && sql.includes("claim_notes_no_update");
 
@@ -233,11 +239,15 @@ function auditDatabase(
   evidencePresent: Record<string, boolean> = EVIDENCE_PRESENT,
   notes: Record<string, boolean> = CONDITIONS_RIGHT,
   notesPresent: Record<string, boolean> = NOTES_PRESENT,
+  outbox: Record<string, boolean> = OUTBOX_RIGHT,
+  outboxPresent: Record<string, boolean> = OUTBOX_PRESENT,
 ) {
   const asked: { sql: string; values: unknown[] | undefined }[] = [];
   const query = async (sql: string, values?: unknown[]) => {
     asked.push({ sql, values });
     if (sql.includes("AS ran")) return { rows: [{ ...PRESENT, ...presence }] };
+    if (sql.includes('AS "outboxTable"')) return { rows: [{ ...OUTBOX_PRESENT, ...outboxPresent }] };
+    if (isOutboxSetup(sql)) return { rows: [{ ...OUTBOX_RIGHT, ...outbox }] };
     if (sql.includes('AS "conditionTable"')) return { rows: [{ ...CONDITIONS_PRESENT, ...conditionsPresent }] };
     if (sql.includes('AS "libraryTable"')) return { rows: [{ ...LIBRARY_PRESENT, ...libraryPresent }] };
     if (isLibrarySetup(sql)) return { rows: [{ ...CONDITIONS_RIGHT, ...library }] };
@@ -254,18 +264,18 @@ function auditDatabase(
 }
 
 test("the setup of the history passes when it is right", async () => {
-  await expect(checkAuditSetup(auditDatabase(RIGHT).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(auditDatabase(RIGHT).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
 });
 
 test("the history is required once the database ran its migration, and not before", async () => {
   const before = auditDatabase(RIGHT, { ran: false, log: false, start: false, functions: false });
-  await checkAuditSetup(before.query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(before.query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   expect(before.asked).toHaveLength(1);
   expect(before.asked[0]?.values).toEqual([MOMENT]);
   expect(before.asked[0]?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
   // A version whose journal has no such migration asks nothing at all.
   const older = auditDatabase(RIGHT);
-  await checkAuditSetup(older.query, "made_up", undefined, undefined, undefined, undefined);
+  await checkAuditSetup(older.query, "made_up", undefined, undefined, undefined, undefined, undefined);
   expect(older.asked).toHaveLength(0);
 });
 
@@ -275,7 +285,7 @@ test.each([
   ["a missing function", { functions: false }, "a function of the history is missing"],
 ])("once its migration ran, the setup of the history fails with %s", async (_name, presence, message) => {
   const { query, asked } = auditDatabase(RIGHT, presence);
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
   expect(asked).toHaveLength(1);
 });
 
@@ -295,14 +305,14 @@ test.each([
   ["a function that is not safe", { functionsSafe: false }, "fixed search path"],
   ["a trigger that is off", { triggersOn: false }, "trigger of the history"],
 ])("the setup of the history fails with %s, naming the rule and no value", async (_name, change, message) => {
-  const failure = checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  const failure = checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   await expect(failure).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(auditDatabase({ ...RIGHT, ...change }).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
 });
 
 test("the rights are asked as the user has them in effect, also through a role it belongs to", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   const main = asked.find((question) => question.sql.includes('"columnGrants"'));
   expect(main?.values).toEqual(["made_up"]);
   expect(main?.sql).not.toContain("made_up");
@@ -315,7 +325,7 @@ test("the rights are asked as the user has them in effect, also through a role i
 
 test("the setup of the conditions asks for their functions and triggers, the approval guard and the guard of the conditions", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   const presence = asked.find((question) => question.sql.includes('AS "conditionTable"'))?.sql ?? "";
   expect(presence).toContain("to_regclass('public.claim_conditions')");
   for (const name of ["audit_condition_insert", "audit_condition_update", "claim_approval_guard"]) expect(presence).toContain(`to_regprocedure('public.${name}()')`);
@@ -339,13 +349,13 @@ test("the setup of the conditions asks for their functions and triggers, the app
 
 test("a database migrated up to before the conditions is not asked about them", async () => {
   const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
   expect(asked.some((question) => question.sql.includes('AS "guardOn"'))).toBe(false);
 });
 
 test("once the conditions' migration ran, a missing table of the conditions is refused", async () => {
   const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: true });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(new MigrationRefused("The setup of the history is wrong: the table of the conditions is missing."));
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(new MigrationRefused("The setup of the history is wrong: the table of the conditions is missing."));
   const presence = asked.find((question) => question.sql.includes('AS "conditionTable"'));
   expect(presence?.values).toEqual([CONDITION_MOMENT]);
   expect(presence?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
@@ -353,7 +363,7 @@ test("once the conditions' migration ran, a missing table of the conditions is r
 
 test("a version whose journal has no conditions' migration asks whether it ran with nothing", async () => {
   const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, { conditionTable: false, functions: false, conditionsRan: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, undefined, undefined, undefined)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, undefined, undefined, undefined, undefined)).resolves.toBeUndefined();
   expect(asked.find((question) => question.sql.includes('AS "conditionTable"'))?.values).toEqual([null]);
 });
 
@@ -364,14 +374,14 @@ test.each([
   ["a trigger of the conditions that is off", { triggersOn: false }, {}, "a trigger of the conditions is missing or off"],
   ["a guard of the conditions that is off", { guardOn: false }, {}, "the guard of the conditions is missing or off"],
 ])("the setup of the conditions fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
-  const failure = checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  const failure = checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   await expect(failure).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(auditDatabase(RIGHT, PRESENT, answers, present).query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
 });
 
 test("the setup of the library asks for its history's functions and triggers, and its version trigger to be on", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   const presence = asked.find((question) => question.sql.includes('AS "libraryTable"'))?.sql ?? "";
   expect(presence).toContain("to_regclass('public.condition_templates')");
   for (const name of ["audit_condition_template_insert", "audit_condition_template_update"]) expect(presence).toContain(`to_regprocedure('public.${name}()')`);
@@ -390,7 +400,7 @@ test("the setup of the library asks for its history's functions and triggers, an
 
 test("a database without the library's table is not asked about it", async () => {
   const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, { libraryTable: false, functions: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
   expect(asked.some((question) => isLibrarySetup(question.sql))).toBe(false);
 });
 
@@ -402,13 +412,13 @@ test.each([
   ["the version of the library that is off", { guardOn: false }, {}, "the version of the library is missing or off"],
 ])("the setup of the library fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
   const database = () => auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, answers, present);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
 });
 
 test("the setup of the evidence asks for its functions and triggers, and its guard to be on", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   const presence = asked.find((question) => question.sql.includes('AS "evidenceTable"'))?.sql ?? "";
   expect(presence).toContain("to_regclass('public.condition_documents')");
   const functions = ["audit_condition_document_insert", "audit_condition_document_update", "condition_document_evidence"];
@@ -433,7 +443,7 @@ test("a database without the evidence's table is not asked about it", async () =
     functions: false,
     evidenceRan: false,
   });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
   expect(asked.some((question) => isEvidenceSetup(question.sql))).toBe(false);
 });
 
@@ -445,8 +455,8 @@ test.each([
   ["the guard of the evidence that is off", { guardOn: false }, {}, "the guard of the evidence is missing or off"],
 ])("the setup of the evidence fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
   const database = () => auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, LIBRARY_PRESENT, answers, present);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
 });
 
 test.each([
@@ -454,7 +464,7 @@ test.each([
   ["no count of the links", { countColumn: false }, "the count of the evidence is missing"],
 ])("once the evidence's migration ran, the setup fails with %s", async (_name, present, message) => {
   const { query, asked } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, LIBRARY_PRESENT, CONDITIONS_RIGHT, present);
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(new MigrationRefused(`The setup of the history is wrong: ${message}.`));
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(new MigrationRefused(`The setup of the history is wrong: ${message}.`));
   const presence = asked.find((question) => question.sql.includes('AS "evidenceTable"'));
   expect(presence?.values).toEqual([EVIDENCE_MOMENT]);
   expect(presence?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
@@ -468,13 +478,13 @@ test("a version whose journal has no evidence's migration asks whether it ran wi
     functions: false,
     evidenceRan: false,
   });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, undefined, undefined)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, undefined, undefined, undefined)).resolves.toBeUndefined();
   expect(asked.find((question) => question.sql.includes('AS "evidenceTable"'))?.values).toEqual([null]);
 });
 
 test("the evidence is still checked on a database without the library's table", async () => {
   const { query } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, { libraryTable: false, functions: false }, CONDITIONS_RIGHT, { evidenceTable: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow("the table of the evidence is missing");
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow("the table of the evidence is missing");
 });
 
 test("the moment of the evidence's migration comes from the journal", () => {
@@ -488,7 +498,7 @@ const ALL_RIGHT = [PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIG
 
 test("the setup of the notes asks for their history's function and trigger, and their guard to be on", async () => {
   const { query, asked } = auditDatabase(RIGHT);
-  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
   const presence = asked.find((question) => question.sql.includes('AS "noteTable"'));
   expect(presence?.values).toEqual([NOTE_MOMENT]);
   expect(presence?.sql).toContain("to_regclass('public.claim_notes')");
@@ -506,19 +516,19 @@ test("the setup of the notes asks for their history's function and trigger, and 
 
 test("a database migrated up to before the notes is not asked about them, and passes", async () => {
   const { query, asked } = auditDatabase(RIGHT, ...ALL_RIGHT, CONDITIONS_RIGHT, { noteTable: false, functions: false, notesRan: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
   expect(asked.some((question) => isNoteSetup(question.sql))).toBe(false);
 });
 
 test("a version whose journal has no notes' migration asks whether it ran with nothing, and passes without the table", async () => {
   const { query, asked } = auditDatabase(RIGHT, ...ALL_RIGHT, CONDITIONS_RIGHT, { noteTable: false, functions: false, notesRan: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, undefined)).resolves.toBeUndefined();
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, undefined, undefined)).resolves.toBeUndefined();
   expect(asked.find((question) => question.sql.includes('AS "noteTable"'))?.values).toEqual([null]);
 });
 
 test("once the notes' migration ran, a missing table of the notes is refused", async () => {
   const { query } = auditDatabase(RIGHT, ...ALL_RIGHT, CONDITIONS_RIGHT, { noteTable: false, functions: false, notesRan: true });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(
     new MigrationRefused("The setup of the history is wrong: the table of the notes is missing."),
   );
 });
@@ -531,14 +541,14 @@ test.each([
   ["the guard that refuses a change of a note that is off", { guardOn: false }, {}, "the guard of the notes is missing or off"],
 ])("the setup of the notes fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
   const database = () => auditDatabase(RIGHT, ...ALL_RIGHT, answers, present);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(MigrationRefused);
-  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow(message);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
 });
 
 test("the notes are still checked on a database without the evidence's table", async () => {
   const noEvidence = { evidenceTable: false, countColumn: false, functions: false, evidenceRan: false };
   const { query } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, CONDITIONS_PRESENT, CONDITIONS_RIGHT, LIBRARY_PRESENT, CONDITIONS_RIGHT, noEvidence, { guardOn: false });
-  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT)).rejects.toThrow("the guard of the notes is missing or off");
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow("the guard of the notes is missing or off");
 });
 
 test("the moment of the notes' migration comes from the journal, and the migration passes it on", () => {
@@ -548,7 +558,7 @@ test("the moment of the notes' migration comes from the journal, and the migrati
   expect(noteMigrationMoment(files)).toBe(files.entries.find((entry: { tag: string }) => entry.tag === "0017_claim_notes").when);
   const migrate = readFileSync(new URL("./migrate.ts", import.meta.url), "utf8");
   expect(migrate).toContain("const noteMigration = noteMigrationMoment(journal);");
-  expect(migrate).toContain("checkAuditSetup(query, api.user, auditMigration, conditionMigration, evidenceMigration, noteMigration)");
+  expect(migrate).toContain("checkAuditSetup(query, api.user, auditMigration, conditionMigration, evidenceMigration, noteMigration, outboxMigration)");
 });
 
 test("lets the API's user only add a note, naming its five columns, never its id, moment, a change or a delete", () => {
@@ -596,72 +606,6 @@ test("the newest migration comes from the journal, which must hold whole numbers
   expect(newestMigration(files)).toBe(Math.max(...files.entries.map((entry: { when: number }) => entry.when)));
 });
 
-/** A database error with this code, wrapped as Drizzle wraps it. */
-const failedWith = (code: string) => new Error("Failed query", { cause: Object.assign(new Error("made up"), { code }) });
-
-/** A run that fails with these errors, one per run, then gives "done"; and what the retry did meanwhile. */
-function retried(errors: Error[]) {
-  const waits: number[] = [];
-  const retries: [number, string, number][] = [];
-  let runs = 0;
-  const run = async () => {
-    const error = errors[runs];
-    runs += 1;
-    if (error !== undefined) throw error;
-    return "done";
-  };
-  const result = retryOnLock(run, {
-    wait: async (ms) => {
-      waits.push(ms);
-    },
-    random: () => 0.5,
-    onRetry: (attempt, code, waitMs) => retries.push([attempt, code, waitMs]),
-  });
-  return { result, waits, retries, runs: () => runs };
-}
-
-test.each(LOCK_ERRORS)("a run that met a lock with %s runs again, after a wait, and its answer counts", async (code) => {
-  const { result, waits, retries, runs } = retried([failedWith(code), failedWith(code)]);
-  await expect(result).resolves.toBe("done");
-  expect(runs()).toBe(3);
-  expect(waits).toEqual([500, 1_000]);
-  expect(retries).toEqual([
-    [1, code, 500],
-    [2, code, 1_000],
-  ]);
-});
-
-test.each(["23505", "42P01", "57014", "ECONNREFUSED"])("a run that failed with %s is never run again", async (code) => {
-  const error = failedWith(code);
-  const { result, waits, runs } = retried([error]);
-  await expect(result).rejects.toBe(error);
-  expect(runs()).toBe(1);
-  expect(waits).toEqual([]);
-});
-
-test("a refusal of the migration is never run again", async () => {
-  const refused = new MigrationRefused("The setup of the history is wrong: made up.");
-  const { result, runs } = retried([refused]);
-  await expect(result).rejects.toBe(refused);
-  expect(runs()).toBe(1);
-});
-
-test("the retry gives up after the most runs with the last error as it was", async () => {
-  const errors = Array.from({ length: MIGRATION_ATTEMPTS + 1 }, (_value, index) => failedWith(index % 2 === 0 ? "40P01" : "55P03"));
-  const { result, waits, runs } = retried(errors);
-  await expect(result).rejects.toBe(errors[MIGRATION_ATTEMPTS - 1]);
-  expect(MIGRATION_ATTEMPTS).toBe(5);
-  expect(runs()).toBe(5);
-  expect(waits).toEqual([500, 1_000, 2_000, 4_000]);
-});
-
-test("the waits grow from about half a second, each a quarter shorter or longer at random", () => {
-  expect([1, 2, 3, 4].map((attempt) => retryWaitMs(attempt, 0.5))).toEqual([500, 1_000, 2_000, 4_000]);
-  expect(retryWaitMs(1, 0)).toBe(375);
-  expect(retryWaitMs(1, 0.999_999)).toBe(625);
-  expect(retryWaitMs(4, 0)).toBe(3_000);
-});
-
 test("0016_task_indexes.sql adds the two partial indexes of the task list and nothing else", () => {
   const file = readFileSync(new URL("../migrations/0016_task_indexes.sql", import.meta.url), "utf8");
   const statements = file
@@ -672,4 +616,78 @@ test("0016_task_indexes.sql adds the two partial indexes of the task list and no
     `CREATE INDEX "claim_conditions_open_tenant_id_owner_id_due_on" ON "claim_conditions" USING btree ("tenant_id","owner_id","due_on","id") WHERE "claim_conditions"."status" = 'open';`,
     `CREATE INDEX "claims_undecided_tenant_id_owner_id_decide_by" ON "claims" USING btree ("tenant_id","owner_id","decide_by","id") WHERE "claims"."status" IN ('open', 'in review');`,
   ]);
+});
+
+/** The answers of a database whose outbox is set up as these say, everything else right. */
+const outboxDatabase = (outbox: Record<string, boolean>, present: Record<string, boolean> = OUTBOX_PRESENT) =>
+  auditDatabase(RIGHT, ...ALL_RIGHT, CONDITIONS_RIGHT, NOTES_PRESENT, outbox, present);
+
+test("the setup of the outbox asks for its function and trigger, as the API's user has them in effect", async () => {
+  const { query, asked } = auditDatabase(RIGHT);
+  await checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT);
+  const presence = asked.find((question) => question.sql.includes('AS "outboxTable"'));
+  expect(presence?.values).toEqual([OUTBOX_MOMENT]);
+  expect(presence?.sql).toContain("drizzle.__drizzle_migrations WHERE created_at >= $1::bigint");
+  for (const table of ["event_outbox", "event_outbox_start", "event_consumer_requirement"]) expect(presence?.sql).toContain(`to_regclass('public.${table}')`);
+  expect(presence?.sql).toContain("to_regprocedure('public.audit_log_outbox()')");
+  const setup = asked.find((question) => isOutboxSetup(question.sql));
+  expect(setup?.values).toEqual(["made_up"]);
+  expect(setup?.sql).toContain("has_function_privilege($1, 'public.audit_log_outbox()', 'EXECUTE')");
+  expect(setup?.sql).toContain("prosecdef AND proowner");
+  expect(setup?.sql).toContain("('audit_log', 'audit_log_outbox')");
+});
+
+test("a database migrated up to before the outbox is not asked about it, and passes", async () => {
+  const { query, asked } = outboxDatabase(OUTBOX_RIGHT, { outboxTable: false, otherTables: false, functions: false, outboxRan: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).resolves.toBeUndefined();
+  expect(asked.some((question) => isOutboxSetup(question.sql))).toBe(false);
+});
+
+test("a version whose journal has no outbox's migration asks whether it ran with nothing, and passes without it", async () => {
+  const { query, asked } = outboxDatabase(OUTBOX_RIGHT, { outboxTable: false, otherTables: false, functions: false, outboxRan: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, undefined)).resolves.toBeUndefined();
+  expect(asked.find((question) => question.sql.includes('AS "outboxTable"'))?.values).toEqual([null]);
+});
+
+test.each([
+  ["no outbox", { outboxTable: false, functions: false }],
+  ["no starting point or requirement", { otherTables: false }],
+])("once the outbox's migration ran, the setup fails with %s", async (_name, present) => {
+  const { query } = outboxDatabase(OUTBOX_RIGHT, present);
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(
+    new MigrationRefused("The setup of the history is wrong: a table of the events is missing."),
+  );
+});
+
+test.each([
+  ["a missing function of the events", {}, { functions: false }, "the function of the events is missing"],
+  ["a call of the function of the events", { callsFunction: true }, {}, "can call the function of the events"],
+  ["a function of the events that is not safe", { functionsSafe: false }, {}, "the function of the events is not owned"],
+  ["the trigger of the events that is off", { triggersOn: false }, {}, "the trigger of the events is missing or off"],
+])("the setup of the outbox fails with %s, naming the rule and no value", async (_name, answers, present, message) => {
+  const database = () => outboxDatabase(answers, { ...OUTBOX_PRESENT, ...present });
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(MigrationRefused);
+  await expect(checkAuditSetup(database().query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(message);
+});
+
+test("the outbox follows the history alone: it is checked on a database without the conditions too", async () => {
+  const noConditions = { conditionTable: false, functions: false, conditionsRan: false };
+  const { query } = auditDatabase(RIGHT, PRESENT, CONDITIONS_RIGHT, noConditions, ...ALL_RIGHT.slice(3), CONDITIONS_RIGHT, NOTES_PRESENT, { triggersOn: false });
+  await expect(checkAuditSetup(query, "made_up", MOMENT, CONDITION_MOMENT, EVIDENCE_MOMENT, NOTE_MOMENT, OUTBOX_MOMENT)).rejects.toThrow(
+    "the trigger of the events is missing or off",
+  );
+});
+
+test("the API's user may write nothing of the events and number none of them", () => {
+  expect(API_WRITES.map((write) => write.table).join()).not.toMatch(/event/);
+  expect(API_SEQUENCES.join()).not.toMatch(/event/);
+});
+
+test("the moment of the outbox's migration comes from the journal, and the migration passes it on", () => {
+  expect(outboxMigrationMoment({ entries: [{ tag: NOTE_MIGRATION, when: 17 }, { tag: OUTBOX_MIGRATION, when: 18 }] })).toBe(18);
+  expect(outboxMigrationMoment({ entries: [{ tag: NOTE_MIGRATION, when: 17 }] })).toBeUndefined();
+  const files = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8"));
+  expect(outboxMigrationMoment(files)).toBe(files.entries.find((entry: { tag: string }) => entry.tag === "0018_event_outbox").when);
+  const migrate = readFileSync(new URL("./migrate.ts", import.meta.url), "utf8");
+  expect(migrate).toContain("const outboxMigration = outboxMigrationMoment(journal);");
 });

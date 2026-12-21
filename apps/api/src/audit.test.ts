@@ -4,6 +4,7 @@ import { AUDIT_ACTIONS, AUDIT_FIELDS, auditedWrite, ENTITY_TYPES } from "./audit
 import type { Transaction } from "./database.js";
 import type { Query } from "./fill-database.js";
 import { CONDITION_MOVES } from "./conditions.js";
+import { EVENT_VERSION, eventV1 } from "./events/event.js";
 import { COVER } from "./made-up-data.js";
 import { STAGE_MOVES } from "./stages.js";
 
@@ -14,6 +15,7 @@ const CLAIM_CONDITIONS = readFileSync(new URL("../migrations/0013_claim_conditio
 const CONDITION_LIBRARY = readFileSync(new URL("../migrations/0014_condition_library.sql", import.meta.url), "utf8");
 const CONDITION_EVIDENCE = readFileSync(new URL("../migrations/0015_condition_evidence.sql", import.meta.url), "utf8");
 const CLAIM_NOTES = readFileSync(new URL("../migrations/0017_claim_notes.sql", import.meta.url), "utf8");
+const EVENT_OUTBOX = readFileSync(new URL("../migrations/0018_event_outbox.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
@@ -749,5 +751,137 @@ describe("the claim notes migration", () => {
     expect(CLAIM_NOTES).not.toMatch(/INSERT INTO "?(audit_log|claim_notes)/);
     expect(CLAIM_NOTES).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
     expect(hand).not.toMatch(/BEFORE DELETE|ON DELETE ON/);
+  });
+});
+
+/** The arguments of a call, split at its own commas only, not at those of the calls inside it. */
+function argumentsOf(call: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let start = 0;
+  for (let at = 0; at < call.length; at += 1) {
+    const character = call[at];
+    if (character === "'") quoted = !quoted;
+    if (quoted) continue;
+    if (character === "(") depth += 1;
+    if (character === ")") depth -= 1;
+    if (character === "," && depth === 0) {
+      parts.push(call.slice(start, at).trim());
+      start = at + 1;
+    }
+  }
+  parts.push(call.slice(start).trim());
+  return parts;
+}
+
+/** The keys and values of a jsonb_build_object call, at its own level. */
+function pairsOf(call: string): [string, string][] {
+  const parts = argumentsOf(call);
+  const pairs: [string, string][] = [];
+  for (let at = 0; at < parts.length; at += 2) pairs.push([(parts[at] ?? "").replace(/^'|'$/g, ""), parts[at + 1] ?? ""]);
+  return pairs;
+}
+
+describe("the event outbox migration", () => {
+  const made = functionsOf(EVENT_OUTBOX);
+  const outbox = made.audit_log_outbox ?? "";
+  const hand = EVENT_OUTBOX.slice(EVENT_OUTBOX.indexOf("-- Hand-written from here on"));
+  const payload = Object.fromEntries(pairsOf(callsOf("jsonb_build_object", outbox)[0] ?? ""));
+
+  it("makes one function, which runs as its owner with a fixed search path, schema names and no caller", () => {
+    expect(Object.keys(made)).toEqual(["audit_log_outbox"]);
+    expect(outbox).toContain("CREATE FUNCTION public.audit_log_outbox()\nRETURNS trigger");
+    expect(outbox).toContain("SECURITY DEFINER");
+    expect(outbox).toContain("SET search_path = pg_catalog, pg_temp");
+    const tables = [...outbox.matchAll(/(?:FROM|INTO|JOIN)\s+([\w.]+)/g)].map((match) => match[1]);
+    expect(tables).toEqual(["public.event_outbox"]);
+    expect(EVENT_OUTBOX).toContain("REVOKE EXECUTE ON FUNCTION public.audit_log_outbox() FROM PUBLIC;");
+  });
+
+  it("writes one event after each new row of the history, and nothing else", () => {
+    expect(EVENT_OUTBOX).toContain('CREATE TRIGGER "audit_log_outbox" AFTER INSERT ON "audit_log" FOR EACH ROW EXECUTE FUNCTION public.audit_log_outbox();');
+    expect(hand.match(/CREATE TRIGGER/g)).toHaveLength(1);
+    expect(outbox.match(/INSERT INTO/g)).toHaveLength(1);
+    expect(outbox).toContain("RETURN NULL;");
+  });
+
+  it("makes one uuid and uses it as the event's id in its column and in the message", () => {
+    expect(outbox.match(/gen_random_uuid\(\)/g)).toHaveLength(1);
+    expect(outbox).toContain("new_event uuid := gen_random_uuid();");
+    const values = argumentsOf(callsOf("VALUES ", outbox)[0] ?? "");
+    expect(argumentsOf(callsOf("INSERT INTO public.event_outbox ", outbox)[0] ?? "")).toEqual([
+      "event_id",
+      "audit_id",
+      "tenant_id",
+      "claim_id",
+      "type",
+      "version",
+      "payload",
+      "occurred_at",
+    ]);
+    expect(values.slice(0, 6)).toEqual(["new_event", "NEW.id", "NEW.tenant_id", "NEW.claim_id", "NEW.action", String(EVENT_VERSION)]);
+    expect(values[7]).toBe("NEW.occurred_at");
+    expect(payload.id).toBe("new_event");
+  });
+
+  it("builds a message with exactly the fields of an event of version 1, inside the entity and the actor too", () => {
+    expect(Object.keys(payload).toSorted()).toEqual(Object.keys(eventV1.shape).toSorted());
+    expect(Object.keys(Object.fromEntries(pairsOf(callsOf("jsonb_build_object", payload.entity ?? "")[0] ?? "")))).toEqual(Object.keys(eventV1.shape.entity.shape));
+    expect(Object.keys(Object.fromEntries(pairsOf(callsOf("jsonb_build_object", payload.actor ?? "")[0] ?? "")))).toEqual(Object.keys(eventV1.shape.actor.shape));
+    expect(payload.version).toBe(String(EVENT_VERSION));
+    expect(payload.type).toBe("NEW.action");
+    expect(payload.tenantId).toBe("NEW.tenant_id");
+    expect(payload.claimId).toBe("NEW.claim_id");
+    expect(payload.requestId).toBe("NEW.request_id");
+    expect(payload.entity).toBe("jsonb_build_object('type', NEW.entity_type, 'id', NEW.entity_id)");
+    expect(payload.actor).toBe("jsonb_build_object('type', NEW.actor_type, 'id', NEW.actor_id)");
+  });
+
+  it("sends the id of the history as text and the moment in UTC, whatever the session's time zone", () => {
+    expect(payload.auditId).toBe("NEW.id::text");
+    expect(payload.occurredAt).toBe(`to_char(NEW.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
+  });
+
+  it("never carries the changed values", () => {
+    expect(outbox).not.toMatch(/old_values|new_values|to_jsonb\(|row_to_json\(|to_json\(/);
+  });
+
+  it("takes the lock of the history, then writes the starting point and the requirement, then makes the trigger", () => {
+    const at = (text: string) => EVENT_OUTBOX.indexOf(text);
+    expect(at('LOCK TABLE "audit_log" IN SHARE ROW EXCLUSIVE MODE;')).toBeGreaterThan(at("-- Hand-written from here on"));
+    expect(at("LOCK TABLE")).toBeLessThan(at('INSERT INTO "event_outbox_start"'));
+    expect(at('INSERT INTO "event_outbox_start"')).toBeLessThan(at("CREATE TRIGGER"));
+    expect(at('INSERT INTO "event_consumer_requirement"')).toBeLessThan(at("CREATE TRIGGER"));
+    expect(EVENT_OUTBOX).toContain('SELECT 1, clock_timestamp(), coalesce(max("id"), 0) FROM "audit_log";');
+    expect(EVENT_OUTBOX).toContain(
+      'INSERT INTO "event_consumer_requirement" ("id", "handlers_version", "last_excluded_outbox_id", "set_at") VALUES (1, 1, 0, clock_timestamp());',
+    );
+    // No events for the rows that are there already.
+    expect(EVENT_OUTBOX).not.toMatch(/INSERT INTO "?event_outbox"? /);
+  });
+
+  it("makes the tables with their checks, one key on the event's id and none on the row of the history, and no foreign keys", () => {
+    expect(EVENT_OUTBOX).toContain('"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "event_outbox_id_seq"');
+    expect(EVENT_OUTBOX).toContain('CONSTRAINT "event_outbox_event_id" UNIQUE("event_id")');
+    expect(EVENT_OUTBOX).toContain('CREATE INDEX "event_outbox_audit_id" ON "event_outbox" USING btree ("audit_id");');
+    expect(EVENT_OUTBOX).not.toMatch(/UNIQUE[^\n]*audit_id|UNIQUE INDEX/);
+    expect(EVENT_OUTBOX).toContain('CREATE INDEX "event_outbox_unpublished" ON "event_outbox" USING btree ("id") WHERE "event_outbox"."published_at" IS NULL;');
+    for (const check of [
+      `CONSTRAINT "event_outbox_type" CHECK ("event_outbox"."type" ~ '^[a-z]+(_[a-z]+)*\\.[a-z]+(_[a-z]+)*$')`,
+      'CONSTRAINT "event_outbox_version" CHECK ("event_outbox"."version" >= 1)',
+      `CONSTRAINT "event_outbox_payload" CHECK (jsonb_typeof("event_outbox"."payload") = 'object')`,
+      'CONSTRAINT "event_outbox_attempts" CHECK ("event_outbox"."attempts" >= 0)',
+      'CONSTRAINT "event_outbox_last_error" CHECK (char_length("event_outbox"."last_error") BETWEEN 1 AND 100)',
+      'CONSTRAINT "event_outbox_start_one_row" CHECK ("event_outbox_start"."id" = 1)',
+      'CONSTRAINT "event_consumer_requirement_one_row" CHECK ("event_consumer_requirement"."id" = 1)',
+      'CONSTRAINT "event_consumer_requirement_handlers_version" CHECK ("event_consumer_requirement"."handlers_version" >= 1)',
+    ]) {
+      expect(EVENT_OUTBOX).toContain(check);
+    }
+    for (const column of ['"payload" jsonb NOT NULL', '"event_id" uuid NOT NULL', '"audit_id" bigint NOT NULL', '"published_at" timestamp with time zone,', '"last_error" text']) {
+      expect(EVENT_OUTBOX).toContain(column);
+    }
+    expect(EVENT_OUTBOX).not.toMatch(/FOREIGN KEY|REFERENCES/);
   });
 });

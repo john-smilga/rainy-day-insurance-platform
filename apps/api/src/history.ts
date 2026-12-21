@@ -2,6 +2,7 @@
 
 import { z } from "zod";
 import { AUDIT_ACTIONS, type AUDIT_FIELDS, type AuditAction } from "./audit.js";
+import { readBigId } from "./big-id.js";
 import { type Answer, CLAIM_STATUSES, type ClaimStore, DEFAULT_LIMIT, limitParam, NOTE_LIMIT, PLACE_LIMIT } from "./claims.js";
 import { NAME_LIMIT, SIZE_LIMIT, STORED_TYPES, type StoredType } from "./documents/documents.js";
 import { apiError, type ErrorAnswer } from "./errors.js";
@@ -131,13 +132,9 @@ export function pickFields(action: string, values: unknown): Record<string, unkn
   return picked;
 }
 
-/** The largest id of a bigint column. */
-const LARGEST_AUDIT_ID = 9_223_372_036_854_775_807n;
-
 const cursorShape = z.object({
   c: z.int(),
-  // One check, so the number is only made from text that is digits.
-  i: z.string().refine((id) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= LARGEST_AUDIT_ID),
+  i: z.string().refine(readBigId),
 });
 
 /** The cursor as opaque text for the address. */

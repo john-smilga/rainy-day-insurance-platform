@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { readSeedConfig } from "./seed-config.js";
+import { readSeedConfig, SEED_LOCK_TIMEOUT_MS, seedClientSettings } from "./seed-config.js";
 
 const API = "postgres://rainy_day_api:made-up@127.0.0.1:5999/made_up";
 const MAIN = "postgres://rainy_day:made-up@127.0.0.1:5999/made_up";
@@ -35,4 +35,13 @@ test("its errors never show an address", () => {
   } catch (error) {
     expect(String(error)).not.toContain("made-up");
   }
+});
+
+test("the seed's connection waits at most 5 seconds for a lock, so a fill held up by one fails with 55P03 and runs again", () => {
+  const settings = seedClientSettings(readSeedConfig({}));
+  expect(SEED_LOCK_TIMEOUT_MS).toBe(5_000);
+  expect(settings.lock_timeout).toBe(5_000);
+  // A whole fill may take minutes; only a wait for a lock is cut short.
+  expect(settings.query_timeout).toBe(5 * 60_000);
+  expect(settings.user).toBe("rainy_day");
 });
