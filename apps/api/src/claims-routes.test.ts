@@ -23,15 +23,24 @@ const CLAIM: Claim = {
   reportedOn: "2026-07-12",
   channel: "phone",
   decidedOn: null,
+  decidedBy: null,
+  decisionNote: null,
 };
 
-/** One claim in organisation 1, and filing works on its policy only. */
+/** Claim 6 of organisation 1, approved by Jordan. */
+const DECIDED: Claim = { ...CLAIM, id: 6, status: "approved", decidedOn: "2026-07-20", decidedBy: "Jordan Made-up", decisionNote: "The made-up vet bill checks out." };
+
+/** One open and one decided claim in organisation 1, and filing works on its policy only. */
 function oneClaim(): ClaimStore {
+  const claims = [CLAIM, DECIDED];
   return {
-    list: vi.fn(async (tenant: number) => (tenant === 1 ? [CLAIM] : [])),
-    find: vi.fn(async (tenant: number, id: number) => (tenant === 1 && id === CLAIM.id ? CLAIM : undefined)),
+    list: vi.fn(async (tenant: number) => (tenant === 1 ? claims : [])),
+    find: vi.fn(async (tenant: number, id: number) => (tenant === 1 ? claims.find((claim) => claim.id === id) : undefined)),
     file: vi.fn(async (tenant: number, input: { policyNumber: string; description: string; amountCents: number }, reportedOn: string) =>
       tenant === 1 && input.policyNumber === CLAIM.policyNumber ? { ...CLAIM, ...input, id: 501, reportedOn, channel: "web" } : undefined,
+    ),
+    decide: vi.fn(async (tenant: number, id: number, { status, note }: { status: "approved" | "rejected"; note: string | null }, _email: string, decidedOn: string) =>
+      tenant === 1 && id === CLAIM.id ? { ...CLAIM, status, decidedOn, decidedBy: "Jordan Made-up", decisionNote: note } : undefined,
     ),
   };
 }
@@ -86,7 +95,18 @@ describe("the claim routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app);
     const res = await request(app).get(LIST).set("Cookie", cookie);
-    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM], nextCursor: null }]);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [CLAIM, DECIDED], nextCursor: null }]);
+  });
+
+  it("names who decided a claim and their note, in the list and the detail", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app);
+    const list = await request(app).get(LIST).set("Cookie", cookie);
+    const detail = await request(app).get(`${LIST}/6`).set("Cookie", cookie);
+    for (const claim of [list.body.data[1], detail.body]) {
+      expect(claim).toMatchObject({ decidedBy: "Jordan Made-up", decisionNote: "The made-up vet bill checks out." });
+    }
+    expect(list.body.data[0]).toMatchObject({ decidedBy: null, decisionNote: null });
   });
 
   it("names the wrong input of a list", async () => {
@@ -131,6 +151,118 @@ describe("the claim routes", () => {
     expect(claims.file).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["approve", "approved", { note: "The made-up vet bill checks out." }, "The made-up vet bill checks out."],
+    ["reject", "rejected", undefined, null],
+  ] as const)("%s a claim and answers 200 with it, never kept", async (action, status, body, note) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(body);
+    expect([res.status, res.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(res.body).toMatchObject({ id: 4, status, decidedBy: "Jordan Made-up", decisionNote: note, decidedOn: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+    expect(claims.decide).toHaveBeenCalledWith(1, 4, { status, note }, "jordan@example.com", res.body.decidedOn);
+  });
+
+  it.each(["approve", "reject"])("refuses to %s without the CSRF token, before the sign-in, and decides nothing", async (action) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie } = await signIn(app);
+    for (const res of [await request(app).post(`${LIST}/4/${action}`).set("Cookie", cookie), await request(app).post(`${LIST}/4/${action}`)]) {
+      expect(res.status).toBe(403);
+      expectErrorShape(res.body, "csrf_failed");
+    }
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
+  it("answers 409 for a claim that was decided already", async () => {
+    const app = appWith();
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/6/reject`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+    expect(res.status).toBe(409);
+    expectErrorShape(res.body, "already_decided");
+  });
+
+  it("answers 404 for a claim or an organisation that is not the person's", async () => {
+    const app = appWith();
+    const jordan = await signIn(app);
+    const riley = await signIn(app, "riley@example.com");
+    for (const [path, { cookie, csrf }] of [
+      [`${LIST}/4/approve`, riley],
+      ["/api/v1/organisations/2/claims/4/approve", jordan],
+      [`${LIST}/5/approve`, jordan],
+    ] as const) {
+      const res = await request(app).post(path).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({});
+      expect(res.status).toBe(404);
+      expectErrorShape(res.body, "not_found");
+    }
+  });
+
+  it.each([
+    ["plain text", "text/plain", "Made-up note"],
+    ["a form", "application/x-www-form-urlencoded", "note=Made-up+note"],
+  ])("answers 415 to a decision with %s as its body, and decides nothing", async (_name, type, body) => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", type).send(body);
+    expect(res.status).toBe(415);
+    expectErrorShape(res.body, "unsupported_body");
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
+  it("takes a decision with an empty body, of any type or none", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const bare = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf);
+    const emptyText = await request(app).post(`${LIST}/4/reject`).set("Cookie", cookie).set("X-CSRF-Token", csrf).set("Content-Type", "text/plain").send("");
+    expect([bare.status, emptyText.status]).toEqual([200, 200]);
+    expect(claims.decide).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers 400 for a note with a null character, naming the note, and decides nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ note: "Made-up\u0000note" });
+    expect([res.status, res.body.error.code, res.body.error.field]).toEqual([400, "bad_request", "note"]);
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 for a filing with a null character, naming the input, and stores nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    for (const [field, change] of [
+      ["description", { description: "Made-up\u0000flood" }],
+      ["policyNumber", { policyNumber: "RD-0000\u00000004" }],
+    ] as const) {
+      const res = await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ ...NEW, ...change });
+      expect([res.status, res.body.error.code, res.body.error.field]).toEqual([400, "bad_request", field]);
+    }
+    expect(claims.file).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 for a field it does not know, and decides nothing", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ decisionNote: "Made-up note" });
+    expect(res.status).toBe(400);
+    expectErrorShape(res.body, "bad_request");
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 for a note that is too long, naming the note", async () => {
+    const claims = oneClaim();
+    const app = appWith(claims);
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ note: "x".repeat(1_001) });
+    expect([res.status, res.body.error.code, res.body.error.field]).toEqual([400, "bad_request", "note"]);
+    expect(claims.decide).not.toHaveBeenCalled();
+  });
+
   it("answers 422 for a policy of another organisation", async () => {
     const app = appWith();
     const { cookie, csrf } = await signIn(app, "riley@example.com");
@@ -152,13 +284,15 @@ describe("the claim routes", () => {
   });
 
   it("answers 503 when the database is out", async () => {
-    const out: ClaimStore = { list: () => Promise.reject(new Error("made up")), find: () => Promise.reject(new Error("made up")), file: () => Promise.reject(new Error("made up")) };
+    const fail = () => Promise.reject(new Error("made up"));
+    const out: ClaimStore = { list: fail, find: fail, file: fail, decide: fail };
     const app = appWith(out);
     const { cookie, csrf } = await signIn(app);
     for (const res of [
       await request(app).get(LIST).set("Cookie", cookie),
       await request(app).get(`${LIST}/4`).set("Cookie", cookie),
       await request(app).post(LIST).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(NEW),
+      await request(app).post(`${LIST}/4/approve`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({}),
     ]) {
       expect(res.status).toBe(503);
       expectErrorShape(res.body, "unavailable");

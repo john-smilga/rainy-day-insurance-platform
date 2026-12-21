@@ -11,7 +11,10 @@ import {
   UNCONFIRMED_MESSAGE,
   type Claim,
   claimsAddress,
+  decideClaim,
   fileClaim,
+  isClaim,
+  isUndecided,
   finishMore,
   firstPage,
   formErrorsFrom,
@@ -289,5 +292,69 @@ describe("the sender of a form's filings", () => {
     answer({ kind: "filed", claim: claimOf(501) });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(handle).not.toHaveBeenCalled();
+  });
+});
+
+describe("a decision on a claim", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answering = (answer: () => Promise<Response>) => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => answer());
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  };
+
+  it("approves with a note and gives back the claim", async () => {
+    const decided = { ...claimOf(7), status: "approved", decidedOn: "2026-08-02", decidedBy: "Riley Made-up", decisionNote: "Checks out." };
+    const fetch = answering(async () => Response.json(decided));
+    expect(await decideClaim(2, 7, "approve", "Checks out.")).toEqual({ kind: "decided", claim: decided });
+    const init = fetch.mock.calls[0]?.[1];
+    expect([fetch.mock.calls[0]?.[0], init?.method, init?.body]).toEqual(["/api/v1/organisations/2/claims/7/approve", "POST", '{"note":"Checks out."}']);
+  });
+
+  it.each([
+    ["another claim", { ...claimOf(8), status: "approved" }],
+    ["another status than the one asked for", { ...claimOf(7), status: "rejected" }],
+    ["a claim still open", claimOf(7)],
+  ])("is unconfirmed when a 200 answer holds %s", async (_name, answer) => {
+    answering(async () => Response.json(answer));
+    expect(await decideClaim(2, 7, "approve", "")).toEqual({ kind: "unconfirmed" });
+  });
+
+  it("rejects without a note when only spaces were typed", async () => {
+    const fetch = answering(async () => Response.json({ ...claimOf(7), status: "rejected" }));
+    await decideClaim(2, 7, "reject", "   ");
+    expect([fetch.mock.calls[0]?.[0], fetch.mock.calls[0]?.[1]?.body]).toEqual(["/api/v1/organisations/2/claims/7/reject", "{}"]);
+  });
+
+  it.each([
+    ["someone decided first", async () => Response.json(errorOf("already_decided", "Someone already decided this claim."), { status: 409 }), { kind: "already-decided" }],
+    ["an older API without decisions", async () => Response.json(errorOf("not_found", "Not found."), { status: 404 }), { kind: "not-available" }],
+    ["a page that is no API", async () => new Response("Not found", { status: 404 }), { kind: "not-available" }],
+    ["the session ended", async () => new Response(null, { status: 401 }), { kind: "signed-out" }],
+    ["a note that is too long", async () => Response.json(errorOf("bad_request", "Keep the note short.", "note"), { status: 400 }), { kind: "refused", message: "Keep the note short." }],
+    ["a missing token", async () => Response.json(errorOf("csrf_failed", "No token."), { status: 403 }), { kind: "refused", message: "No token." }],
+    ["a body that is not JSON", async () => Response.json(errorOf("unsupported_body", "Send the body as JSON."), { status: 415 }), { kind: "refused", message: "Send the body as JSON." }],
+    ["the database is out", async () => Response.json(errorOf("unavailable", "Not now."), { status: 503 }), { kind: "unconfirmed" }],
+    ["a gateway gives up waiting", async () => new Response("<html>made up</html>", { status: 504 }), { kind: "unconfirmed" }],
+    ["the answer cannot be read", async () => new Response("made up", { status: 200 }), { kind: "unconfirmed" }],
+    ["the connection drops", () => Promise.reject(new TypeError("made-up failure")), { kind: "unconfirmed" }],
+  ])("tells when %s", async (_name, answer, result) => {
+    answering(answer);
+    expect(await decideClaim(2, 7, "approve", "")).toEqual(result);
+  });
+
+  it("is offered only on an open claim or one in review", () => {
+    expect(["open", "in review", "approved", "rejected"].map((status) => isUndecided({ status }))).toEqual([true, true, false, false]);
+  });
+});
+
+describe("a claim from the API", () => {
+  it("may come from an older API without the decision fields, but not with fields of another type", () => {
+    expect(isClaim(claimOf(7))).toBe(true);
+    expect(isClaim({ ...claimOf(7), decidedBy: null, decisionNote: null })).toBe(true);
+    expect(isClaim({ ...claimOf(7), decidedBy: "Riley Made-up", decisionNote: "Checks out." })).toBe(true);
+    expect(isClaim({ ...claimOf(7), decidedBy: 4 })).toBe(false);
+    expect(isClaim({ ...claimOf(7), decisionNote: {} })).toBe(false);
   });
 });

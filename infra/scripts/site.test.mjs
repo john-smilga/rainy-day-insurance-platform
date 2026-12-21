@@ -46,6 +46,7 @@ function fakeSite(environment, change = () => undefined) {
     answers[`${site}/api/v1/organisations/1/overview`] = { ...json({ error: { code: "not_signed_in", message: "Sign in first." } }, { "cache-control": "no-store" }), status: 401 };
     answers[`${site}/api/v1/organisations/1/claims`] = { ...json({ error: { code: "not_signed_in", message: "Sign in first." } }, { "cache-control": "no-store" }), status: 401 };
     answers[`${site}/api/v1/organisations/1/claims/1/documents`] = { ...json({ error: { code: "not_signed_in", message: "Sign in first." } }, { "cache-control": "no-store" }), status: 401 };
+    answers[`${site}/api/v1/organisations/1/claims/1/approve`] = { ...json({ error: { code: "csrf_failed", message: "No token." } }, { "cache-control": "no-store" }), status: 403 };
   }
   for (const base of api ? [site, api] : [site]) {
     const headers = { ...label, ...(isCopy && base === site ? { "x-robots-tag": "noindex, nofollow" } : {}) };
@@ -62,8 +63,9 @@ function fakeSite(environment, change = () => undefined) {
     async fetch(url, { redirect, method = "GET", body }) {
       assert.equal(redirect, "manual");
       io.asked.add(url);
-      // The only POST: a sign-in with a made-up address and a wrong password.
-      if (method !== "GET") {
+      // The only POSTs: a sign-in with a made-up address and a wrong password, and a decision without a token.
+      if (method !== "GET" && url === `${site}/api/v1/organisations/1/claims/1/approve`) assert.equal(body, "{}");
+      else if (method !== "GET") {
         assert.equal(url, `${site}/api/v1/auth/sign-in`);
         assert.match(JSON.parse(body).email, /^nobody-[0-9a-f-]{36}@example\.com$/);
       }
@@ -99,6 +101,7 @@ for (const environment of ["staging", "production"]) {
     assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/organisations/1/overview`));
     assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/organisations/1/claims`));
     assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/organisations/1/claims/1/documents`));
+    assert.ok(io.asked.has(`${ENVIRONMENTS[environment].site}/api/v1/organisations/1/claims/1/approve`));
     assert.equal(io.slept, 0);
     const hosts = new Set([...io.asked].map((url) => new URL(url).host));
     const { site, api } = ENVIRONMENTS[environment];
@@ -217,6 +220,9 @@ test("a preview with a sign-in fails", async () => {
     ["claims of an organisation that may be kept", at(`${site}/api/v1/organisations/1/claims`, { status: 401, body: "{}" }), /claims of an organisation do not ask for a sign-in/],
     ["the documents of a claim open to all", at(`${site}/api/v1/organisations/1/claims/1/documents`, json({ data: [] })), /documents of a claim do not ask for a sign-in/],
     ["no documents on the API", at(`${site}/api/v1/organisations/1/claims/1/documents`, { status: 404, body: PRIVATE }), /documents of a claim do not ask for a sign-in/],
+    ["a decision without the CSRF token that goes through", at(`${site}/api/v1/organisations/1/claims/1/approve`, json({ id: 1, status: "approved" })), /decision on a claim is not refused/],
+    ["no decisions on the API", at(`${site}/api/v1/organisations/1/claims/1/approve`, { status: 404, body: PRIVATE }), /decision on a claim is not refused/],
+    ["a refusal of a decision from somewhere other than the API", at(`${site}/api/v1/organisations/1/claims/1/approve`, { status: 403, body: PRIVATE, headers: { "cache-control": "no-store" } }), /decision on a claim is not refused/],
     ["a wrong password that works", at(signIn, { status: 204, headers: [["set-cookie", `__Host-rainy_day_access=${PRIVATE}`]] }), /does not refuse a wrong password/],
     ["a refusal that still sets a cookie", at(signIn, { status: 401, body: "{}", headers: [["set-cookie", `__Host-rainy_day_csrf=${PRIVATE}`]] }), /does not refuse a wrong password/],
   ]) {

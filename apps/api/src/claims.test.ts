@@ -3,14 +3,17 @@ import {
   type Answer,
   answerClaim,
   answerClaimList,
+  answerDecision,
   answerFiling,
   type Claim,
   type ClaimPage,
   type ClaimStore,
   createClaimStore,
+  type Decision,
   decodeCursor,
   encodeCursor,
   type ListRequest,
+  readDecisionNote,
   readListQuery,
   readNewClaim,
 } from "./claims.js";
@@ -30,6 +33,8 @@ const claimOf = (id: number, reportedOn: string, status: Claim["status"] = "open
   reportedOn,
   channel: "web",
   decidedOn: null,
+  decidedBy: null,
+  decisionNote: null,
 });
 
 /** Claims of organisation 2, with days that repeat so the id decides the order within a day. */
@@ -57,6 +62,13 @@ function memoryStore(claims: Claim[] = SEEDED, tenantOf: (claim: Claim) => numbe
       const claim = { ...claimOf(stored.length + 1, reportedOn), ...input };
       stored.push({ tenant, claim });
       return claim;
+    }),
+    // Like the statement: only an undecided claim of the organisation, and only by a person of it.
+    decide: vi.fn(async (tenant: number, id: number, { status, note }: Decision, email: string, decidedOn: string) => {
+      const row = stored.find((item) => item.tenant === tenant && item.claim.id === id);
+      if (row === undefined || !["open", "in review"].includes(row.claim.status) || email !== "riley@example.com") return undefined;
+      row.claim = { ...row.claim, status, decisionNote: note, decidedOn, decidedBy: "Riley Made-up" };
+      return row.claim;
     }),
   };
   return { store, stored };
@@ -265,6 +277,98 @@ describe("answerFiling", () => {
   });
 });
 
+describe("readDecisionNote", () => {
+  it("takes a note, trimmed, and no note from a missing body, a missing note or one of only spaces", () => {
+    expect(readDecisionNote({ note: "  Made-up roofer's quote checks out.  " })).toEqual({ ok: true, note: "Made-up roofer's quote checks out." });
+    for (const body of [undefined, {}, { note: "" }, { note: "   " }]) expect(readDecisionNote(body)).toEqual({ ok: true, note: null });
+  });
+
+  it("refuses a note with a null character, which PostgreSQL cannot keep, naming the note", () => {
+    expect(readDecisionNote({ note: "Made-up\u0000note" })).toMatchObject({
+      ok: false,
+      answer: { status: 400, body: { error: { code: "bad_request", field: "note", message: "Remove the null character from this text." } } },
+    });
+  });
+
+  it("refuses a field it does not know, such as a misspelt note, without naming an input", () => {
+    for (const body of [{ decisionNote: "Made up" }, { note: "Made up", status: "approved" }]) {
+      const read = readDecisionNote(body);
+      expect(read).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request" } } } });
+      if (!read.ok) expect(read.answer.body.error.field).toBeUndefined();
+    }
+  });
+
+  it("takes a note of 1,000 characters and refuses a longer one, naming the note", () => {
+    expect(readDecisionNote({ note: "x".repeat(1_000) }).ok).toBe(true);
+    // Counted in code points like PostgreSQL's char_length: an umbrella emoji is one character, though two UTF-16 units.
+    expect(readDecisionNote({ note: `${"x".repeat(999)}\u{1F302}` }).ok).toBe(true);
+    expect(readDecisionNote({ note: `${"x".repeat(1_000)}\u{1F302}` })).toMatchObject({ ok: false, answer: { status: 400, body: { error: { field: "note" } } } });
+    for (const body of [{ note: "x".repeat(1_001) }, { note: 7 }, "made up", []]) {
+      expect(readDecisionNote(body)).toMatchObject({ ok: false, answer: { status: 400, body: { error: { code: "bad_request", field: "note" } } } });
+    }
+  });
+});
+
+describe("answerDecision", () => {
+  const today = () => new Date("2026-08-01T23:30:00-05:00");
+  // Claim 1 is open, 2 in review, 3 approved and 4 rejected; claim 5 is open in organisation 1.
+  const twoOrganisations = () => memoryStore(SEEDED, (claim) => (claim.id === 5 ? 1 : 2));
+
+  it.each([
+    ["approves an open claim with a note", "approved", "1", { note: "The made-up quote checks out." }, "The made-up quote checks out."],
+    ["rejects a claim in review without a note", "rejected", "2", {}, null],
+    ["approves without a body", "approved", "2", undefined, null],
+  ] as const)("%s, today in UTC, by the person", async (_name, status, claim, body, note) => {
+    const { store } = twoOrganisations();
+    const answer = await answerDecision("riley@example.com", "2", claim, status, body, { find, store }, today);
+    expect(answer).toEqual({ status: 200, body: expect.objectContaining({ id: Number(claim), status, decidedOn: "2026-08-02", decidedBy: "Riley Made-up", decisionNote: note }) });
+    expect(store.decide).toHaveBeenCalledWith(2, Number(claim), { status, note }, "riley@example.com", "2026-08-02");
+  });
+
+  it.each([
+    ["approved", "3"],
+    ["rejected", "4"],
+  ])("answers 409 for a claim that is %s already, and changes nothing", async (_status, claim) => {
+    const { store } = twoOrganisations();
+    const before = JSON.stringify(SEEDED);
+    expect(await answerDecision("riley@example.com", "2", claim, "approved", {}, { find, store }, today)).toMatchObject({ status: 409, body: { error: { code: "already_decided" } } });
+    expect(JSON.stringify(SEEDED)).toBe(before);
+  });
+
+  it("lets only the first of two decisions at once through", async () => {
+    const { store } = twoOrganisations();
+    const answers = await Promise.all([
+      answerDecision("riley@example.com", "2", "1", "approved", {}, { find, store }, today),
+      answerDecision("riley@example.com", "2", "1", "rejected", {}, { find, store }, today),
+    ]);
+    expect(answers.map((answer) => answer.status)).toEqual([200, 409]);
+  });
+
+  it.each([
+    ["a claim of another organisation", "2", "5"],
+    ["a claim that does not exist", "2", "999"],
+    ["the address of another organisation", "1", "5"],
+    ["an id that is not one", "2", "abc"],
+  ])("answers 404 for %s", async (_name, organisation, claim) => {
+    const { store } = twoOrganisations();
+    expect(await answerDecision("riley@example.com", organisation, claim, "approved", {}, { find, store }, today)).toMatchObject({ status: 404, body: { error: { code: "not_found" } } });
+  });
+
+  it("answers 400 for a note that is too long, and decides nothing", async () => {
+    const { store } = twoOrganisations();
+    const answer = await answerDecision("riley@example.com", "2", "1", "approved", { note: "x".repeat(1_001) }, { find, store }, today);
+    expect(answer).toMatchObject({ status: 400, body: { error: { field: "note" } } });
+    expect(store.decide).not.toHaveBeenCalled();
+  });
+
+  it("answers 403 when the person is not in the organisation any more, and the claim stays undecided", async () => {
+    const { store } = twoOrganisations();
+    const gone: FindOrganisation = async () => ({ id: 2, name: "Puddle Mutual" });
+    expect(await answerDecision("removed@example.com", "2", "1", "approved", {}, { find: gone, store }, today)).toMatchObject({ status: 403, body: { error: { code: "no_organisation" } } });
+    expect((await store.find(2, 1))?.status).toBe("open");
+  });
+});
+
 describe("createClaimStore", () => {
   const row = { ...claimOf(4, "2026-07-12"), status: "in review" };
 
@@ -303,6 +407,21 @@ describe("createClaimStore", () => {
     await store.file(2, { policyNumber: "RD-00000004", description: "Made up", amountCents: 100 }, "2026-08-02");
     expect(asked[0]?.values).toEqual([2, "RD-00000004", "Made up", 100, "2026-08-02"]);
     expect(asked[0]?.sql).toContain("WHERE policies.tenant_id = $1 AND policies.policy_number = $2");
+  });
+
+  it("decides one undecided claim of the organisation in one statement, by a person of the organisation", async () => {
+    const { store, asked } = recording([]);
+    expect(await store.decide(2, 4, { status: "approved", note: null }, " Riley@Example.com ", "2026-08-02")).toBeUndefined();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.values).toEqual([2, 4, "approved", null, "2026-08-02", "riley@example.com"]);
+    expect(asked[0]?.sql).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
+    expect(asked[0]?.sql).toContain("AND people.tenant_id = $1 AND people.email = $6");
+  });
+
+  it("names who decided, from the organisation's own people", async () => {
+    const { store, asked } = recording();
+    await store.find(2, 4);
+    expect(asked[0]?.sql).toContain("LEFT JOIN people AS deciders ON deciders.tenant_id = claims.tenant_id AND deciders.id = claims.decided_by");
   });
 
   it("fails on a row of another shape", async () => {

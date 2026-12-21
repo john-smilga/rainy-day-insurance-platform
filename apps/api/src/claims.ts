@@ -18,6 +18,9 @@ export type Claim = {
   reportedOn: string;
   channel: string;
   decidedOn: string | null;
+  /** The name of the person who decided, or nothing while undecided and for claims decided before people could sign in. */
+  decidedBy: string | null;
+  decisionNote: string | null;
 };
 
 export type ClaimPage = { data: Claim[]; nextCursor: string | null };
@@ -26,6 +29,15 @@ export type ClaimPage = { data: Claim[]; nextCursor: string | null };
 export type Cursor = { reportedOn: string; id: number; status: ClaimStatus | null };
 
 export type NewClaim = { policyNumber: string; description: string; amountCents: number };
+
+/** What a decision makes of a claim. */
+export type DecidedStatus = "approved" | "rejected";
+export type Decision = { status: DecidedStatus; note: string | null };
+
+/** The statuses a claim can still be decided from. */
+const UNDECIDED: readonly ClaimStatus[] = ["open", "in review"];
+
+export const NOTE_LIMIT = 1_000;
 
 export const DEFAULT_LIMIT = 20;
 
@@ -37,10 +49,21 @@ const FIELD_MESSAGES: Record<string, string> = {
   policyNumber: "Enter a policy number of up to 40 characters.",
   description: "Describe what happened in 1 to 2,000 characters.",
   amountCents: "Enter an amount from $0.01 to $1,000,000.",
+  note: "Keep the note to 1,000 characters.",
 };
 
-const badInput = (field: string | undefined): ErrorAnswer =>
-  apiError("bad_request", field === undefined ? {} : { field, message: FIELD_MESSAGES[field] ?? "This value is not valid." });
+/** PostgreSQL cannot keep a null character in text, so it is refused here instead of failing in the database. */
+const NULL_CHARACTER = "Remove the null character from this text.";
+const withoutNull = (text: string) => !text.includes("\u0000");
+
+const badInput = (field: string | undefined, message?: string): ErrorAnswer =>
+  apiError("bad_request", field === undefined ? {} : { field, message: message ?? FIELD_MESSAGES[field] ?? "This value is not valid." });
+
+/** The answer for what Zod refused: the first named input, with its own message unless the text held a null character. */
+const refusal = (error: z.ZodError, fallback?: string): ErrorAnswer => {
+  const issue = error.issues[0];
+  return badInput(firstField(error) ?? fallback, issue?.message === NULL_CHARACTER ? NULL_CHARACTER : undefined);
+};
 
 /** The first input that Zod refused, when it is a named one. */
 function firstField(error: z.ZodError): string | undefined {
@@ -60,9 +83,20 @@ const listQuery = z.object({
 });
 
 const newClaim = z.object({
-  policyNumber: z.string().trim().min(1).max(40),
-  description: z.string().trim().min(1).max(2_000),
+  policyNumber: z.string().trim().min(1).max(40).refine(withoutNull, NULL_CHARACTER),
+  description: z.string().trim().min(1).max(2_000).refine(withoutNull, NULL_CHARACTER),
   amountCents: z.int().min(1).max(100_000_000),
+});
+
+// Strict, so a field of another name, such as a misspelt note, is refused rather than dropped without a word.
+// Counted in code points, as PostgreSQL's char_length does, so an emoji is one character.
+const decisionBody = z.strictObject({
+  note: z
+    .string()
+    .trim()
+    .refine((note) => [...note].length <= NOTE_LIMIT)
+    .refine(withoutNull, NULL_CHARACTER)
+    .optional(),
 });
 
 const cursorShape = z.object({
@@ -104,7 +138,17 @@ export function readListQuery(query: unknown): { ok: true; request: ListRequest 
 /** The body of a new claim, checked. Text is trimmed. */
 export function readNewClaim(body: unknown): { ok: true; claim: NewClaim } | { ok: false; answer: ErrorAnswer } {
   const parsed = newClaim.safeParse(body);
-  return parsed.success ? { ok: true, claim: parsed.data } : { ok: false, answer: badInput(firstField(parsed.error)) };
+  return parsed.success ? { ok: true, claim: parsed.data } : { ok: false, answer: refusal(parsed.error) };
+}
+
+/** The body of a decision, checked. A missing body or note, or one of only spaces, is no note. */
+export function readDecisionNote(body: unknown): { ok: true; note: string | null } | { ok: false; answer: ErrorAnswer } {
+  const parsed = decisionBody.safeParse(body ?? {});
+  if (!parsed.success) {
+    const unknownField = parsed.error.issues.some((issue) => issue.code === "unrecognized_keys");
+    return { ok: false, answer: unknownField ? badInput(undefined) : refusal(parsed.error, "note") };
+  }
+  return { ok: true, note: parsed.data.note || null };
 }
 
 export type ClaimStore = {
@@ -113,6 +157,11 @@ export type ClaimStore = {
   find(organisationId: number, claimId: number): Promise<Claim | undefined>;
   /** Stores the claim on the organisation's policy with that number. Nothing when it has no such policy. */
   file(organisationId: number, claim: NewClaim, reportedOn: string): Promise<Claim | undefined>;
+  /**
+   * Decides an undecided claim of the organisation, by the person of the organisation with this email. Nothing when no
+   * claim changed: it is not there, it was already decided, or there is no such person.
+   */
+  decide(organisationId: number, claimId: number, decision: Decision, deciderEmail: string, decidedOn: string): Promise<Claim | undefined>;
 };
 
 /** The columns of a claim, from a claims row under this name joined with its policy. */
@@ -126,10 +175,16 @@ const columns = (claims: string) => `
   ${claims}.amount_cents AS "amountCents",
   ${claims}.reported_on::text AS "reportedOn",
   ${claims}.channel,
-  ${claims}.decided_on::text AS "decidedOn"
+  ${claims}.decided_on::text AS "decidedOn",
+  deciders.name AS "decidedBy",
+  ${claims}.decision_note AS "decisionNote"
 `;
 
-const withPolicy = (claims: string) => `JOIN policies ON policies.tenant_id = ${claims}.tenant_id AND policies.id = ${claims}.policy_id`;
+/** The policy of a claims row under this name, and the person who decided it, if anyone did. */
+const withPolicy = (claims: string) => `
+  JOIN policies ON policies.tenant_id = ${claims}.tenant_id AND policies.id = ${claims}.policy_id
+  LEFT JOIN people AS deciders ON deciders.tenant_id = ${claims}.tenant_id AND deciders.id = ${claims}.decided_by
+`;
 
 const LIST = `
   SELECT ${columns("claims")}
@@ -163,6 +218,22 @@ const FILE = `
   ${withPolicy("filed")}
 `;
 
+// One statement, so of two people deciding at once only the first changes the row: the second waits for its lock, then
+// finds the claim decided. The person is looked up inside the organisation, so only someone of its own can decide.
+const DECIDE = `
+  WITH decided AS (
+    UPDATE claims
+    SET status = $3::text, decision_note = $4::text, decided_on = $5::date, decided_by = people.id
+    FROM people
+    WHERE claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')
+      AND people.tenant_id = $1 AND people.email = $6
+    RETURNING claims.*
+  )
+  SELECT ${columns("decided")}
+  FROM decided
+  ${withPolicy("decided")}
+`;
+
 const claimRow = z.object({
   id: z.int(),
   policyNumber: z.string(),
@@ -174,6 +245,8 @@ const claimRow = z.object({
   reportedOn: z.string(),
   channel: z.string(),
   decidedOn: z.string().nullable(),
+  decidedBy: z.string().nullable(),
+  decisionNote: z.string().nullable(),
 });
 
 const readRows = (rows: unknown[]): Claim[] => rows.map((row) => claimRow.parse(row));
@@ -190,6 +263,10 @@ export function createClaimStore(query: Query): ClaimStore {
     },
     async file(organisationId, { policyNumber, description, amountCents }, reportedOn) {
       const { rows } = await query(FILE, [organisationId, policyNumber, description, amountCents, reportedOn]);
+      return readRows(rows)[0];
+    },
+    async decide(organisationId, claimId, { status, note }, deciderEmail, decidedOn) {
+      const { rows } = await query(DECIDE, [organisationId, claimId, status, note, decidedOn, deciderEmail.trim().toLowerCase()]);
       return readRows(rows)[0];
     },
   };
@@ -237,4 +314,33 @@ export async function answerFiling(
   const today = now().toISOString().slice(0, 10);
   const claim = await store.file(checked.id, read.claim, today);
   return claim === undefined ? apiError("unknown_policy", { field: "policyNumber" }) : { status: 201, body: claim };
+}
+
+/**
+ * Approves or rejects a claim of the organisation, today, by the signed-in person, with an optional note. A claim that
+ * was already decided cannot be decided again: that answers 409, as does the second of two decisions made at once.
+ */
+export async function answerDecision(
+  email: string,
+  organisationId: unknown,
+  claimId: unknown,
+  status: DecidedStatus,
+  body: unknown,
+  { find, store }: ClaimParts,
+  now: () => Date = () => new Date(),
+): Promise<Answer<Claim>> {
+  const checked = await checkOrganisation(email, organisationId, find);
+  if (!checked.ok) return checked.answer;
+  const id = readId(claimId);
+  if (id === undefined) return apiError("not_found");
+  const read = readDecisionNote(body);
+  if (!read.ok) return read.answer;
+  const today = now().toISOString().slice(0, 10);
+  const decided = await store.decide(checked.id, id, { status, note: read.note }, email, today);
+  if (decided !== undefined) return { status: 200, body: decided };
+  // Nothing changed: tell a claim that is not there from one that was decided already.
+  const claim = await store.find(checked.id, id);
+  if (claim === undefined) return apiError("not_found");
+  // Still undecided, so the person was not found in the organisation, as when they were removed a moment ago.
+  return UNDECIDED.includes(claim.status) ? apiError("no_organisation") : apiError("already_decided");
 }

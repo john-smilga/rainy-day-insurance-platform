@@ -1,8 +1,43 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claimKey, Navigation, OverviewArea } from "./App";
-import { ClaimDetails, ClaimForm, ClaimListTools, ClaimTable, claimsGate, filingAccess, goToFiledClaim, HeldContent, holdThroughRecheck, readForm } from "./claims-pages";
-import { type Claim, firstPage, type ListView, loadClaims, UNCONFIRMED_MESSAGE } from "./claims";
+import {
+  afterLoad,
+  checkNote,
+  noteErrorAfterEdit,
+  createClaimLoads,
+  ClaimSections,
+  ClaimDetails,
+  ClaimForm,
+  ClaimListTools,
+  ClaimTable,
+  claimsGate,
+  DECIDED_BEFORE_SIGN_IN,
+  NOT_RECORDED,
+  offersDecision,
+  resultAfterLoad,
+  sectionsKey,
+  type ShownClaim,
+  DecisionArea,
+  decisionMessage,
+  filingAccess,
+  goToFiledClaim,
+  HeldContent,
+  holdThroughRecheck,
+  readForm,
+} from "./claims-pages";
+import {
+  ALREADY_DECIDED,
+  type Claim,
+  DECISION_UNCONFIRMED,
+  type DecisionResult,
+  DECISIONS_NOT_AVAILABLE,
+  firstPage,
+  type ListView,
+  loadClaims,
+  type Outcome,
+  UNCONFIRMED_MESSAGE,
+} from "./claims";
 import { centsFromDollars } from "./money";
 import { pageFor } from "./pages";
 import type { Session } from "./session";
@@ -303,6 +338,13 @@ describe("long descriptions", () => {
     expect(html).toContain(long.trim());
     expect(html).not.toContain("line-clamp");
   });
+
+  it("wrap anywhere on the detail page, as does a long note, so a word without spaces stays inside the grid", () => {
+    const word = "x".repeat(400);
+    const html = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...longClaim, status: "approved", decidedBy: null, decisionNote: word } }} />);
+    expect(html.match(/<span class="whitespace-pre-wrap wrap-anywhere">/g)).toHaveLength(2);
+    expect(html).toContain(word);
+  });
 });
 
 describe("the key of a latest claim", () => {
@@ -311,5 +353,260 @@ describe("the key of a latest claim", () => {
   it("is its id, and for an older API its policy and place, so two claims of one policy never share one", () => {
     expect(claimKey({ ...claim, id: 7 }, 0)).toBe("7");
     expect(claimKey(claim, 0)).not.toBe(claimKey(claim, 1));
+  });
+});
+
+describe("the decision on a claim", () => {
+  const OPEN: Claim = { ...CLAIM, status: "open", decidedOn: null, decidedBy: null, decisionNote: null };
+  const area = (claim: Claim, result?: DecisionResult, sending?: "approve" | "reject") =>
+    renderToStaticMarkup(<DecisionArea claim={claim} result={result} note="" sending={sending} error={undefined} onNote={() => undefined} onDecide={() => undefined} />);
+
+  it("offers a note and both buttons only on an undecided claim", () => {
+    for (const status of ["open", "in review"]) {
+      const html = area({ ...OPEN, status });
+      for (const text of ["Approve", "Reject", 'name="note"']) expect(html).toContain(text);
+    }
+    expect(area(CLAIM)).toBe("");
+    expect(area({ ...OPEN, status: "rejected" })).toBe("");
+  });
+
+  it("cannot be sent twice while one is on its way", () => {
+    const html = area(OPEN, undefined, "approve");
+    expect(html).toContain("Approving…");
+    expect(html.match(/<button[^>]*disabled=""/g)).toHaveLength(2);
+  });
+
+  it("says someone else decided first, and shows it next to their decision once loaded again", () => {
+    expect(area(OPEN, { kind: "already-decided" })).toContain(ALREADY_DECIDED);
+    const reloaded = area({ ...CLAIM, decidedBy: "Jordan Made-up" }, { kind: "already-decided" });
+    expect([reloaded.includes(ALREADY_DECIDED), reloaded.includes("Approve")]).toEqual([true, false]);
+  });
+
+  it("offers no buttons once someone else decided first, even before their decision has loaded", () => {
+    expect(offersDecision(OPEN, { kind: "already-decided" })).toBe(false);
+    expect(offersDecision(OPEN, { kind: "unconfirmed" })).toBe(true);
+    expect(offersDecision(OPEN, undefined)).toBe(true);
+    const html = area(OPEN, { kind: "already-decided" });
+    expect([html.includes(ALREADY_DECIDED), html.includes("Approve")]).toEqual([true, false]);
+  });
+
+  it("drops an older failure once the claim shown is decided, and keeps the notice that someone came first", () => {
+    const decided = { ...OPEN, status: "approved", decidedOn: "2026-08-02" };
+    expect(area(OPEN, { kind: "unconfirmed" })).toContain(DECISION_UNCONFIRMED);
+    expect(area(decided, { kind: "unconfirmed" })).toBe("");
+    expect(area(decided, { kind: "refused", message: "Made-up message." })).toBe("");
+    expect(area(decided, { kind: "already-decided" })).toContain(ALREADY_DECIDED);
+  });
+
+  it.each([
+    ["the session ended", { kind: "signed-out" }],
+    ["decisions were not available", { kind: "not-available" }],
+    ["a decision was not confirmed", { kind: "unconfirmed" }],
+    ["a decision was refused", { kind: "refused", message: "Made-up message." }],
+  ] as [string, DecisionResult][])("brings the buttons back after %s once a fresh load shows the claim undecided, with the draft note", (_name, result) => {
+    expect(offersDecision(OPEN, result)).toBe(result.kind === "unconfirmed" || result.kind === "refused");
+    // Attempt at generation 1, then a load that started after it.
+    const fresh = resultAfterLoad(result, { ...OPEN }, 1, 1);
+    expect(fresh).toBeUndefined();
+    const html = renderToStaticMarkup(
+      <DecisionArea claim={OPEN} result={fresh} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+    );
+    expect([html.includes("Approve"), html.includes("Made-up draft"), html.includes('role="alert"')]).toEqual([true, true, false]);
+  });
+
+  it("keeps the notice that someone came first once the fresh load shows their decision", () => {
+    const decided = { ...OPEN, status: "approved" };
+    expect(resultAfterLoad({ kind: "already-decided" }, decided, 2, 1)).toEqual({ kind: "already-decided" });
+  });
+
+  describe("a load and an uncertain decision attempt", () => {
+    it("keeps the warning, and never brings back hidden buttons, for a load that started before the attempt", () => {
+      const loads = createClaimLoads();
+      const before = loads.begin();
+      const attemptAt = loads.attempt();
+      expect(before.isCurrent()).toBe(false);
+      for (const result of [{ kind: "unconfirmed" }, { kind: "signed-out" }, { kind: "not-available" }] as DecisionResult[]) {
+        expect(resultAfterLoad(result, OPEN, before.started, attemptAt)).toBe(result);
+      }
+      const html = area(OPEN, resultAfterLoad({ kind: "unconfirmed" }, OPEN, before.started, attemptAt));
+      expect(html).toContain(DECISION_UNCONFIRMED);
+      expect(area(OPEN, resultAfterLoad({ kind: "signed-out" }, OPEN, before.started, attemptAt))).not.toContain("Approve");
+    });
+
+    it("keeps the warning for a load that started while the request ran and arrives after the unconfirmed answer", () => {
+      const loads = createClaimLoads();
+      loads.attempt();
+      const during = loads.begin();
+      const answeredAt = loads.attempt();
+      expect(during.isCurrent()).toBe(false);
+      const kept = resultAfterLoad({ kind: "unconfirmed" }, OPEN, during.started, answeredAt);
+      expect(kept).toEqual({ kind: "unconfirmed" });
+      expect(area(OPEN, kept)).toContain(DECISION_UNCONFIRMED);
+    });
+
+    it("clears the warning only for a load that started after the answer came and shows the claim still undecided", () => {
+      const loads = createClaimLoads();
+      loads.attempt();
+      const answeredAt = loads.attempt();
+      const after = loads.begin();
+      expect(after.isCurrent()).toBe(true);
+      expect(resultAfterLoad({ kind: "unconfirmed" }, OPEN, after.started, answeredAt)).toBeUndefined();
+    });
+  });
+
+  it("offers no form and no message on a claim of an older API, which has no decision fields", () => {
+    const { decidedBy: _by, decisionNote: _note, ...older } = OPEN;
+    expect(offersDecision(older, undefined)).toBe(false);
+    expect(area(older)).toBe("");
+    expect(offersDecision({ ...OPEN, decidedBy: null }, undefined)).toBe(true);
+  });
+
+  it("still says calmly that decisions are not available after a rollback to an older API once the page was loaded", () => {
+    const html = area(OPEN, { kind: "not-available" });
+    expect([html.includes(DECISIONS_NOT_AVAILABLE), html.includes("Approve")]).toEqual([true, false]);
+  });
+
+  it("says calmly that an older API has no decisions, and offers none", () => {
+    const html = area(OPEN, { kind: "not-available" });
+    expect([html.includes(DECISIONS_NOT_AVAILABLE), html.includes("Approve")]).toEqual([true, false]);
+  });
+
+  it("names what came of a decision", () => {
+    expect(decisionMessage({ kind: "unconfirmed" })).toBe(DECISION_UNCONFIRMED);
+    expect(decisionMessage({ kind: "refused", message: "Made-up message." })).toBe("Made-up message.");
+    expect(decisionMessage({ kind: "signed-out" })).toContain("Sign in again");
+    expect(decisionMessage({ kind: "decided", claim: CLAIM })).toBeUndefined();
+    expect(decisionMessage(undefined)).toBeUndefined();
+  });
+
+  it("draws the decision and the documents as two sections without keys of their own, so they never share one", () => {
+    const props = { organisationId: 2, claim: OPEN, loadedAt: 0, pending: false, onAttempt: () => 1, onDecided: () => undefined, onReload: () => undefined };
+    const sections = ClaimSections(props);
+    const children: unknown = sections.props.children;
+    expect(Array.isArray(children) && children.map((child: { key: unknown }) => child.key)).toEqual([null, null]);
+    const html = renderToStaticMarkup(<ClaimSections {...props} />);
+    for (const text of ["Decision", "Approve", "Documents"]) expect(html).toContain(text);
+  });
+
+  it("names a note that is too long instead of cutting it, counted without the spaces around it as the API does", () => {
+    expect(checkNote("x".repeat(1_000))).toBeUndefined();
+    expect(checkNote(`  \n${"x".repeat(1_000)}\t  `)).toBeUndefined();
+    expect(checkNote(`  ${"x".repeat(1_001)}  `)).toBe("Keep the note to 1,000 characters; this has 1,001.");
+    // An umbrella emoji is one code point and two UTF-16 units, and one character to PostgreSQL.
+    expect(checkNote(`${"x".repeat(999)}\u{1F302}`)).toBeUndefined();
+    expect(checkNote(`${"x".repeat(1_000)}\u{1F302}`)).toBe("Keep the note to 1,000 characters; this has 1,001.");
+    expect(checkNote("x".repeat(1_234))).toBe("Keep the note to 1,000 characters; this has 1,234.");
+  });
+
+  it("checks the note again on each edit only while it is marked too long", () => {
+    const tooLong = checkNote("x".repeat(1_001));
+    expect(noteErrorAfterEdit(tooLong, "x".repeat(1_000))).toBeUndefined();
+    expect(noteErrorAfterEdit(tooLong, "x".repeat(1_002))).toBe("Keep the note to 1,000 characters; this has 1,002.");
+    // Typing does not raise the message before a decision was tried.
+    expect(noteErrorAfterEdit(undefined, "x".repeat(1_002))).toBeUndefined();
+  });
+
+  describe("when the session is confirmed again and the claim loads again", () => {
+    const key = "2 7";
+    const shownOpen = { key, outcome: { kind: "loaded" as const, value: OPEN } };
+
+    it("keeps the draft note of a claim that is still undecided: the sections keep their key and the form stays", () => {
+      const reloaded = afterLoad(shownOpen, key, { kind: "loaded", value: { ...OPEN } }, true);
+      expect(reloaded.outcome.kind === "loaded" && sectionsKey(2, reloaded.outcome.value.id)).toBe(sectionsKey(2, OPEN.id));
+      const html = renderToStaticMarkup(
+        <DecisionArea claim={OPEN} result={undefined} note="Made-up draft" sending={undefined} error={undefined} onNote={() => undefined} onDecide={() => undefined} />,
+      );
+      expect([html.includes("Made-up draft"), html.includes("Approve")]).toEqual([true, true]);
+    });
+
+    it("shows a decision made elsewhere and hides the buttons", () => {
+      const decided = { ...OPEN, status: "rejected", decidedOn: "2026-08-02", decidedBy: "Jordan Made-up", decisionNote: "Made-up reason." };
+      const reloaded = afterLoad(shownOpen, key, { kind: "loaded", value: decided }, true);
+      expect(reloaded).toEqual({ key, outcome: { kind: "loaded", value: decided } });
+      const details = renderToStaticMarkup(<ClaimDetails outcome={reloaded.outcome} />);
+      for (const text of ["rejected", "2026-08-02", "Jordan Made-up", "Made-up reason."]) expect(details).toContain(text);
+      expect(area(decided)).toBe("");
+    });
+
+    it("shows a loading error after someone decided first and the new load fails, instead of the open claim", () => {
+      const loads = createClaimLoads();
+      loads.conflict();
+      const load = loads.begin();
+      expect(load.keepOnFailure).toBe(false);
+      expect(afterLoad(shownOpen, key, { kind: "failed" }, load.keepOnFailure)).toEqual({ key, outcome: { kind: "failed" } });
+      loads.settled();
+      expect(loads.begin().keepOnFailure).toBe(true);
+      const html = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "failed" }} onRetry={() => undefined} />);
+      for (const text of ["cannot be loaded right now", "Try again"]) expect(html).toContain(text);
+    });
+
+    describe("a load on its way while a decision is confirmed", () => {
+      const decided = { ...OPEN, status: "approved", decidedOn: "2026-08-02", decidedBy: "Riley Made-up", decisionNote: null };
+      /** The page's two steps: a load that came back, and a decision the API confirmed. */
+      const page = () => {
+        const loads = createClaimLoads();
+        let shown: ShownClaim | undefined = shownOpen;
+        return {
+          loads,
+          arrive: (load: ReturnType<typeof loads.begin>, outcome: Outcome<Claim>) => {
+            loads.settled();
+            if (load.isCurrent()) shown = afterLoad(shown, key, outcome, load.keepOnFailure);
+          },
+          decide: (claim: Claim) => {
+            loads.decided();
+            shown = { key, outcome: { kind: "loaded", value: claim } };
+          },
+          shown: () => shown,
+        };
+      };
+
+      it("ignores the load when it arrives after the decision", () => {
+        const { loads, arrive, decide, shown } = page();
+        const load = loads.begin();
+        decide(decided);
+        arrive(load, { kind: "loaded", value: OPEN });
+        expect(shown()?.outcome).toEqual({ kind: "loaded", value: decided });
+      });
+
+      it("lets the decision win when the load arrives before it", () => {
+        const { loads, arrive, decide, shown } = page();
+        const load = loads.begin();
+        arrive(load, { kind: "loaded", value: OPEN });
+        decide(decided);
+        expect(shown()?.outcome).toEqual({ kind: "loaded", value: decided });
+        const next = loads.begin();
+        arrive(next, { kind: "loaded", value: decided });
+        expect(shown()?.outcome).toEqual({ kind: "loaded", value: decided });
+      });
+    });
+
+    it("keeps the claim, and so the draft, when the new load fails, but not for another claim or another answer", () => {
+      expect(afterLoad(shownOpen, key, { kind: "failed" }, true)).toBe(shownOpen);
+      expect(afterLoad(shownOpen, "2 8", { kind: "failed" }, true)).toEqual({ key: "2 8", outcome: { kind: "failed" } });
+      expect(afterLoad(shownOpen, key, { kind: "signed-out" }, true)).toEqual({ key, outcome: { kind: "signed-out" } });
+      expect(afterLoad(undefined, key, { kind: "failed" }, true)).toEqual({ key, outcome: { kind: "failed" } });
+    });
+  });
+
+  it("shows who decided, when, and the note", () => {
+    const html = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, decidedBy: "Jordan Made-up", decisionNote: "The made-up ticket checks out." } }} />);
+    for (const text of ["approved", "2026-07-09", "Decided by", "Jordan Made-up", "Decision note", "The made-up ticket checks out."]) expect(html).toContain(text);
+  });
+
+  it("goes by the status: a decided claim without a day shows the day as not recorded, and still names nobody", () => {
+    const noDay = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, status: "rejected", decidedOn: null, decidedBy: null, decisionNote: null } }} />);
+    for (const text of [NOT_RECORDED, DECIDED_BEFORE_SIGN_IN]) expect(noDay).toContain(text);
+    expect(noDay).not.toContain("Not yet");
+    const olderNoDay = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, decidedOn: null } }} />);
+    expect([olderNoDay.includes(NOT_RECORDED), olderNoDay.includes("Decided by")]).toEqual([true, false]);
+  });
+
+  it("says a seeded decision came before sign-in, and leaves the row out for an older API", () => {
+    const seeded = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: { ...CLAIM, decidedBy: null, decisionNote: null } }} />);
+    expect([seeded.includes(DECIDED_BEFORE_SIGN_IN), seeded.includes("Decision note")]).toEqual([true, false]);
+    const older = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: CLAIM }} />);
+    expect([older.includes("Decided by"), older.includes("2026-07-09")]).toEqual([false, true]);
+    const undecided = renderToStaticMarkup(<ClaimDetails outcome={{ kind: "loaded", value: OPEN }} />);
+    expect([undecided.includes("Decided by"), undecided.includes("Not yet")]).toEqual([false, true]);
   });
 });
