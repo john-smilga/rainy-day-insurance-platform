@@ -272,3 +272,106 @@ export function finishOlder(state: HistoryState, request: OlderRequest, outcome:
   const current = state.key === request.key && state.generation === request.generation && view !== "loading" && view.kind === "loaded" && view.nextCursor === request.cursor;
   return current ? { ...state, view: appendHistory(view, outcome) } : state;
 }
+
+/** What a download of the whole history came to. Any 404 is an API without the download, as for the history itself. */
+export type DownloadOutcome = { kind: "file"; blob: Blob } | { kind: "signed-out" } | { kind: "not-available" } | { kind: "failed" };
+
+// A long history on a slow connection.
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+
+/** The last row of every whole file. A file without it was cut off on the way. */
+const LAST_ROW = new TextEncoder().encode('"File","","","End of history",""\r\n');
+
+/** Whether the file ends with its last row, read from its last bytes alone, so the file itself stays as it came. */
+async function endsWhole(blob: Blob): Promise<boolean> {
+  if (blob.size < LAST_ROW.length) return false;
+  const end = new Uint8Array(await blob.slice(blob.size - LAST_ROW.length).arrayBuffer());
+  return end.every((byte, index) => byte === LAST_ROW[index]);
+}
+
+/** The type an answer says it carries, without its parameters. */
+const typeOf = (response: Response) => (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+
+/** The whole history of a claim as the API's CSV file, kept exactly as it arrived, its byte order mark included. */
+export async function downloadHistory(organisationId: number, claimId: number, signal: AbortSignal): Promise<DownloadOutcome> {
+  try {
+    const response = await api(`/api/v1/organisations/${organisationId}/claims/${claimId}/history/download`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]),
+    });
+    if (response.status === 401) return { kind: "signed-out" };
+    if (response.status === 404) return { kind: "not-available" };
+    if (response.status !== 200 || typeOf(response) !== "text/csv") return { kind: "failed" };
+    const blob = await response.blob();
+    return (await endsWhole(blob)) ? { kind: "file", blob } : { kind: "failed" };
+  } catch {
+    return { kind: "failed" };
+  }
+}
+
+/** The name a saved history gets, the same as the API's. */
+export const historyFileName = (claimId: number, now: Date) => `claim-${claimId}-history-${now.toISOString().slice(0, 10)}.csv`;
+
+/** The message under the button after a download, if any. */
+export function downloadMessage(outcome: DownloadOutcome): string | undefined {
+  if (outcome.kind === "signed-out") return "Sign in again to download the history.";
+  if (outcome.kind === "not-available") return "Downloading the history is not available yet.";
+  if (outcome.kind === "failed") return "The history cannot be downloaded right now. Try again.";
+  return undefined;
+}
+
+/**
+ * Downloads the history for one section, one file at a time, and hands it on only while the section is there. When it
+ * goes away, the download on its way is cancelled and a file that arrives late is dropped. While the session is checked
+ * again, what arrives waits until the same person is confirmed.
+ */
+export function createHistoryDownloader(
+  fetchFile: (signal: AbortSignal) => Promise<DownloadOutcome>,
+  save: (blob: Blob) => void,
+  fail: (outcome: Exclude<DownloadOutcome, { kind: "file" }>) => void,
+) {
+  let active = false;
+  let holding = false;
+  /** The download on its way, until what it brought is handed on or dropped. */
+  let running: AbortController | undefined;
+  let held: (() => void) | undefined;
+  return {
+    start(): void {
+      active = true;
+    },
+    stop(): void {
+      active = false;
+      running?.abort();
+      running = undefined;
+      held = undefined;
+    },
+    /** While the session is checked again, nothing is saved. */
+    hold(): void {
+      holding = true;
+    },
+    /** The same person and organisation were confirmed: what arrived meanwhile is handed on now. */
+    release(): void {
+      holding = false;
+      const waiting = held;
+      held = undefined;
+      waiting?.();
+    },
+    /** Starts a download, unless one is on its way or the section is gone. Whether it started. */
+    download(): boolean {
+      if (!active || running !== undefined) return false;
+      const controller = new AbortController();
+      running = controller;
+      const arrived = (outcome: DownloadOutcome) => {
+        if (controller.signal.aborted || running !== controller) return;
+        const deliver = () => {
+          running = undefined;
+          if (outcome.kind === "file") save(outcome.blob);
+          else fail(outcome);
+        };
+        if (holding) held = deliver;
+        else deliver();
+      };
+      void fetchFile(controller.signal).then(arrived, () => arrived({ kind: "failed" }));
+      return true;
+    },
+  };
+}

@@ -1395,6 +1395,235 @@ jobs:
           . "$RUNNER_TEMP/seeded-rows.sh"
           seed
           test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
+      - name: A claim's history as a file, whole, for its own organisation only, then fill the database again
+        run: |
+          # The file functions of the built API, as the API's own user, against the database the seed filled. Each call runs
+          # in a request of its own, and the chunks of the file are joined into one text.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerAssignment, answerTaking } from "/app/dist/assignments.js";
+          import { answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerUpload, createDocumentStore, createUploadGate } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { createHistoryStore } from "/app/dist/history.js";
+          import { FILE_BATCH, prepareHistoryFile } from "/app/dist/history-file.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const history = createHistoryStore(query);
+          const parts = { find, store };
+          const fileParts = { find, claims: store, history };
+          const documents = createDocumentStore(query, transaction);
+          const documentParts = { find, claims: store, documents, files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const requestIds = [];
+          const inRequest = (work) => {
+            const id = randomUUID();
+            requestIds.push(id);
+            return duringRequest(id, work);
+          };
+          const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
+
+          /** The whole file as one text, or the error answer. */
+          async function download(email, organisation, claim) {
+            const file = await inRequest(() => prepareHistoryFile(email, organisation, String(claim), fileParts));
+            if (!("rest" in file)) return { answer: file };
+            let text = file.head;
+            for await (const chunk of file.rest) text += chunk;
+            return { headers: file.headers, text };
+          }
+
+          /** RFC 4180: rows of cells, with quoted cells that may hold commas, quotes and line breaks. */
+          function parseCsv(text) {
+            const rows = [];
+            let row = [];
+            let cell = "";
+            let quoted = false;
+            for (let index = 0; index < text.length; index += 1) {
+              const character = text[index];
+              if (quoted) {
+                if (character === '"' && text[index + 1] === '"') {
+                  cell += '"';
+                  index += 1;
+                } else if (character === '"') quoted = false;
+                else cell += character;
+              } else if (character === '"') quoted = true;
+              else if (character === ",") {
+                row.push(cell);
+                cell = "";
+              } else if (character === "\r" && text[index + 1] === "\n") {
+                row.push(cell);
+                rows.push(row);
+                row = [];
+                cell = "";
+                index += 1;
+              } else cell += character;
+            }
+            return rows;
+          }
+          const section = (rows, name) => rows.filter(([first]) => first === name);
+          const claimValue = (rows, label) => section(rows, "Claim").find(([, , , event]) => event === label)?.[4];
+
+          /** Every row the store gives, batch by batch, with the next batch asked for after the last row. */
+          async function walk(read, positionOf) {
+            const all = [];
+            let after = null;
+            for (;;) {
+              const batch = await read(after);
+              all.push(...batch);
+              if (batch.length < FILE_BATCH) return all;
+              after = positionOf(batch.at(-1));
+            }
+          }
+
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, morgan, jordan, riley } = person;
+            const LAST_ROW = '"File","","","End of history",""\r\n';
+
+            // 1. Avery files a claim whose description starts like a formula and has a line break, uploads a made-up PDF
+            // and takes it; Jordan gives it to Morgan, who approves it with a note that holds an @.
+            const policies = makePolicies(tenants[0], size).policies;
+            const description = "=1+2 made-up hail on the greenhouse\nand on the made-up shed";
+            const filed = await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[81].policyNumber, description, amountCents: 4_200 }, parts));
+            const claim = filed.body.id;
+            const upload = await inRequest(() => answerUpload(avery.email, "1", String(claim), async () => ({ name: "made-up-quote.pdf", bytes: pdf }), documentParts));
+            const taken = await inRequest(() => answerTaking(avery.email, "1", String(claim), {}, parts));
+            const moved = await inRequest(() => answerAssignment(jordan.email, "1", String(claim), { ownerId: morgan.id, currentOwnerId: avery.id }, parts));
+            const note = "Checked with the @fieldteam";
+            const decided = await inRequest(() => answerDecision(morgan.email, "1", String(claim), "approved", { note }, parts));
+            ensure([filed, upload, taken, moved, decided].map((answer) => answer.status).join() === "201,201,200,200,200", "the five changes go through");
+
+            // 2. The file for Avery: its headers, its first bytes and its last row.
+            const { headers, text } = await download(avery.email, "1", claim);
+            ensure(headers?.["Content-Type"] === "text/csv; charset=utf-8", "the file is CSV in UTF-8");
+            ensure(headers?.["Content-Disposition"]?.startsWith(`attachment; filename="claim-${claim}-history-`), "the file is a download named after the claim");
+            ensure(text?.startsWith('\uFEFF"Section","Time (UTC)","Person","Event","Detail"\r\n'), "the file starts with the byte order mark and the header");
+            ensure(text?.endsWith(LAST_ROW), "the file ends with its last row");
+
+            // 3. Read as CSV: the summary, the document and the changes with who made them, oldest first.
+            const rows = parseCsv(text.slice(1));
+            ensure(claimValue(rows, "Claim number") === String(claim), "the summary names the claim");
+            ensure(claimValue(rows, "Description") === `\t${description}`, "the description keeps its line break, with a tab before the formula");
+            ensure(claimValue(rows, "Status") === "Approved", "the status is Approved");
+            ensure(claimValue(rows, "Decided by") === morgan.name, "Morgan decided it");
+            ensure(claimValue(rows, "Decision note") === note, "the note keeps its @");
+            const documentRows = section(rows, "Document");
+            ensure(
+              documentRows.length === 1 && documentRows[0][2] === avery.name && documentRows[0][4].startsWith("made-up-quote.pdf. PDF, "),
+              "one document, uploaded by Avery, with its name and kind",
+            );
+            const changes = section(rows, "History");
+            ensure(
+              isDeepStrictEqual(
+                changes.map(([, , , sentence]) => sentence),
+                [
+                  `${avery.name} filed the claim.`,
+                  `${avery.name} uploaded made-up-quote.pdf.`,
+                  `${avery.name} took the claim.`,
+                  `${jordan.name} reassigned the claim from ${avery.name} to ${morgan.name}.`,
+                  `${morgan.name} approved the claim.`,
+                ],
+              ),
+              "the changes are the filing, the upload, the take, the change of owner and the decision, oldest first",
+            );
+            ensure(isDeepStrictEqual(changes.map(([, , who]) => who), [avery.name, avery.name, avery.name, jordan.name, morgan.name]), "each change names who made it");
+            ensure(section(rows, "File").find(([, , , event]) => event === "Downloaded by")?.[2] === avery.name, "Avery is named as who downloaded it");
+
+            // 4. No account address, request id or key of the audit log.
+            for (const hidden of [...people.map((item) => item.email), ...requestIds, "requestId", "uploadedById", "decidedById", "filedById"]) {
+              ensure(!text.includes(hidden), `the file holds no ${hidden}`);
+            }
+
+            // 5. Another organisation and a claim that does not exist get a 404 as a JSON error.
+            const { rows: highest } = await query("SELECT max(id) + 1000 AS id FROM claims");
+            for (const [email, organisation, asked, name] of [
+              [riley.email, "1", claim, "riley under the first company's address"],
+              [riley.email, "2", claim, "riley under the second company's address"],
+              [avery.email, "1", highest[0].id, "a claim that does not exist"],
+            ]) {
+              const { answer } = await download(email, organisation, asked);
+              ensure(answer?.status === 404 && answer.body.error.code === "not_found", `${name} gets 404 as a JSON error`);
+            }
+
+            // 6. The statements themselves find nothing of the claim under the second company.
+            ensure((await history.documents(2, claim, null, FILE_BATCH)).length === 0, "the second company has no document of the first company's claim");
+            ensure((await history.listForward(2, claim, null, FILE_BATCH)).length === 0, "the second company has no history of the first company's claim");
+
+            // 7. Batches: on a second claim, 1,001 changes of owner and 501 uploads, through the stores with their actors.
+            const second = (await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[82].policyNumber, description: "Made-up long history", amountCents: 900 }, parts))).body.id;
+            const owners = rolesWith("claims.own");
+            const asAvery = { kind: "person", personId: avery.id };
+            const asJordan = { kind: "person", personId: jordan.id };
+            let changed = 0;
+            for (let round = 0; round < 501; round += 1) {
+              if ((await inRequest(() => store.take(1, second, avery.email, owners, asAvery))) !== undefined) changed += 1;
+              if (round === 500) break;
+              if ((await inRequest(() => store.assign(1, second, { ownerId: null, currentOwnerId: avery.id }, jordan.email, owners, asJordan))) !== undefined) changed += 1;
+            }
+            ensure(changed === 1_001, "1,001 changes of owner go through");
+            const names = Array.from({ length: 501 }, (_, index) => `batch-${String(index + 1).padStart(4, "0")}.pdf`);
+            for (const fileName of names) {
+              const document = { id: randomUUID(), tenantId: 1, claimId: second, fileName, contentType: "application/pdf", sizeBytes: 1_000, uploaderEmail: avery.email };
+              await inRequest(() => documents.add(document, asAvery));
+            }
+
+            // The ids through the store, batch by batch: each once, in order.
+            const audit = await walk((after) => history.listForward(1, second, after, FILE_BATCH), (row) => row.id);
+            const auditIds = audit.map((row) => BigInt(row.id));
+            ensure(auditIds.every((id, index) => index === 0 || id > auditIds[index - 1]), "the audit rows come oldest first, each once");
+            ensure(audit.filter((row) => row.action === "claim.owner_changed").length === 1_001, "1,001 changes of owner in the history");
+            ensure(audit.filter((row) => row.action === "document.uploaded").length === 501, "501 uploads in the history");
+            const stored = await walk((after) => history.documents(1, second, after, FILE_BATCH), (record) => ({ createdAt: record.createdAt, id: record.id }));
+            ensure(stored.length === 501 && new Set(stored.map((record) => record.id)).size === 501, "501 documents, each once");
+            ensure(isDeepStrictEqual(stored.map((record) => record.fileName), names), "the documents come oldest first");
+
+            // The file by its content: every document and every change once, in order, and the last row last.
+            const long = await download(jordan.email, "1", second);
+            const longRows = parseCsv(long.text.slice(1));
+            ensure(isDeepStrictEqual(section(longRows, "Document").map(([, , , , detail]) => detail.split(". PDF, ")[0]), names), "the file holds the 501 documents once each, in order");
+            const sentences = section(longRows, "History").map(([, , , sentence]) => sentence);
+            const expected = [
+              `${avery.name} filed the claim.`,
+              ...Array.from({ length: 1_001 }, (_, index) => (index % 2 === 0 ? `${avery.name} took the claim.` : `${jordan.name} unassigned ${avery.name}.`)),
+              ...names.map((fileName) => `${avery.name} uploaded ${fileName}.`),
+            ];
+            ensure(sentences.length === audit.length && isDeepStrictEqual(sentences, expected), "the file holds every change once, in the order of the store");
+            ensure(isDeepStrictEqual(longRows.at(-1), ["File", "", "", "End of history", ""]), "the last row is last");
+
+            // 8. A seeded claim tells the state it had when the history began.
+            const { rows: seeded } = await query("SELECT claim_id FROM audit_log WHERE tenant_id = 1 AND action = 'claim.recorded' ORDER BY claim_id LIMIT 1");
+            const old = await download(avery.email, "1", seeded[0].claim_id);
+            const oldRows = section(parseCsv(old.text.slice(1)), "History");
+            ensure(oldRows.some(([, , who, sentence]) => who === "System" && sentence === "System recorded the claim when its history began."), "a seeded claim's history holds its recorded state");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # 9. A new seed leaves nothing of the above.
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          seed
+          test "$(rows)" = "${{ steps.fill.outputs.seeded }}"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user

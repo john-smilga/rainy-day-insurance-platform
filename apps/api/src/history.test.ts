@@ -10,8 +10,10 @@ import {
   encodeHistoryCursor,
   HISTORY_FIELDS,
   type HistoryStore,
+  personIdsOf,
   pickFields,
   readHistoryQuery,
+  toEntries,
 } from "./history.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
@@ -76,6 +78,8 @@ function historyOf(rows: AuditRow[]) {
     list: vi.fn(async (_tenant: number, _claim: number, after: string | null, limit: number) =>
       rows.filter((row) => after === null || BigInt(row.id) < BigInt(after)).slice(0, limit),
     ),
+    listForward: vi.fn(async () => []),
+    documents: vi.fn(async () => []),
     names: vi.fn(async (_tenant: number, ids: number[]) => ids.flatMap((id) => (NAMES[id] === undefined ? [] : [{ id, name: NAMES[id] }]))),
   } satisfies HistoryStore;
   return history;
@@ -292,6 +296,25 @@ describe("answerHistory", () => {
   });
 });
 
+describe("toEntries and personIdsOf", () => {
+  it("give the entries and the people answerHistory gives", async () => {
+    const rows = [
+      rowOf("12", { actorType: "unknown", actorId: null, oldValues: { ownerId: 7 }, newValues: { ownerId: 4 } }),
+      rowOf("11", { action: "claim.filed", actorId: 3, oldValues: null, newValues: { amountCents: 100, reportedOn: "2026-12-01", channel: "web", filedById: 3 } }),
+      rowOf("10", { oldValues: { ownerId: null }, newValues: { ownerId: 3 } }),
+    ];
+    const answer = await answerHistory("jordan@example.com", "1", "4", {}, partsWith(rows));
+    if (answer.status !== 200 || !("data" in answer.body)) throw new Error("no page");
+    expect(toEntries(rows)).toEqual(answer.body.data);
+    expect(personIdsOf(toEntries(rows))).toEqual(answer.body.people.map((person) => person.id));
+    expect(personIdsOf(toEntries(rows))).toEqual([1, 3, 4, 7]);
+  });
+
+  it("names nobody for entries without people", () => {
+    expect(personIdsOf(toEntries([rowOf("1", { actorType: "system", actorId: null, oldValues: null, newValues: null })]))).toEqual([]);
+  });
+});
+
 describe("createHistoryStore", () => {
   function recording(rows: unknown[]) {
     const asked: { sql: string; values: unknown[] | undefined }[] = [];
@@ -317,6 +340,45 @@ describe("createHistoryStore", () => {
   it("fails on a row of another shape", async () => {
     await expect(recording([{ id: "1", action: "claim.filed", actorType: "robot", actorId: null, oldValues: null, newValues: {}, occurredAt: AT }]).store.list(2, 4, null, 21)).rejects.toThrow();
     await expect(recording([{ id: 1, action: "claim.filed", actorType: "system", actorId: null, oldValues: null, newValues: {}, occurredAt: AT }]).store.list(2, 4, null, 21)).rejects.toThrow();
+  });
+
+  it("reads the rows of one claim of one organisation forward, oldest first by the id column", async () => {
+    const row = { id: "100", action: "claim.owner_changed", actorType: "person", actorId: 1, oldValues: null, newValues: { ownerId: 3 }, occurredAt: AT };
+    const { store, asked } = recording([row]);
+    expect(await store.listForward(2, 4, "99", 500)).toEqual([row]);
+    expect(asked[0]?.values).toEqual([2, 4, "99", 500]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("audit_log.tenant_id = $1 AND audit_log.claim_id = $2");
+    expect(sql).toContain("audit_log.id > $3::bigint");
+    expect(sql).toContain("ORDER BY audit_log.id ASC");
+    expect(sql).not.toContain("request_id");
+    await expect(recording([{ ...row, actorType: "robot" }]).store.listForward(2, 4, null, 500)).rejects.toThrow();
+  });
+
+  it("reads the documents of one claim of one organisation, oldest first, after the exact moment and id", async () => {
+    const row = { id: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 900, createdAt: "2026-12-21T14:05:00.123456Z", uploadedBy: "Avery Made-up" };
+    const { store, asked } = recording([row]);
+    expect(await store.documents(2, 4, null, 500)).toEqual([row]);
+    expect(asked[0]?.values).toEqual([2, 4, null, null, 500]);
+    await store.documents(2, 4, { createdAt: "2026-12-21T14:05:00.123456Z", id: row.id }, 500);
+    expect(asked[1]?.values).toEqual([2, 4, "2026-12-21T14:05:00.123456Z", row.id, 500]);
+    const sql = asked[0]?.sql ?? "";
+    expect(sql).toContain("documents.tenant_id = $1 AND documents.claim_id = $2");
+    expect(sql).toContain("uploaders.tenant_id = documents.tenant_id AND uploaders.id = documents.uploaded_by");
+    expect(sql).toContain("(documents.created_at, documents.id) > ($3::timestamptz, $4::uuid)");
+    expect(sql).toContain("ORDER BY documents.created_at ASC, documents.id ASC");
+    expect(sql).toContain("HH24:MI:SS.US");
+    expect(sql).not.toContain("email");
+    expect(await recording([{ ...row, uploadedBy: null }]).store.documents(2, 4, null, 500)).toEqual([{ ...row, uploadedBy: null }]);
+  });
+
+  it.each([
+    ["a moment in milliseconds", { createdAt: "2026-12-21T14:05:00.123Z" }],
+    ["a type that is not stored", { contentType: "text/html" }],
+    ["a size as text", { sizeBytes: "900" }],
+  ])("fails on a document row with %s", async (_name, fields) => {
+    const row = { id: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up.pdf", contentType: "application/pdf", sizeBytes: 900, createdAt: "2026-12-21T14:05:00.123456Z", uploadedBy: null };
+    await expect(recording([{ ...row, ...fields }]).store.documents(2, 4, null, 500)).rejects.toThrow();
   });
 
   it("reads names only inside the organisation, and asks nothing without ids", async () => {

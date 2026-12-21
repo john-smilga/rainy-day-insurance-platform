@@ -4,10 +4,14 @@ import { Subheading } from "./components/heading";
 import { Strong, Text } from "./components/text";
 import {
   arrivedHistory,
+  createHistoryDownloader,
   describeEntry,
+  downloadHistory,
+  downloadMessage,
   exactTime,
   finishOlder,
   historyWanted,
+  historyFileName,
   type HistoryState,
   type HistoryView,
   loadHistory,
@@ -70,12 +74,101 @@ export function HistoryList({ view, onOlder, onRetry }: { view: HistoryView; onO
   );
 }
 
+/** The button that downloads the whole history, and what came of the last try. Without state. */
+export function DownloadButton({ busy, message, onDownload }: { busy: boolean; message: string | undefined; onDownload: () => void }) {
+  return (
+    <div className="flex flex-col items-end gap-2">
+      <Button outline disabled={busy} onClick={onDownload}>
+        {busy ? "Downloading…" : "Download history"}
+      </Button>
+      {message && <Text role="alert">{message}</Text>}
+    </div>
+  );
+}
+
+/** Saves a file through an object URL, kept long enough for the browser to read it. */
+function saveFile(blob: Blob, fileName: string): void {
+  const address = URL.createObjectURL(blob);
+  const link = window.document.createElement("a");
+  link.href = address;
+  link.download = fileName;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(address), 60_000);
+}
+
+/**
+ * Downloads the whole history of one claim as a CSV file. `pending` is true while the session is checked again: a file
+ * that arrives meanwhile waits until the same person and organisation are confirmed. When the section goes away, the
+ * download on its way is cancelled and nothing is saved.
+ */
+export function HistoryDownload({
+  organisationId,
+  claimId,
+  pending,
+  save,
+}: {
+  organisationId: number;
+  claimId: number;
+  pending: boolean;
+  save: (blob: Blob, fileName: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string>();
+  // Belongs to this organisation and claim; the section keys it by both.
+  const [downloader] = useState(() =>
+    createHistoryDownloader(
+      (signal) => downloadHistory(organisationId, claimId, signal),
+      (blob) => {
+        setBusy(false);
+        save(blob, historyFileName(claimId, new Date()));
+      },
+      (outcome) => {
+        setBusy(false);
+        setMessage(downloadMessage(outcome));
+      },
+    ),
+  );
+
+  useEffect(() => {
+    downloader.start();
+    return () => downloader.stop();
+  }, [downloader]);
+
+  useEffect(() => {
+    if (pending) downloader.hold();
+    else downloader.release();
+  }, [downloader, pending]);
+
+  const onDownload = () => {
+    setMessage(undefined);
+    if (downloader.download()) setBusy(true);
+  };
+
+  return <DownloadButton busy={busy} message={message} onDownload={onDownload} />;
+}
+
+/** An API without the history has no download either. */
+export const offersDownload = (view: HistoryView) => view === "loading" || view.kind !== "not-available";
+
 /**
  * The history of one claim of the organisation. It loads its first page again each time the claim is loaded or changed,
  * which `loadedAt` tells, and after each upload confirmed on the page, which `uploads` counts; the entries shown stay
  * until the new page replaces them, older pages included.
  */
-export function HistorySection({ organisationId, claimId, loadedAt, uploads = 0 }: { organisationId: number; claimId: number; loadedAt: number; uploads?: number }) {
+export function HistorySection({
+  organisationId,
+  claimId,
+  loadedAt,
+  pending,
+  uploads = 0,
+}: {
+  organisationId: number;
+  claimId: number;
+  loadedAt: number;
+  /** True while the session is checked again. */
+  pending: boolean;
+  uploads?: number;
+}) {
   const key = `${organisationId} ${claimId}`;
   const [tries, setTries] = useState(0);
   const wanted = historyWanted(loadedAt, tries, uploads);
@@ -107,10 +200,14 @@ export function HistorySection({ organisationId, claimId, loadedAt, uploads = 0 
     });
   };
 
+  const view = shownHistory(state, key, wanted);
   return (
     <section className="mt-10">
-      <Subheading>History</Subheading>
-      <HistoryList view={shownHistory(state, key, wanted)} onOlder={onOlder} onRetry={() => setTries((count) => count + 1)} />
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <Subheading>History</Subheading>
+        {offersDownload(view) && <HistoryDownload key={key} organisationId={organisationId} claimId={claimId} pending={pending} save={saveFile} />}
+      </div>
+      <HistoryList view={view} onOlder={onOlder} onRetry={() => setTries((count) => count + 1)} />
     </section>
   );
 }

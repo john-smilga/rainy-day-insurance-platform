@@ -1,12 +1,15 @@
+import { EventEmitter, getEventListeners } from "node:events";
+import type { AddressInfo } from "node:net";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createApp } from "./app.js";
+import { createApp, type FileAnswer, sendHistoryFile, untilStopped } from "./app.js";
 import { createAttemptLimiter } from "./auth/attempts.js";
 import { createLocalCognito, LOCAL_PASSWORD } from "./auth/local-cognito.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Assignment, Claim, ClaimStore, Owner } from "./claims.js";
-import type { HistoryStore } from "./history.js";
+import type { AuditRow, HistoryStore } from "./history.js";
+import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-file.js";
 import { currentRequestId } from "./log.js";
 import type { FindOrganisation, Membership } from "./organisations.js";
 
@@ -553,6 +556,8 @@ describe("the history route", () => {
         { id: "12", action: "claim.owner_changed", actorType: "person" as const, actorId: 1, oldValues: { ownerId: null }, newValues: { ownerId: 4 }, occurredAt: new Date("2026-07-21T09:00:00Z") },
         { id: "11", action: "claim.recorded", actorType: "system" as const, actorId: null, oldValues: null, newValues: { status: "approved", ownerId: null, decidedById: 1 }, occurredAt: new Date("2026-07-20T09:00:00Z") },
       ]),
+      listForward: vi.fn(async () => []),
+      documents: vi.fn(async () => []),
       names: vi.fn(async () => [
         { id: 1, name: "Jordan Made-up" },
         { id: 4, name: "Morgan Made-up" },
@@ -623,10 +628,362 @@ describe("the history route", () => {
     const res = await request(without).get(HISTORY).set("Cookie", (await signIn(without)).cookie);
     expect(res.status).toBe(404);
     expectErrorShape(res.body, "not_found");
-    const failing = appWith(oneClaim(), { list: async () => Promise.reject(new Error("made-up outage")), names: async () => [] });
+    const failing = appWith(oneClaim(), { list: async () => Promise.reject(new Error("made-up outage")), listForward: async () => [], documents: async () => [], names: async () => [] });
     const out = await request(failing).get(HISTORY).set("Cookie", (await signIn(failing)).cookie);
     expect(out.status).toBe(503);
     expectErrorShape(out.body, "unavailable");
+  });
+});
+
+describe("the history download", () => {
+  const DOWNLOAD = `${LIST}/6/history/download`;
+  const PEOPLE_NAMES: Record<number, string> = { 1: "Jordan Made-up", 3: "Avery Made-up", 4: "Morgan Made-up" };
+  /** Jordan gives claim 6 to Morgan, by turns with taking it back, this many times. */
+  const rowsOf = (count: number): AuditRow[] =>
+    Array.from({ length: count }, (_, index) => ({
+      id: String(index + 1),
+      action: "claim.owner_changed",
+      actorType: "person" as const,
+      actorId: 1,
+      oldValues: { ownerId: index % 2 === 0 ? null : 4 },
+      newValues: { ownerId: index % 2 === 0 ? 4 : null },
+      occurredAt: new Date(Date.UTC(2026, 6, 21, 9, 0, index)),
+    }));
+
+  function storeOf(rows: AuditRow[]) {
+    return {
+      list: vi.fn(async () => []),
+      listForward: vi.fn(async (_tenant: number, _claim: number, after: string | null, limit: number) =>
+        rows.filter((row) => after === null || BigInt(row.id) > BigInt(after)).slice(0, limit),
+      ),
+      documents: vi.fn(async () => [
+        { id: "0b8f1c2e-3d4a-4b5c-8d6e-7f8091a2b3c4", fileName: "made-up-vet-bill.pdf", contentType: "application/pdf" as const, sizeBytes: 84_000, createdAt: "2026-07-20T08:00:00.123456Z", uploadedBy: "Avery Made-up" },
+      ]),
+      names: vi.fn(async (_tenant: number, ids: number[]) => ids.flatMap((id) => (PEOPLE_NAMES[id] === undefined ? [] : [{ id, name: PEOPLE_NAMES[id] }]))),
+    } satisfies HistoryStore;
+  }
+
+  /** The body as it arrived over a real connection, and whether the connection ended before the whole answer came. */
+  async function download(app: ReturnType<typeof appWith>, cookie: string) {
+    const server = app.listen(0);
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${port}${DOWNLOAD}`, { headers: { Cookie: cookie } });
+      const reader = response.body?.getReader();
+      // Keeps the byte order mark, which the decoder would drop.
+      const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+      let text = "";
+      let cut = false;
+      try {
+        for (;;) {
+          const part = await reader?.read();
+          if (part === undefined || part.done) break;
+          text += decoder.decode(part.value, { stream: true });
+        }
+      } catch {
+        cut = true;
+      }
+      return { response, text, cut };
+    } finally {
+      server.close();
+    }
+  }
+
+  it("answers 401 without a sign-in, and reads nothing", async () => {
+    const history = storeOf(rowsOf(2));
+    const res = await request(appWith(oneClaim(), history)).get(DOWNLOAD);
+    expect(res.status).toBe(401);
+    expectErrorShape(res.body, "not_signed_in");
+    expect(history.documents).not.toHaveBeenCalled();
+  });
+
+  it("gives the whole history as a CSV file that is never kept, in pieces of unknown length", async () => {
+    const history = storeOf(rowsOf(2));
+    const app = appWith(oneClaim(), history);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const { response, text, cut } = await download(app, cookie);
+    expect([response.status, cut]).toEqual([200, false]);
+    expect(Object.fromEntries(["content-type", "content-disposition", "x-content-type-options", "content-security-policy", "cache-control"].map((name) => [name, response.headers.get(name)]))).toEqual({
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": expect.stringMatching(/^attachment; filename="claim-6-history-\d{4}-\d{2}-\d{2}\.csv"; filename\*=UTF-8''claim-6-history-/),
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+      "cache-control": "private, no-store",
+    });
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(response.headers.get("transfer-encoding")).toBe("chunked");
+    expect(text.startsWith('\uFEFF"Section","Time (UTC)","Person","Event","Detail"\r\n')).toBe(true);
+    for (const part of ['"Decision note","The made-up vet bill checks out."', '"Downloaded by","Avery Made-up"', "made-up-vet-bill.pdf. PDF, 82 KB", "Jordan Made-up assigned the claim to Morgan Made-up.", "Jordan Made-up unassigned Morgan Made-up."]) {
+      expect(text).toContain(part);
+    }
+    expect(text.endsWith(endRow())).toBe(true);
+    expect(text).not.toMatch(/@example\.com|"ownerId"|requestId/);
+    expect(history.listForward).toHaveBeenCalledWith(1, 6, null, 500);
+  });
+
+  it("answers 404 as JSON for a claim or an organisation that is not the person's, reading no history", async () => {
+    const history = storeOf(rowsOf(2));
+    const app = appWith(oneClaim(), history);
+    const jordan = await signIn(app);
+    const riley = await signIn(app, "riley@example.com");
+    for (const [path, cookie] of [
+      [DOWNLOAD, riley.cookie],
+      ["/api/v1/organisations/2/claims/6/history/download", jordan.cookie],
+      [`${LIST}/5/history/download`, jordan.cookie],
+    ] as const) {
+      const res = await request(app).get(path).set("Cookie", cookie);
+      expect(res.status).toBe(404);
+      expectErrorShape(res.body, "not_found");
+    }
+    expect([history.documents, history.listForward, history.names].map((method) => method.mock.calls.length)).toEqual([0, 0, 0]);
+  });
+
+  it("answers 404 where the API has no history, and 503 as JSON when the database fails before the first byte", async () => {
+    const without = appWith();
+    const res = await request(without).get(DOWNLOAD).set("Cookie", (await signIn(without)).cookie);
+    expect(res.status).toBe(404);
+    expectErrorShape(res.body, "not_found");
+    const history = storeOf([]);
+    history.documents.mockRejectedValue(new Error("made-up outage"));
+    const failing = appWith(oneClaim(), history);
+    const out = await request(failing).get(DOWNLOAD).set("Cookie", (await signIn(failing)).cookie);
+    expect([out.status, out.headers["content-type"]]).toEqual([503, "application/json; charset=utf-8"]);
+    expectErrorShape(out.body, "unavailable");
+  });
+
+  it("ends the connection without the last row when the database fails in the second batch", async () => {
+    const history = storeOf(rowsOf(501));
+    // The second batch fails a moment later, once the first has reached the visitor.
+    const failure = Object.assign(new Error("made-up timeout"), { code: "57014" });
+    history.listForward
+      .mockImplementationOnce(async () => rowsOf(500))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => setTimeout(() => reject(failure), 100)));
+    const write = vi.mocked(process.stdout.write);
+    const app = appWith(oneClaim(), history);
+    const { response, text, cut } = await download(app, (await signIn(app)).cookie);
+    expect([response.status, cut]).toEqual([200, true]);
+    expect(text).toContain("Jordan Made-up assigned the claim to Morgan Made-up.");
+    expect(text).not.toContain("End of history");
+    // A failed read counts as a database error, which the alarm counts.
+    const lines = write.mock.calls.map(([line]) => String(line));
+    expect(lines.find((line) => line.includes('"event":"database_error"'))).toContain('"code":"57014"');
+    expect(lines.some((line) => line.includes("history_download_failed"))).toBe(false);
+  });
+});
+
+/** An answer that records what is sent, and whose writes can say that it is full. */
+class FakeAnswer extends EventEmitter implements FileAnswer {
+  destroyed = false;
+  ended = false;
+  full = false;
+  written: string[] = [];
+  sent: { status: number; body?: unknown; headers?: Record<string, string> } | undefined;
+  /** Called after each write, such as to close the answer. */
+  afterWrite: (answer: FakeAnswer) => void = () => undefined;
+
+  status(code: number) {
+    const sent: { status: number; body?: unknown; headers?: Record<string, string> } = { status: code };
+    this.sent = sent;
+    return {
+      json: (body: unknown) => {
+        sent.body = body;
+      },
+      set: (headers: Record<string, string>) => {
+        sent.headers = headers;
+      },
+    };
+  }
+
+  write(chunk: string): boolean {
+    this.written.push(chunk);
+    this.afterWrite(this);
+    return !this.full;
+  }
+
+  end() {
+    this.ended = true;
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.emit("close");
+  }
+
+  listening() {
+    return this.listenerCount("drain") + this.listenerCount("close");
+  }
+}
+
+describe("untilStopped", () => {
+  it("leaves no listener behind after reads that succeed or fail, and gives STOPPED on an abort", async () => {
+    const stop = new AbortController();
+    for (let index = 0; index < 10_000; index += 1) expect(await untilStopped(Promise.resolve(index), stop.signal)).toBe(index);
+    await expect(untilStopped(Promise.reject(new Error("made-up failure")), stop.signal)).rejects.toThrow("made-up failure");
+    expect(getEventListeners(stop.signal, "abort")).toHaveLength(0);
+    const waiting = untilStopped(new Promise(() => undefined), stop.signal);
+    expect(getEventListeners(stop.signal, "abort")).toHaveLength(1);
+    stop.abort();
+    expect(typeof (await waiting)).toBe("symbol");
+    expect(typeof (await untilStopped(Promise.reject(new Error("made-up late failure")), stop.signal))).toBe("symbol");
+  });
+});
+
+describe("sendHistoryFile", () => {
+  /** A file whose rest notes each batch it reads. */
+  function fileOf(reads: string[]): HistoryFile {
+    async function* rest() {
+      for (const batch of ["documents", "history"]) {
+        reads.push(batch);
+        yield `"${batch}"\r\n`;
+      }
+      yield endRow();
+    }
+    return { headers: { "Content-Type": "text/csv; charset=utf-8" }, head: '"head"\r\n', firstDocuments: [], rest: rest() };
+  }
+
+  afterEach(() => vi.useRealTimers());
+
+  it("sends the head and every batch, then ends", async () => {
+    const answer = new FakeAnswer();
+    const reads: string[] = [];
+    await sendHistoryFile(answer, async () => fileOf(reads));
+    expect(answer.written).toEqual(['"head"\r\n', '"documents"\r\n', '"history"\r\n', endRow()]);
+    expect([answer.sent?.status, answer.ended, answer.destroyed, answer.listening()]).toEqual([200, true, false, 0]);
+  });
+
+  it("reads no further batch once the visitor left after the first chunk", async () => {
+    const answer = new FakeAnswer();
+    answer.afterWrite = (self) => {
+      self.destroyed = true;
+      self.emit("close");
+    };
+    const reads: string[] = [];
+    const file = fileOf(reads);
+    await sendHistoryFile(answer, async () => file);
+    expect([answer.written.length, reads, answer.ended, answer.listening()]).toEqual([1, [], false, 0]);
+    expect(await file.rest.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it("stops waiting for room at once when the visitor leaves, reads nothing more and leaves no listener", async () => {
+    const answer = new FakeAnswer();
+    answer.full = true;
+    const reads: string[] = [];
+    const sending = sendHistoryFile(answer, async () => fileOf(reads));
+    await vi.waitFor(() => expect(answer.listenerCount("drain")).toBe(1));
+    answer.emit("close");
+    await sending;
+    expect([answer.written.length, reads, answer.ended, answer.listening()]).toEqual([1, [], false, 0]);
+  });
+
+  it("goes on after the answer has room again", async () => {
+    const answer = new FakeAnswer();
+    answer.full = true;
+    const reads: string[] = [];
+    const sending = sendHistoryFile(answer, async () => fileOf(reads));
+    await vi.waitFor(() => expect(answer.listenerCount("drain")).toBe(1));
+    answer.full = false;
+    answer.emit("drain");
+    await sending;
+    expect([answer.written.length, reads, answer.ended, answer.listening()]).toEqual([4, ["documents", "history"], true, 0]);
+  });
+
+  it("ends a wait for room at the time limit, and destroys the answer", async () => {
+    vi.useFakeTimers();
+    const write = vi.mocked(process.stdout.write);
+    const answer = new FakeAnswer();
+    answer.full = true;
+    const reads: string[] = [];
+    const sending = sendHistoryFile(answer, async () => fileOf(reads));
+    await vi.advanceTimersByTimeAsync(HISTORY_FILE_TIME_LIMIT_MS - 1);
+    expect(answer.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await sending;
+    expect([answer.written.length, reads, answer.ended, answer.destroyed, answer.listening()]).toEqual([1, [], false, true, 0]);
+    expect(write.mock.calls.some(([line]) => String(line).includes("history_download_timeout"))).toBe(true);
+  });
+
+  it("answers 503 as JSON when the time limit comes before the file, and drops the file that comes late", async () => {
+    vi.useFakeTimers();
+    const answer = new FakeAnswer();
+    const reads: string[] = [];
+    const file = fileOf(reads);
+    let deliver: (value: HistoryFile) => void = () => undefined;
+    const sending = sendHistoryFile(answer, () => new Promise<HistoryFile>((resolve) => (deliver = resolve)));
+    await vi.advanceTimersByTimeAsync(HISTORY_FILE_TIME_LIMIT_MS);
+    await sending;
+    expect(answer.sent).toEqual({ status: 503, body: { error: { code: "unavailable", message: "This is not available right now." } } });
+    deliver(file);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([answer.written, reads]).toEqual([[], []]);
+    expect(await file.rest.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it("adds one stop listener per read and removes it when the read settles, over many chunks", async () => {
+    const answer = new FakeAnswer();
+    const counts: number[] = [];
+    let seen: AbortSignal | undefined;
+    async function* many() {
+      for (let index = 0; index < 2_000; index += 1) {
+        // As a query would, the read waits before it gives its batch.
+        await Promise.resolve();
+        if (seen !== undefined) counts.push(getEventListeners(seen, "abort").length);
+        yield `"${index}"\r\n`;
+      }
+      yield endRow();
+    }
+    await sendHistoryFile(answer, async (signal) => {
+      seen = signal;
+      return { headers: {}, head: "", firstDocuments: [], rest: many() };
+    });
+    expect(counts).toHaveLength(2_000);
+    expect(new Set(counts)).toEqual(new Set([1]));
+    expect(seen && getEventListeners(seen, "abort")).toHaveLength(0);
+    expect(answer.ended).toBe(true);
+  });
+
+  it("aborts the preparation when the visitor leaves before the first byte, sends nothing and drops the late file", async () => {
+    const write = vi.mocked(process.stdout.write);
+    const answer = new FakeAnswer();
+    const reads: string[] = [];
+    const file = fileOf(reads);
+    let seen: AbortSignal | undefined;
+    let deliver: (value: HistoryFile) => void = () => undefined;
+    const sending = sendHistoryFile(answer, (signal) => {
+      seen = signal;
+      return new Promise<HistoryFile>((resolve) => (deliver = resolve));
+    });
+    answer.emit("close");
+    await sending;
+    expect([seen?.aborted, answer.sent, answer.written]).toEqual([true, undefined, []]);
+    deliver(file);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reads).toEqual([]);
+    expect(await file.rest.next()).toEqual({ done: true, value: undefined });
+    const lines = write.mock.calls.map(([line]) => String(line));
+    expect(lines.some((line) => line.includes("history_download_aborted"))).toBe(true);
+    expect(lines.some((line) => line.includes("database_error") || line.includes("history_download_failed"))).toBe(false);
+  });
+
+  it("logs a failed write apart from a database error, and ends the connection", async () => {
+    const write = vi.mocked(process.stdout.write);
+    const answer = new FakeAnswer();
+    answer.afterWrite = () => {
+      throw Object.assign(new Error("made-up broken pipe"), { code: "EPIPE" });
+    };
+    await sendHistoryFile(answer, async () => fileOf([]));
+    expect([answer.destroyed, answer.ended]).toEqual([true, false]);
+    const lines = write.mock.calls.map(([line]) => String(line));
+    expect(lines.find((line) => line.includes("history_download_failed"))).toContain('"code":"EPIPE"');
+    expect(lines.some((line) => line.includes("database_error"))).toBe(false);
+  });
+
+  it("sends an error answer as JSON, and a thrown error as 503", async () => {
+    const refused = new FakeAnswer();
+    await sendHistoryFile(refused, async () => ({ status: 404, body: { error: { code: "not_found", message: "Not found." } } }));
+    expect(refused.sent).toEqual({ status: 404, body: { error: { code: "not_found", message: "Not found." } } });
+    const failed = new FakeAnswer();
+    await sendHistoryFile(failed, async () => Promise.reject(new Error("made-up outage")));
+    expect(failed.sent?.status).toBe(503);
   });
 });
 

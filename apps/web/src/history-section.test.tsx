@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { type HistoryEntry, type HistoryView, UNKNOWN } from "./history";
-import { HISTORY_NOT_AVAILABLE, HistoryList } from "./history-section";
+import { DownloadButton, HISTORY_NOT_AVAILABLE, HistoryList, HistorySection, offersDownload } from "./history-section";
 
 const AT = Date.parse("2026-12-21T14:10:00.000Z");
 
@@ -84,5 +84,37 @@ describe("the history of a claim", () => {
     expect(loading).toContain("Loading…");
     const failed = draw(loaded({ nextCursor: "made-up", more: "failed" }));
     for (const text of ["Show older", "Older entries cannot be loaded right now."]) expect(failed).toContain(text);
+  });
+});
+
+describe("the download of the history", () => {
+  it.each([
+    ["loading", true],
+    [{ kind: "signed-out" }, true],
+    [{ kind: "failed" }, true],
+    [loaded({ entries: [] }), true],
+    [loaded(), true],
+    [{ kind: "not-available" }, false],
+  ] as [HistoryView, boolean][])("is offered for %j: %s", (view, offered) => {
+    expect(offersDownload(view)).toBe(offered);
+  });
+
+  it("sits beside the heading of the panel", () => {
+    const html = renderToStaticMarkup(<HistorySection organisationId={2} claimId={7} loadedAt={0} pending={false} />);
+    expect(html).toContain("Download history");
+    expect(html.indexOf(">History<")).toBeLessThan(html.indexOf("Download history"));
+  });
+
+  it("says Downloading… and cannot be clicked again while the file comes", () => {
+    const idle = renderToStaticMarkup(<DownloadButton busy={false} message={undefined} onDownload={() => undefined} />);
+    expect(idle).toContain("Download history");
+    expect(idle).not.toMatch(/disabled=""/);
+    const busy = renderToStaticMarkup(<DownloadButton busy message={undefined} onDownload={() => undefined} />);
+    expect(busy).toContain("Downloading…");
+    expect(busy).toMatch(/<button[^>]*disabled=""/);
+  });
+
+  it.each(["Sign in again to download the history.", "Downloading the history is not available yet.", "The history cannot be downloaded right now. Try again."])("shows the message %s", (message) => {
+    expect(renderToStaticMarkup(<DownloadButton busy={false} message={message} onDownload={() => undefined} />)).toContain(message);
   });
 });
