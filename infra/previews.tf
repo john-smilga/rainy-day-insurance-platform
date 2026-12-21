@@ -260,6 +260,32 @@ resource "aws_iam_role_policy" "preview_execution" {
   })
 }
 
+# Used by the API of a preview while it runs, and by the containers that fill its database. It reads the password of
+# staging's database user, as the previews always did, and nothing else: no documents, which previews do not have.
+resource "aws_iam_role" "preview_task" {
+  for_each = local.preview_hosts
+
+  name               = "${local.preview_family}-task"
+  assume_role_policy = aws_iam_role.execution[each.key].assume_role_policy
+}
+
+resource "aws_iam_role_policy" "preview_task" {
+  for_each = local.preview_hosts
+
+  name = "read-the-database-password"
+  role = aws_iam_role.preview_task[each.key].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = aws_secretsmanager_secret.api_database[each.key].arn
+      Condition = { StringEquals = { "secretsmanager:VersionStage" = "AWSCURRENT" } }
+    }]
+  })
+}
+
 # What Pulumi has to know about staging. It holds no secret, only where the secrets are. With it, nothing that makes
 # a preview has to read the Terraform state.
 resource "aws_s3_object" "preview_settings" {
@@ -283,7 +309,7 @@ resource "aws_s3_object" "preview_settings" {
     migrateRoleArn   = aws_iam_role.migrate[each.key].arn
     securityGroupId  = aws_security_group.api[each.key].id
     subnetIds        = [aws_subnet.private[each.key].id, aws_subnet.private_b[each.key].id]
-    taskRoleArn      = aws_iam_role.api[each.key].arn
+    taskRoleArn      = aws_iam_role.preview_task[each.key].arn
     vpcId            = aws_vpc.main[each.key].id
   })
 }
@@ -430,7 +456,7 @@ resource "aws_iam_role_policy" "preview" {
         Sid       = "HandOverRoles"
         Effect    = "Allow"
         Action    = "iam:PassRole"
-        Resource  = [aws_iam_role.preview_execution[each.key].arn, aws_iam_role.api[each.key].arn, aws_iam_role.migrate[each.key].arn]
+        Resource  = [aws_iam_role.preview_execution[each.key].arn, aws_iam_role.preview_task[each.key].arn, aws_iam_role.migrate[each.key].arn]
         Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
       },
       {

@@ -74,6 +74,19 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --platform linux/arm64 --provenance=false -f apps/api/Dockerfile -t rainy-day-api:check .
+      - name: sharp turns a made-up JPEG into a WebP inside the image
+        run: |
+          docker run --rm --read-only rainy-day-api:check node --input-type=module -e '
+            import sharp from "sharp";
+            import { cleanImage } from "/app/dist/documents/clean-image.js";
+            const photo = await sharp({ create: { width: 64, height: 32, channels: 3, background: "#4477aa" } })
+              .jpeg()
+              .withExif({ IFD0: { Make: "Made Up Camera" } })
+              .toBuffer();
+            const cleaned = await sharp(await cleanImage(photo)).metadata();
+            if (cleaned.format !== "webp" || cleaned.width !== 64 || cleaned.exif !== undefined) process.exit(1);
+            console.log("The image turned a made-up JPEG into a WebP without metadata.");
+          '
       - name: Start it without a database, then with one
         run: |
           answers() {
@@ -121,7 +134,8 @@ jobs:
 
           # The same image as a copy of production, which names itself in every answer.
           docker rm --force api
-          docker run --detach --read-only --name api --network rainy-day --env ENVIRONMENT_NAME=staging \
+          # The only writable folder is the one for the documents, as a disk store on a computer.
+          docker run --detach --read-only --tmpfs /app/.documents:rw,mode=1777 --name api --network rainy-day --env ENVIRONMENT_NAME=staging \
             --env DATABASE_IN_DOCKER=true \
             --env DATABASE_URL=postgres://rainy_day_api:rainy_day_api@database:5432/rainy_day rainy-day-api:check
           wait_for /health 200 "$healthy"
@@ -274,6 +288,74 @@ jobs:
             process.exit(1);
           }
           EOF
+      - name: Upload documents for one organisation, which the other cannot see, then fill the database again
+        run: |
+          # The document functions of the built API, with its disk store, against the database the seed filled.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { existsSync } from "node:fs";
+          import pg from "pg";
+          import sharp from "sharp";
+          import { createClaimStore } from "/app/dist/claims.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { poolSettings } from "/app/dist/database.js";
+          import { answerDocumentList, answerUpload, createDocumentStore, createUploadGate, openDocument } from "/app/dist/documents/documents.js";
+          import { chooseFileStore, fileStoreFor } from "/app/dist/documents/file-store.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const choice = chooseFileStore(process.env);
+          const parts = { find: createOrganisationLookup(query), claims: createClaimStore(query), documents: createDocumentStore(query), files: fileStoreFor(choice), gate: createUploadGate() };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const bytesOf = async (stream) => Buffer.concat(await stream.toArray());
+          try {
+            ensure(choice.kind === "folder" && choice.folder === "/app/.documents", "the image keeps documents in its own folder");
+            const [jordan, riley] = makePeople(tenants);
+            const own = String(riley.tenantId);
+            const claim = String(makePolicies(tenants[1], size).claims[0].id);
+
+            const pdf = Buffer.from("%PDF-1.7\n% A made-up repair quote\n%%EOF\n");
+            const quote = await answerUpload(riley.email, own, claim, async () => ({ name: "made-up-quote.pdf", bytes: pdf }), parts);
+            ensure(quote.status === 201 && quote.body.contentType === "application/pdf", "a PDF is taken as it is");
+            const photo = await sharp({ create: { width: 30, height: 20, channels: 3, background: "#557799" } })
+              .jpeg()
+              .withExif({ IFD0: { Make: "Made Up Camera" } })
+              .toBuffer();
+            const roof = await answerUpload(riley.email, own, claim, async () => ({ name: "made-up-roof.jpg", bytes: photo }), parts);
+            ensure(roof.status === 201 && roof.body.contentType === "image/webp", "a photo is taken as a WebP");
+            const key = `/app/.documents/organisations/${own}/claims/${claim}/documents/${quote.body.id}`;
+            ensure(existsSync(key), "the file is kept under the key of its organisation and claim");
+
+            const list = await answerDocumentList(riley.email, own, claim, parts);
+            ensure(list.status === 200 && list.body.data.map((item) => item.id).join() === [roof.body.id, quote.body.id].join(), "the list holds both, newest first");
+            const opened = await openDocument(riley.email, own, claim, quote.body.id, false, parts);
+            ensure(opened.status === 200 && (await bytesOf(opened.body)).equals(pdf), "the PDF comes back as it was");
+            ensure(opened.headers["Content-Disposition"].startsWith("attachment;"), "a PDF is always a download");
+            const shown = await openDocument(riley.email, own, claim, roof.body.id, false, parts);
+            const metadata = await sharp(await bytesOf(shown.body)).metadata();
+            ensure(metadata.format === "webp" && metadata.exif === undefined, "the photo comes back as a WebP without metadata");
+            const { rows } = await query("SELECT tenant_id, uploaded_by FROM documents WHERE id = $1", [quote.body.id]);
+            ensure(rows[0]?.tenant_id === riley.tenantId && rows[0]?.uploaded_by === riley.id, "the row names the organisation and the person");
+
+            for (const organisation of [own, String(jordan.tenantId)]) {
+              ensure((await answerDocumentList(jordan.email, organisation, claim, parts)).status === 404, "another organisation cannot list them");
+              ensure((await openDocument(jordan.email, organisation, claim, quote.body.id, false, parts)).status === 404, "another organisation cannot open them");
+            }
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # A new seed removes the rows of the documents first.
+          docker exec api node dist/seed.js
+          test "$(docker compose exec -T database psql -U rainy_day -d rainy_day -tAc 'SELECT count(*) FROM documents')" = 0
       - name: The user of the API cannot change tables
         run: |
           as_api() { docker compose exec -T database psql postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/rainy_day -c "$1"; }

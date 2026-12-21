@@ -33,10 +33,11 @@ flowchart TB
   production -->|numbers| alarms
   alarms --> mail[Alerts by mail, SNS]
   nat --> secrets[Secrets Manager]
+  nat -->|"files of claims"| documents[(Private documents bucket)]
   nat -->|"passwords and tokens"| cognito[Cognito user pool]
 ```
 
-The drawing shows production. Staging, at `staging.rainydayplatform.com`, is a copy with everything of its own: CloudFront distribution, bucket, network, NAT gateway, load balancer, container, database, roles and logs. The two networks are not connected.
+The drawing shows production. Staging, at `staging.rainydayplatform.com`, is a copy with everything of its own: CloudFront distribution, buckets, network, NAT gateway, load balancer, container, database, roles and logs. The two networks are not connected.
 
 ```mermaid
 flowchart TB
@@ -59,7 +60,7 @@ The two environments share the AWS account, the image store, the domain and the 
 
 - The bucket is private. Only this CloudFront distribution can read it, with signed requests.
 - The container accepts traffic from the load balancer's security group and from nothing else.
-- The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs, read the database password and talk to Cognito. Traffic to the database stays inside the network.
+- The container runs in private subnets and has no public address. It reaches the internet only through the NAT gateway, to download its image, send logs, read the database password, talk to Cognito and keep the documents of claims. Traffic to the database stays inside the network.
 - Production and staging each have a PostgreSQL database on RDS. They are encrypted and have subnets of their own without a route to the internet. Each accepts connections only from the API of its own environment.
 - People sign in on the site's own sign-in page. It sends the email and password to the API, which asks Cognito with the secret of its app client and keeps nothing of the password. Cognito's own login pages are not used. Each environment has a user pool of its own with two made-up people, whose passwords Terraform makes and keeps in Secrets Manager. Nobody can sign up.
 - The app client allows only a sign-in with a password and a refresh, with no OAuth, and gives the same answer for a wrong password and an unknown person. Its secret is handed to the container by ECS, and only the execution role of that environment may read it.
@@ -73,9 +74,14 @@ The two environments share the AWS account, the image store, the domain and the 
 - Signed in, the start page shows the person's organisation with only its own policies and claims, or a message when the person has no organisation or its data cannot be loaded. A signed-in person never sees the overview of every company, which is shown only without a sign-in and names each company with its number of policies, never a claim. While the session is being checked again, the organisation's data is hidden, and an answer that arrives late for an earlier session is never shown.
 - The claims of an organisation are at `/api/v1/organisations/{id}/claims`: a list, one claim by its id, and filing a new one. A claim of another organisation gets the same answer as one that does not exist. A new claim names a policy by its number, which must belong to the same organisation, and is stored as open, reported on the web that day.
 - The list is newest first and comes in pages of up to 50. Each page ends with an opaque cursor for the next one, which holds where the page stopped and the status filter it was made with, so pages never skip or repeat a claim, and a cursor used with another filter is refused.
+- A claim can hold documents: PDFs, JPEGs and PNGs of up to 10 MB, at `/api/v1/organisations/{id}/claims/{claimId}/documents`. The file goes through the API, which reads it into memory only after the session, the token against cross-site requests and the claim are checked, and takes one upload at a time.
+- The API decides the type by the first bytes of the file, never by its name or what the browser says. Images are decoded with sharp under a limit of 16 megapixels and 8 bits per colour, so a small file cannot fill the memory, turned upright, stripped of every piece of metadata, such as where a photo was taken, made at most 4,000 pixels wide or high and kept as WebP. PDFs are kept as they came.
+- Each environment keeps the files in a private S3 bucket of its own, encrypted, under a key that names the organisation and the claim. Its database holds a row for each file, and checks that the claim belongs to the same organisation. The file is stored first and its row second; when the database refuses the row, the file is removed again.
+- Every download goes through the API, after the same checks as the list, so a document of another organisation is as unknown as one that does not exist. The answer is never cached, is sandboxed so it cannot run anything, and carries the type the API stored. Images open in the browser, PDFs are always downloaded. On a computer the files go to a folder next to the API instead of S3.
+- The role of the API may put, read and delete files only under `organisations/` of its own environment's bucket. The bucket is removed with its files when the environment is destroyed, and stays with its database while staging is switched off.
 - Every request to these routes is checked with Zod before anything else happens: the query of the list, the body of a new claim and the ids in the address. The answers are never cached.
 - Every error under `/api/v1` has one shape: `{ "error": { "code", "message", "field" } }`. The code is one of a short list, the message can be shown to a person, and `field` names the first input that was not valid.
-- The web app has a page for the claims, with the status filter kept in the address and a button that loads the next page, a page for each claim, and a form to file one that shows each error of the API next to its input. The sidebar links to the claims when the person has an organisation.
+- The web app has a page for the claims, with the status filter kept in the address and a button that loads the next page, a page for each claim, and a form to file one that shows each error of the API next to its input. The page of a claim lists its documents with a way to upload one more, and opens or saves each through the same helper as every other call, so an expired session is renewed on the way. The sidebar links to the claims when the person has an organisation.
 - On a computer the API signs in through a stand-in for Cognito. It makes tokens of the same shape with a key made at the start, checks them the same way, and knows the same two made-up people. It refuses to start on AWS.
 - Each database has two users. The main one may change tables, and only the short-lived container that runs the migrations signs in with it. The API has a user that can read and write rows and take the next claim number, and nothing else.
 - No person and no file holds a database password. Secrets Manager keeps both, and RDS changes the one of the main user every week. The role of the API may read only the password of its own user, and asks for it whenever it opens a connection. It checks the certificate of the database server.
@@ -201,13 +207,13 @@ flowchart TB
 - Terraform makes what all previews share and what stays. Pulumi, in TypeScript, makes what comes and goes with a pull request: the version of the API, its container and its way through the load balancer. Each preview is a Pulumi stack of its own.
 - Every new commit updates the preview. While its API is stopped, short-lived containers make the database new, run the migrations of the branch and fill it. Then the API starts, the web app is uploaded and the tests of the site run.
 - Previews have their own image store, so production can never start an image from one.
-- They share the database users of staging, because all data there is made up. They have no sign-in, and their containers start with a role of their own that cannot read the secret of staging's sign-in. Pull requests from forks get no preview and no access to AWS.
+- They share the database users of staging, because all data there is made up. They have no sign-in, and their containers start and run with roles of their own: one cannot read the secret of staging's sign-in, the other reads only the password of the database user and has no access to the documents. Pull requests from forks get no preview and no access to AWS.
 - The removal runs the scripts of `main`. A daily job removes the previews of closed pull requests that are still there. An address without a preview gives an error and never shows staging.
 
 ## Tech
 
 - Web: React 19, Vite, Tailwind CSS v4
-- API: Node 22, Express 5, Zod for checking requests
+- API: Node 22, Express 5, Zod for checking requests, multer for uploads, sharp for cleaning images
 - Database: PostgreSQL 18 on RDS, and in Docker for local development, with Drizzle for the tables and migrations
 - Language: TypeScript in strict mode
 - Infrastructure: Terraform, Pulumi for the previews, CloudFront, S3, Application Load Balancer, NAT gateway, ECS on Fargate (ARM), ECR, RDS, Secrets Manager, Route 53, Certificate Manager, Cognito, CloudWatch, SNS
@@ -226,7 +232,7 @@ apps/
   web/            React app
 packages/
   eslint-config/  Lint rules for the whole repository
-infra/            Terraform: production and staging, with network, APIs, databases, sign-in, load balancer, sites, DNS, release roles
+infra/            Terraform: production and staging, with network, APIs, databases, documents, sign-in, load balancer, sites, DNS, release roles
   preview/        Pulumi: the preview of a pull request
   scripts/        Scripts for releases and previews, and for building and destroying everything
   state/          Terraform: what stays, which is the state, the domain's zone and the image store

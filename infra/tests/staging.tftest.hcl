@@ -6,6 +6,16 @@ mock_provider "aws" {
   mock_data "aws_ecs_task_definition" {
     defaults = { status = "ACTIVE" }
   }
+  override_resource {
+    target          = aws_s3_bucket.documents["production"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-production", bucket = "made-up-documents-production" }
+    override_during = plan
+  }
+  override_resource {
+    target          = aws_s3_bucket.documents["staging"]
+    values          = { arn = "arn:aws:s3:::made-up-documents-staging", bucket = "made-up-documents-staging" }
+    override_during = plan
+  }
   override_data {
     target = data.aws_availability_zones.available
     values = { names = ["us-east-1a", "us-east-1b"] }
@@ -253,8 +263,9 @@ run "the_staging_api_is_a_copy_that_uses_only_its_own_parts" {
       { name = "ENVIRONMENT_NAME", value = "staging" },
       { name = "COGNITO_USER_POOL_ID", value = "us-east-1_MadeUp" },
       { name = "COGNITO_CLIENT_ID", value = "madeupclient" },
+      { name = "DOCUMENTS_BUCKET", value = "made-up-documents-staging" },
     ]
-    error_message = "The staging API must get the staging database, the name of its environment and its own sign-in."
+    error_message = "The staging API must get the staging database, the name of its environment, its own sign-in and its own documents."
   }
 
   assert {
