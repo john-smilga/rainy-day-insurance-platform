@@ -23,6 +23,7 @@ const ROW = {
   createdBy: "Avery Example",
   createdOn: "2026-12-20",
   version: 1,
+  templateId: null,
 };
 
 type Asked = { sql: string; values: unknown[] | undefined; inside: boolean };
@@ -74,6 +75,7 @@ describe("the reads", () => {
     expect(sql).toContain("ORDER BY claim_conditions.id");
     expect(sql).toContain("owners.tenant_id = claim_conditions.tenant_id AND owners.id = claim_conditions.owner_id");
     expect(sql).toContain("creators.tenant_id = claim_conditions.tenant_id AND creators.id = claim_conditions.created_by");
+    expect(sql).toContain('claim_conditions.template_id AS "templateId"');
     expect(asked[0]?.inside).toBe(false);
   });
 
@@ -95,7 +97,7 @@ describe("the reads", () => {
 describe("the writes", () => {
   it("add after locking the claim in a statement of its own, then read the answer, all on the same connection", async () => {
     const { store, asked, ends, settings } = storeOf((_sql, call) => (call === 1 ? [{ id: 4 }] : call === 2 ? [{ id: 9 }] : [ROW]));
-    const condition = { title: "Police report", reason: "Needed.", blocking: true, ownerId: 4, dueOn: "2026-12-28" };
+    const condition = { title: "Police report", reason: "Needed.", blocking: true, ownerId: 4, dueOn: "2026-12-28", templateId: 3 };
     expect(await store.add(1, 4, condition, " Avery@Example.com ", ROLES_THAT_MANAGE, ROLES_THAT_MANAGE, AVERY)).toEqual(ROW);
     expect(asked.map((item) => item.inside)).toEqual([true, true, true]);
     const lock = asked[0]?.sql ?? "";
@@ -103,14 +105,16 @@ describe("the writes", () => {
     expect(lock).toContain("WHERE claims.tenant_id = $1 AND claims.id = $2");
     expect(lock).toMatch(/FOR UPDATE\s*$/);
     expect(lock).not.toContain("INSERT");
-    expect(asked[1]?.values).toEqual([1, 4, "Police report", "Needed.", true, 4, "2026-12-28", "avery@example.com", ROLES_THAT_MANAGE, ROLES_THAT_MANAGE]);
+    expect(asked[1]?.values).toEqual([1, 4, "Police report", "Needed.", true, 4, "2026-12-28", "avery@example.com", ROLES_THAT_MANAGE, ROLES_THAT_MANAGE, 3]);
     const sql = asked[1]?.sql ?? "";
-    expect(sql).toContain("INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, owner_id, due_on, created_by)");
+    expect(sql).toContain("INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, owner_id, due_on, created_by, template_id)");
     expect(sql).not.toMatch(/INSERT INTO claim_conditions \([^)]*(status|version|created_at)/);
     expect(sql).toContain("claims.tenant_id = $1 AND claims.id = $2 AND claims.status IN ('open', 'in review')");
     expect(sql).toContain("adders.tenant_id = claims.tenant_id AND adders.email = $8 AND adders.role = ANY($9::text[])");
     expect(sql).toContain("existing.tenant_id = $1 AND existing.claim_id = $2) < 50");
     expect(sql).toContain("owners.tenant_id = $1 AND owners.id = $6::int AND owners.role = ANY($10::text[])");
+    // The library entry only of the organisation, and only while it is active.
+    expect(sql).toContain("($11::int IS NULL OR EXISTS (SELECT 1 FROM condition_templates AS templates WHERE templates.tenant_id = $1 AND templates.id = $11::int AND templates.active))");
     expect(asked[2]?.values).toEqual([1, 4, 9]);
     expect(ends).toEqual(["commit"]);
     expect(settings.flat()).toContain(REQUEST_ID);
@@ -145,7 +149,7 @@ describe("the writes", () => {
 
   it("give nothing when the database refuses a write because the claim was decided meanwhile, and let every other error through", async () => {
     const decided = storeOf(() => refusal("claim_conditions_claim_undecided"));
-    const condition = { title: "Police report", reason: "Needed.", blocking: true, ownerId: null, dueOn: null };
+    const condition = { title: "Police report", reason: "Needed.", blocking: true, ownerId: null, dueOn: null, templateId: null };
     expect(await decided.store.add(1, 4, condition, "avery@example.com", ROLES_THAT_MANAGE, ROLES_THAT_MANAGE, AVERY)).toBeUndefined();
     expect(decided.ends).toEqual(["rollback"]);
     const other = storeOf(() => refusal("claim_conditions_move"));

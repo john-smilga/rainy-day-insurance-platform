@@ -1,8 +1,9 @@
-import { CloudIcon, DocumentTextIcon, HomeIcon } from "@heroicons/react/20/solid";
+import { ClipboardDocumentListIcon, CloudIcon, DocumentTextIcon, HomeIcon } from "@heroicons/react/20/solid";
 import { useEffect, useState } from "react";
 import { Account } from "./account";
 import { type ApiStatus, checkApi } from "./api-status";
 import { ClaimDetailPage, ClaimListPage, Description, NewClaimPage, statusColor } from "./claims-pages";
+import { ConditionLibraryPage } from "./condition-library-page";
 import { Badge } from "./components/badge";
 import { DescriptionDetails, DescriptionList, DescriptionTerm } from "./components/description-list";
 import { Heading, Subheading } from "./components/heading";
@@ -14,6 +15,7 @@ import { Text } from "./components/text";
 import { money } from "./money";
 import { type Claim, createOverviewView, loadOverview, type Overview, type OverviewView } from "./overview";
 import type { Page } from "./pages";
+import { allows } from "./permissions";
 import type { Session } from "./session";
 import { signOut } from "./session";
 import { useSession } from "./use-session";
@@ -169,10 +171,14 @@ function PageContent({ page, session }: { page: Exclude<Page, { kind: "sign-in" 
   if (page.kind === "claims") return <ClaimListPage session={session} />;
   if (page.kind === "new-claim") return <NewClaimPage session={session} />;
   if (page.kind === "claim") return <ClaimDetailPage session={session} id={page.id} />;
+  if (page.kind === "condition-library") return <ConditionLibraryPage session={session} />;
   return <Home session={session} />;
 }
 
-/** The sidebar's links. Claims shows only to a person with an organisation, whose API also has claims. */
+/**
+ * The sidebar's links. Claims shows only to a person with an organisation, whose API also has claims; the condition
+ * library only to one of them who may change it.
+ */
 export function Navigation({ page, session }: { page: Page; session: Session | "loading" }) {
   const onClaims = page.kind === "claims" || page.kind === "new-claim" || page.kind === "claim";
   return (
@@ -185,6 +191,12 @@ export function Navigation({ page, session }: { page: Page; session: Session | "
         <SidebarItem href="/claims" current={onClaims}>
           <DocumentTextIcon />
           <SidebarLabel>Claims</SidebarLabel>
+        </SidebarItem>
+      )}
+      {organisationOf(session) !== null && session !== "loading" && allows(session, "library.manage") && (
+        <SidebarItem href="/condition-library" current={page.kind === "condition-library"}>
+          <ClipboardDocumentListIcon />
+          <SidebarLabel>Condition library</SidebarLabel>
         </SidebarItem>
       )}
     </SidebarSection>

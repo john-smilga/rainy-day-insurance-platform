@@ -65,6 +65,8 @@ export type Condition = {
   createdBy: string | null;
   createdOn: string;
   version: number;
+  /** The library entry it started from. Missing from an older API. */
+  templateId?: number | null;
 };
 
 /** A person of the organisation who may own a condition. The API names their role, which this app only shows. */
@@ -81,6 +83,7 @@ export function isCondition(value: unknown): value is Condition {
   const fields = fieldsOf(value);
   if (fields === undefined) return false;
   const ownerId = fields.get("ownerId");
+  const templateId = fields.get("templateId");
   return (
     isPositiveId(fields.get("id")) &&
     isPositiveId(fields.get("claimId")) &&
@@ -88,7 +91,8 @@ export function isCondition(value: unknown): value is Condition {
     ["title", "reason", "status", "createdOn"].every((name) => typeof fields.get(name) === "string") &&
     ["statusNote", "owner", "dueOn", "createdBy"].every((name) => isTextOrNull(fields.get(name))) &&
     typeof fields.get("blocking") === "boolean" &&
-    (ownerId === null || isPositiveId(ownerId))
+    (ownerId === null || isPositiveId(ownerId)) &&
+    (templateId === undefined || templateId === null || isPositiveId(templateId))
   );
 }
 
@@ -134,8 +138,8 @@ export const REASON_LIMIT = 1_000;
 export const NOTE_LIMIT = 1_000;
 const LATEST_DUE = "2100-12-31";
 
-/** A new condition as the form sends it. */
-export type NewCondition = { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string | null };
+/** A new condition as the form sends it, with the library entry it started from, if one is picked. */
+export type NewCondition = { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string | null; templateId?: number };
 
 /** The inputs of the add form, as typed. */
 export type ConditionInput = { title: string; reason: string; blocking: boolean; ownerId: number | null; dueOn: string };
@@ -189,13 +193,16 @@ export function changeOf(condition: Pick<Condition, "ownerId" | "dueOn">, ownerI
 
 /**
  * What a change of a condition came to. "condition-changed" is someone who changed it first, and "claim-decided"
- * someone who decided the claim: the claim is loaded again. "not-available" is any 404: the claim was just loaded, so a
+ * someone who decided the claim: the claim is loaded again. "template-turned-off" is an add whose library entry was
+ * turned off meanwhile, and "library-refused" an add with an entry that an API without the library refused. "not-available" is any 404: the claim was just loaded, so a
  * 404 is an API without conditions. "unconfirmed" is an answer that never came, or one that is no clear refusal, such as
  * a server error: the change may have been made.
  */
 export type ConditionResult =
   | { kind: "changed"; condition: Condition }
   | { kind: "condition-changed" }
+  | { kind: "template-turned-off" }
+  | { kind: "library-refused" }
   | { kind: "claim-decided" }
   | { kind: "refused"; message: string; field?: string }
   | { kind: "signed-out" }
@@ -206,9 +213,17 @@ export const CONDITION_CHANGED = "Someone changed this condition first. It now s
 export const CLAIM_DECIDED_FIRST = "Someone decided this claim first.";
 export const CONDITIONS_NOT_AVAILABLE = "Conditions are not available right now.";
 export const CONDITIONS_UNCONFIRMED = "We could not confirm the change. Reload the page to see whether it was made.";
+export const TEMPLATE_TURNED_OFF = "This library entry was turned off. Pick another, or add the condition without it.";
+export const LIBRARY_REFUSED = "The library is not available right now. You can add this condition without its library link.";
 
-/** Sends a write. Only an answer that `confirms` counts as made. */
-async function write(address: string, method: "POST" | "PATCH", body: object, confirms: (condition: Condition) => boolean): Promise<ConditionResult> {
+/** Sends a write. Only an answer that `confirms` counts as made. `refusal` may name a refusal of its own. */
+async function write(
+  address: string,
+  method: "POST" | "PATCH",
+  body: object,
+  confirms: (condition: Condition) => boolean,
+  refusal: (status: number, error: ReturnType<typeof readApiError>) => ConditionResult | undefined = () => undefined,
+): Promise<ConditionResult> {
   let response: Response;
   try {
     response = await api(address, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -224,13 +239,25 @@ async function write(address: string, method: "POST" | "PATCH", body: object, co
   if (response.status === 409) return error?.code === "already_decided" ? { kind: "claim-decided" } : { kind: "condition-changed" };
   // Only these are clear refusals. Any other answer says nothing about whether the change was made.
   if (![400, 403, 422].includes(response.status)) return { kind: "unconfirmed" };
+  const own = refusal(response.status, error);
+  if (own !== undefined) return own;
   const message = error?.message ?? "The change was not accepted.";
   return error?.field === undefined ? { kind: "refused", message } : { kind: "refused", message, field: error.field };
 }
 
-/** Adds a condition to a claim. Only a condition of that claim confirms it. */
+/**
+ * Adds a condition to a claim, naming its library entry only when one is picked. Only a condition of that claim
+ * confirms it. With an entry, a 422 `unknown_template` is an entry turned off meanwhile, and a 400 without a field an API
+ * without the library, which refuses the unknown key.
+ */
 export function addCondition(organisationId: number, claimId: number, condition: NewCondition): Promise<ConditionResult> {
-  return write(conditionsAddress(organisationId, claimId), "POST", condition, (answer) => answer.claimId === claimId);
+  const { templateId, ...rest } = condition;
+  const body = templateId === undefined ? rest : { ...rest, templateId };
+  return write(conditionsAddress(organisationId, claimId), "POST", body, (answer) => answer.claimId === claimId, (status, error) => {
+    if (templateId === undefined) return undefined;
+    if (status === 422 && error?.code === "unknown_template") return { kind: "template-turned-off" };
+    return status === 400 && error?.field === undefined ? { kind: "library-refused" } : undefined;
+  });
 }
 
 /** Changes the owner or due day of a condition at the version seen. Only that condition at a newer version confirms it. */
@@ -251,6 +278,8 @@ export function conditionMessage(result: ConditionResult | undefined): string | 
   if (result === undefined || result.kind === "changed") return undefined;
   if (result.kind === "condition-changed") return CONDITION_CHANGED;
   if (result.kind === "claim-decided") return CLAIM_DECIDED_FIRST;
+  if (result.kind === "template-turned-off") return TEMPLATE_TURNED_OFF;
+  if (result.kind === "library-refused") return LIBRARY_REFUSED;
   if (result.kind === "refused") return result.message;
   if (result.kind === "not-available") return CONDITIONS_NOT_AVAILABLE;
   if (result.kind === "signed-out") return "Sign in again to change conditions.";

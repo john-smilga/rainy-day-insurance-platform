@@ -105,6 +105,9 @@ describe("the page picker", () => {
     ["/claims/0", { kind: "claim", id: undefined }],
     ["/claims/2147483648", { kind: "claim", id: undefined }],
     ["/claims/7/more", { kind: "home" }],
+    ["/condition-library", { kind: "condition-library" }],
+    ["/condition-library/", { kind: "condition-library" }],
+    ["/condition-library/7", { kind: "home" }],
   ])("picks the page of %s", (path, page) => {
     expect(pageFor(path)).toEqual(page);
   });
@@ -132,6 +135,22 @@ describe("the sidebar", () => {
     for (const session of ["loading", { kind: "signed-out" }, { kind: "signed-in", name: "Riley Example" }, { kind: "signed-in", name: "Riley Example", organisation: null }] as const) {
       expect(draw(session)).not.toContain('href="/claims"');
     }
+  });
+
+  it("links to the condition library only for a person with an organisation who may change it", () => {
+    const keeper = { kind: "signed-in", name: "Jordan Example", organisation: PUDDLE, permissions: ["claims.view", "library.manage"] } as const;
+    expect(draw(keeper)).toContain('href="/condition-library"');
+    expect(draw(keeper)).toContain("Condition library");
+    for (const session of [
+      "loading",
+      { kind: "signed-out" },
+      { ...keeper, permissions: ["claims.view", "conditions.manage"] },
+      { ...keeper, organisation: null },
+      { kind: "signed-in", name: "Jordan Example", permissions: ["library.manage"] },
+    ] as const) {
+      expect(draw(session)).not.toContain('href="/condition-library"');
+    }
+    expect(renderToStaticMarkup(<Navigation page={{ kind: "condition-library" }} session={keeper} />)).toMatch(/data-current="true"[^>]*href="\/condition-library"|href="\/condition-library"[^>]*data-current="true"/);
   });
 });
 

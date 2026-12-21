@@ -4,6 +4,8 @@ import { answerAssignment, answerOwnerList, answerTaking } from "./assignments.j
 import { type AuthRoutes, noStore } from "./auth/routes.js";
 import { answerDetailsChange } from "./claim-details.js";
 import { type Answer, answerClaim, answerClaimList, answerDecision, answerFiling, answerIncidentFiling, type ClaimStore } from "./claims.js";
+import { answerTemplateAdding, answerTemplateChange, answerTemplateList } from "./condition-library.js";
+import type { TemplateStore } from "./condition-library-store.js";
 import type { ConditionStore } from "./condition-store.js";
 import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove } from "./conditions.js";
 import { type CheckDatabase, errorCode, logError } from "./database.js";
@@ -45,6 +47,8 @@ interface AppParts {
   history?: HistoryStore | undefined;
   /** The conditions of each claim. Needed with `auth`, `organisations` and `claims`. */
   conditions?: ConditionStore | undefined;
+  /** The library of standard conditions of each organisation. Needed with `auth` and `organisations`. */
+  templates?: TemplateStore | undefined;
 }
 
 /**
@@ -211,7 +215,7 @@ export async function sendHistoryFile(
   }
 }
 
-export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions }: AppParts): Express {
+export function createApp({ checkDatabase, loadOverview, environmentName, auth, organisations, claims, documents, history, conditions, templates }: AppParts): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -374,7 +378,7 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
 
   // A condition changes only through these, and its status only through an action of its own.
   if (auth && organisations && claims && conditions) {
-    const parts = { find: organisations.find, claims, conditions };
+    const parts = { find: organisations.find, claims, conditions, templates };
     const conditionsPath = "/api/v1/organisations/:organisationId/claims/:claimId/conditions";
     app.get(
       conditionsPath,
@@ -404,6 +408,30 @@ export function createApp({ checkDatabase, loadOverview, environmentName, auth, 
       auth.withPerson((req, res, user) =>
         sendAnswer(res, () => answerConditionMove(user.email, req.params.organisationId, req.params.claimId, req.params.conditionId, req.body, parts)),
       ),
+    );
+  }
+
+  // A library entry changes only through these; a condition copies one and never reads it again.
+  if (auth && organisations && templates) {
+    const parts = { find: organisations.find, templates };
+    const templatesPath = "/api/v1/organisations/:organisationId/condition-templates";
+    app.get(
+      templatesPath,
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerTemplateList(user.email, req.params.organisationId, parts))),
+    );
+    app.post(
+      templatesPath,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "8kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerTemplateAdding(user.email, req.params.organisationId, req.body, parts))),
+    );
+    app.patch(
+      `${templatesPath}/:templateId`,
+      auth.requireCsrf,
+      jsonOrNoBody,
+      express.json({ limit: "8kb" }),
+      auth.withPerson((req, res, user) => sendAnswer(res, () => answerTemplateChange(user.email, req.params.organisationId, req.params.templateId, req.body, parts))),
     );
   }
 

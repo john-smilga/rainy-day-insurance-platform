@@ -1,7 +1,7 @@
 // The tables. After a change here, "pnpm db:generate" writes the next file in migrations.
 
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, date, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 export const tenants = pgTable(
   "tenants",
@@ -170,6 +170,44 @@ export const claimAssignments = pgTable(
 );
 
 /**
+ * An organisation's library of standard conditions. Adding a condition to a claim can start from one: its values are
+ * copied into the condition, which never reads the entry again, so a later change of the entry changes no condition.
+ * The rules every writer keeps are in 0014_condition_library.sql.
+ */
+export const conditionTemplates = pgTable(
+  "condition_templates",
+  {
+    // By default, so the seed can still give its own ids. It then moves the sequence past them.
+    id: integer().primaryKey().generatedByDefaultAsIdentity({ name: "condition_templates_id_seq" }),
+    tenantId: integer("tenant_id").notNull(),
+    // What is needed, and why, with the same limits as a condition.
+    title: text().notNull(),
+    reason: text().notNull(),
+    blocking: boolean().notNull().default(true),
+    // The default due date is the day of adding plus this many days; empty for none.
+    dueInDays: integer("due_in_days"),
+    // A turned-off entry stays in the library but is not offered when adding a condition.
+    active: boolean().notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // Counts the changes. Only the database moves it, so every change names the version the person saw.
+    version: integer().notNull().default(1),
+  },
+  (table) => [
+    // An older seed deletes organisations without knowing this table, so the entries go with their organisation.
+    foreignKey({ name: "condition_templates_tenant", columns: [table.tenantId], foreignColumns: [tenants.id] }).onDelete("cascade"),
+    // So a condition can name an entry of its own organisation only.
+    unique("condition_templates_tenant_id_id").on(table.tenantId, table.id),
+    // One entry per title in an organisation, whatever the letter case, active or not.
+    uniqueIndex("condition_templates_tenant_id_title").on(table.tenantId, sql`lower(${table.title})`),
+    // Counted in code points, as the API counts them.
+    check("condition_templates_title", sql`char_length(${table.title}) BETWEEN 1 AND 120`),
+    check("condition_templates_reason", sql`char_length(${table.reason}) BETWEEN 1 AND 1000`),
+    check("condition_templates_due_in_days", sql`${table.dueInDays} BETWEEN 1 AND 365`),
+    check("condition_templates_version", sql`${table.version} >= 1`),
+  ],
+);
+
+/**
  * The conditions of a claim: what must be satisfied before it can be approved, who chases it and by when. Who may move
  * them is in roles.ts; the moves themselves, and the rules every writer keeps, are in 0013_claim_conditions.sql.
  */
@@ -195,6 +233,8 @@ export const claimConditions = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // Counts the changes. Only the database moves it, so every change names the version the person saw.
     version: integer().notNull().default(1),
+    // The library entry it started from; its values were copied. Empty for a condition typed by hand.
+    templateId: integer("template_id"),
   },
   (table) => [
     // Each row names its tenant, and the database checks it against the claim and every person. A seed of an older API
@@ -202,6 +242,8 @@ export const claimConditions = pgTable(
     foreignKey({ name: "claim_conditions_claim", columns: [table.tenantId, table.claimId], foreignColumns: [claims.tenantId, claims.id] }).onDelete("cascade"),
     foreignKey({ name: "claim_conditions_owner", columns: [table.tenantId, table.ownerId], foreignColumns: [people.tenantId, people.id] }),
     foreignKey({ name: "claim_conditions_created_by", columns: [table.tenantId, table.createdBy], foreignColumns: [people.tenantId, people.id] }),
+    // Only an entry of the condition's own organisation.
+    foreignKey({ name: "claim_conditions_template", columns: [table.tenantId, table.templateId], foreignColumns: [conditionTemplates.tenantId, conditionTemplates.id] }),
     // The conditions of one claim, and the count of its open blocking ones.
     index("claim_conditions_tenant_id_claim_id_id").on(table.tenantId, table.claimId, table.id),
     // Counted in code points, as the API counts them.

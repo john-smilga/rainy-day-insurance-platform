@@ -21,11 +21,13 @@ test("fills the tables in one go, with the history off and on again, and counts 
     assignments: 18,
     // Two for each of six claims of each tenant: those in the first and third block of four.
     conditions: 24,
-    // Every claim filed by someone, every change of owner, every condition added and the eight that moved, and every
-    // claim's state.
-    auditEntries: 20 + 18 + 24 + 8 + 20,
+    // The ten starter entries of each of the two organisations with people.
+    templates: 20,
+    // Every claim filed by someone, every change of owner, every condition added and the eight that moved, every
+    // claim's state, and every entry of the library.
+    auditEntries: 20 + 18 + 24 + 8 + 20 + 20,
   });
-  expect(done.slice(0, 8)).toEqual([
+  expect(done.slice(0, 10)).toEqual([
     "BEGIN",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
@@ -33,12 +35,15 @@ test("fills the tables in one go, with the history off and on again, and counts 
     "ALTER TABLE claim_conditions",
     "ALTER TABLE claim_conditions",
     "ALTER TABLE claim_conditions",
+    "ALTER TABLE condition_templates",
+    "ALTER TABLE condition_templates",
     "TRUNCATE audit_log RESTART",
   ]);
-  expect(done.slice(8, 15)).toEqual([
+  expect(done.slice(10, 18)).toEqual([
     "DELETE FROM documents",
     "DELETE FROM claim_assignments",
     "DELETE FROM claim_conditions",
+    "DELETE FROM condition_templates",
     "DELETE FROM claims",
     "DELETE FROM policies",
     "DELETE FROM people",
@@ -52,26 +57,32 @@ test("fills the tables in one go, with the history off and on again, and counts 
       "INSERT INTO policies",
       "INSERT INTO claims",
       "INSERT INTO claim_assignments",
+      "INSERT INTO condition_templates",
       "INSERT INTO claim_conditions",
       "INSERT INTO audit_log",
       "INSERT INTO audit_log_start",
     ]),
   );
   expect(inserts.lastIndexOf("INSERT INTO claim_assignments")).toBeGreaterThan(inserts.indexOf("INSERT INTO claims"));
-  expect(inserts.indexOf("INSERT INTO claim_conditions")).toBe(inserts.indexOf("INSERT INTO claim_assignments") + 1);
+  // The library of each organisation goes in right before its conditions, which name its entries.
+  expect(inserts.indexOf("INSERT INTO condition_templates")).toBe(inserts.indexOf("INSERT INTO claim_assignments") + 1);
+  expect(inserts.indexOf("INSERT INTO claim_conditions")).toBe(inserts.indexOf("INSERT INTO condition_templates") + 1);
   expect(inserts.indexOf("INSERT INTO people")).toBe(inserts.indexOf("INSERT INTO tenants") + 1);
   expect(inserts.indexOf("INSERT INTO audit_log")).toBeGreaterThan(inserts.indexOf("INSERT INTO claim_assignments"));
   expect(inserts.at(-1)).toBe("INSERT INTO audit_log_start");
-  expect(done.slice(-10)).toEqual([
+  expect(done.slice(-13)).toEqual([
     "ALTER SEQUENCE claims_id_seq",
     "ALTER SEQUENCE claim_assignments_id_seq",
     "ALTER SEQUENCE claim_conditions_id_seq",
+    "ALTER SEQUENCE condition_templates_id_seq",
     "ALTER TABLE claims",
     "ALTER TABLE claims",
     "ALTER TABLE documents",
     "ALTER TABLE claim_conditions",
     "ALTER TABLE claim_conditions",
     "ALTER TABLE claim_conditions",
+    "ALTER TABLE condition_templates",
+    "ALTER TABLE condition_templates",
     "COMMIT",
   ]);
   expect(done.some((sql) => sql.includes("setval"))).toBe(false);
@@ -94,21 +105,28 @@ test("turns exactly the triggers of the history and the guard of the conditions 
     "ALTER TABLE claim_conditions DISABLE TRIGGER audit_claim_conditions_insert",
     "ALTER TABLE claim_conditions DISABLE TRIGGER audit_claim_conditions_update",
     "ALTER TABLE claim_conditions DISABLE TRIGGER claim_conditions_guard",
+    "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_insert",
+    "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_update",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_insert",
     "ALTER TABLE claims ENABLE TRIGGER audit_claims_update",
     "ALTER TABLE documents ENABLE TRIGGER audit_documents_insert",
     "ALTER TABLE claim_conditions ENABLE TRIGGER audit_claim_conditions_insert",
     "ALTER TABLE claim_conditions ENABLE TRIGGER audit_claim_conditions_update",
     "ALTER TABLE claim_conditions ENABLE TRIGGER claim_conditions_guard",
+    "ALTER TABLE condition_templates ENABLE TRIGGER audit_condition_templates_insert",
+    "ALTER TABLE condition_templates ENABLE TRIGGER audit_condition_templates_update",
   ]);
-  // The guard of approvals stays on: the seed only inserts claims.
+  // The guard of approvals and the version of library entries stay on: the seed only inserts claims and entries.
   expect(triggers.join()).not.toContain("claims_approval_guard");
+  expect(triggers.join()).not.toContain("condition_templates_version");
   // The highest seeded claim is policy 58, the highest change of owner that claim too.
   expect(said.filter(({ sql }) => sql.startsWith("ALTER SEQUENCE")).map(({ sql }) => sql)).toEqual([
     "ALTER SEQUENCE claims_id_seq RESTART WITH 59",
     "ALTER SEQUENCE claim_assignments_id_seq RESTART WITH 59",
     // The highest condition is the second of the claim of policy 58.
     "ALTER SEQUENCE claim_conditions_id_seq RESTART WITH 117",
+    // The library of the second organisation ends at 20.
+    "ALTER SEQUENCE condition_templates_id_seq RESTART WITH 21",
   ]);
   const start = said.find(({ sql }) => sql.startsWith("INSERT INTO audit_log_start"));
   expect(start?.sql).toContain("now()");
@@ -153,7 +171,10 @@ test("writes the history by tenant, the rows with their own moment before those 
     [2, false],
   ]);
   expect(batches.filter(({ sql }) => sql.includes("occurred_at")).every(({ rows }) => rows.every((row) => row.action !== "claim.recorded"))).toBe(true);
-  expect(batches.filter(({ sql }) => !sql.includes("occurred_at")).every(({ rows }) => rows.every((row) => row.action === "claim.recorded" && !("occurred_at" in row)))).toBe(true);
+  // Only the states of the claims and the adding of each library entry happen at the moment of the seed.
+  const untimed = batches.filter(({ sql }) => !sql.includes("occurred_at")).flatMap(({ rows }) => rows);
+  expect(untimed.every((row) => ["claim.recorded", "template.added"].includes(row.action) && !("occurred_at" in row))).toBe(true);
+  expect(untimed.filter((row) => row.action === "template.added").map((row) => row.tenant_id)).toEqual([...Array(10).fill(1), ...Array(10).fill(2)]);
 });
 
 test("a failure leaves the tables as they were", async () => {
@@ -274,10 +295,33 @@ test("seeds the conditions with every column, their moment and version included,
   expect(inserts).toHaveLength(2);
   for (const { sql, rows } of inserts) {
     expect(sql).toMatch(
-      /INSERT INTO claim_conditions \(id, tenant_id, claim_id, title, reason, blocking, owner_id, due_on, status, status_note, created_by, created_at, version\)/,
+      /INSERT INTO claim_conditions \(id, tenant_id, claim_id, title, reason, blocking, owner_id, due_on, status, status_note, created_by, created_at, version, template_id\)/,
     );
     expect(sql).toContain("created_at timestamptz");
     expect(rows.length).toBeGreaterThan(0);
-    for (const row of rows) expect(Object.keys(row)).toHaveLength(13);
+    for (const row of rows) expect(Object.keys(row)).toHaveLength(14);
+  }
+});
+
+test("seeds each organisation's library with every column, before its conditions, which name its own entries", async () => {
+  const inserts: { table: string; sql: string; rows: Record<string, unknown>[] }[] = [];
+  const query: Query = async (sql, values) => {
+    const table = /^INSERT INTO (condition_templates|claim_conditions) /.exec(sql)?.[1];
+    if (table !== undefined) inserts.push({ table, sql, rows: JSON.parse(String(values?.[0])) });
+    return { rows: [] };
+  };
+  await fillDatabase(query, { tenants: 3, policiesPerTenant: 30 });
+  // The third organisation has no people, so no library and no conditions: nothing is sent for it.
+  expect(inserts.map(({ table }) => table)).toEqual(["condition_templates", "claim_conditions", "condition_templates", "claim_conditions"]);
+  const [first, , second] = inserts;
+  expect(first?.sql).toMatch(/INSERT INTO condition_templates \(id, tenant_id, title, reason, blocking, due_in_days, active, created_at, version\)/);
+  expect(first?.rows.map((row) => row.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  expect(second?.rows.map((row) => row.id)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+  for (const [library, conditions] of [
+    [inserts[0], inserts[1]],
+    [inserts[2], inserts[3]],
+  ]) {
+    const ids = new Set(library?.rows.map((row) => row.id));
+    for (const row of conditions?.rows ?? []) expect(ids.has(row.template_id)).toBe(true);
   }
 });

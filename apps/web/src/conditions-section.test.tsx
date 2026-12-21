@@ -1,8 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Claim } from "./claims";
-import { type Condition, CONDITION_CHANGED, CONDITIONS_NOT_AVAILABLE, type ConditionPermission } from "./conditions";
+import type { ConditionTemplate } from "./condition-library";
+import { type Condition, CONDITION_CHANGED, CONDITIONS_NOT_AVAILABLE, type ConditionPermission, LIBRARY_REFUSED, TEMPLATE_TURNED_OFF } from "./conditions";
 import {
+  addFormAfterAnswer,
   ALL_CLEARED,
   CONDITION_CHANGED_WHILE_EDITING,
   CONDITIONS_FAILED,
@@ -18,9 +20,11 @@ import {
   formAllowed,
   outdatedAfterLoad,
   retryReloadsClaim,
+  NEW_ADD_FORM,
   NO_CONDITIONS,
-  readConditionForm,
+  pickTemplate,
   withCondition,
+  withTemplate,
 } from "./conditions-section";
 import { LOADING_CLAIM, RELOADING_CLAIM } from "./owner-section";
 
@@ -81,6 +85,7 @@ const draw = (props: Partial<ConditionsAreaProps> = {}) =>
       result={undefined}
       onForm={() => undefined}
       onAdd={() => undefined}
+      onAddWithout={() => undefined}
       onSave={() => undefined}
       onMove={() => undefined}
       onWaive={() => undefined}
@@ -150,7 +155,7 @@ describe("the conditions section", () => {
   });
 
   it("draws the add form with the Blocking box ticked, and the errors next to their inputs", () => {
-    const html = draw({ form: { kind: "add", errors: { title: "Enter a title." } }, result: { kind: "refused", message: "Choose a later day.", field: "dueOn" } });
+    const html = draw({ form: { ...NEW_ADD_FORM, errors: { title: "Enter a title." } }, result: { kind: "refused", message: "Choose a later day.", field: "dueOn" } });
     expect(html).toContain('name="title"');
     expect(html).toContain('name="reason"');
     expect(html).toMatch(/aria-checked="true"[^>]*>|data-checked/);
@@ -200,7 +205,7 @@ describe("the conditions section", () => {
     expect(html).not.toContain('name="dueOn"');
     expect(html).toContain(CONDITIONS_OUTDATED);
     expect(draw({ outdated: true, reloading: "after-conflict" })).not.toContain(CONDITIONS_OUTDATED);
-    expect(draw({ outdated: true, form: { kind: "add", errors: {} } })).not.toContain('name="title"');
+    expect(draw({ outdated: true, form: NEW_ADD_FORM })).not.toContain('name="title"');
   });
 
   it("offers Try again when a load failed, with the list kept but out of date, or with none", () => {
@@ -215,11 +220,11 @@ describe("the conditions section", () => {
   });
 
   it("draws a form only while the person may still send it", () => {
-    expect(draw({ allows: admin, form: { kind: "add", errors: {} } })).not.toContain('name="title"');
+    expect(draw({ allows: admin, form: NEW_ADD_FORM })).not.toContain('name="title"');
     expect(draw({ allows: admin, form: { kind: "change", id: 9, version: 1, status: "open", ownerId: 4, dueOn: "" } })).not.toContain('name="dueOn"');
     expect(draw({ allows: handler, form: { kind: "waive", id: 9, version: 1, status: "open", note: "" } })).not.toContain("Why is it waived?");
-    expect(draw({ claim: claimOf({ status: "approved", decidedOn: "2026-12-20" }), allows: manager, form: { kind: "add", errors: {} } })).not.toContain('name="title"');
-    expect(draw({ result: { kind: "not-available" }, form: { kind: "add", errors: {} } })).not.toContain('name="title"');
+    expect(draw({ claim: claimOf({ status: "approved", decidedOn: "2026-12-20" }), allows: manager, form: NEW_ADD_FORM })).not.toContain('name="title"');
+    expect(draw({ result: { kind: "not-available" }, form: NEW_ADD_FORM })).not.toContain('name="title"');
   });
 
   it("tells apart two possible owners of the same name by their role and id", () => {
@@ -228,7 +233,7 @@ describe("the conditions section", () => {
       { id: 5, name: "Sam Made-up", role: "adjuster" },
       { id: 4, name: "Morgan Made-up", role: "adjuster" },
     ];
-    const html = draw({ list: { kind: "loaded", conditions: [CONDITION], owners: twins }, form: { kind: "add", errors: {} } });
+    const html = draw({ list: { kind: "loaded", conditions: [CONDITION], owners: twins }, form: NEW_ADD_FORM });
     expect(html).toContain("Sam Made-up (handler, #3)");
     expect(html).toContain("Sam Made-up (adjuster, #5)");
     expect(html).toContain(">Morgan Made-up</option>");
@@ -248,11 +253,11 @@ describe("the forms and the list", () => {
     expect(formAfterList(change, [{ ...CONDITION, version: 2 }])).toEqual({ form: undefined, stale: true });
     expect(formAfterList({ kind: "waive", id: 9, version: 1, status: "open", note: "x" }, [{ ...CONDITION, status: "received" }])).toEqual({ form: undefined, stale: true });
     expect(formAfterList(change, [])).toEqual({ form: undefined, stale: true });
-    expect(formAfterList({ kind: "add", errors: {} }, [])).toEqual({ form: { kind: "add", errors: {} }, stale: false });
+    expect(formAfterList(NEW_ADD_FORM, [])).toEqual({ form: NEW_ADD_FORM, stale: false });
   });
 
   it("allow a form only with the right permission, a claim that may change and, for a change or waiver, its condition", () => {
-    const add = { kind: "add" as const, errors: {} };
+    const add = NEW_ADD_FORM;
     const change = { kind: "change" as const, id: 9, version: 1, status: "open", ownerId: 4, dueOn: "" };
     const waive = { kind: "waive" as const, id: 9, version: 1, status: "open", note: "x" };
     expect(formAllowed(undefined, [], admin, false)).toBe(true);
@@ -289,16 +294,81 @@ describe("the forms and the list", () => {
     expect(withCondition([CONDITION, BANK], moved)).toEqual([moved, BANK]);
     expect(withCondition([CONDITION], BANK)).toEqual([CONDITION, BANK]);
   });
+});
 
-  it("reads the add form, with an unticked box as not blocking and no owner as nobody", () => {
-    const form = new FormData();
-    form.set("title", "Police report");
-    form.set("reason", "Needed.");
-    form.set("ownerId", "");
-    form.set("dueOn", "");
-    expect(readConditionForm(form)).toEqual({ title: "Police report", reason: "Needed.", blocking: false, ownerId: null, dueOn: "" });
-    form.set("blocking", "on");
-    form.set("ownerId", "4");
-    expect(readConditionForm(form)).toMatchObject({ blocking: true, ownerId: 4 });
+const ENTRY: ConditionTemplate = { id: 3, title: "Made-up survey report", reason: "A made-up survey of the damage.", blocking: false, dueInDays: 14, active: true, version: 1 };
+const OFF: ConditionTemplate = { ...ENTRY, id: 4, title: "Proof of ownership", active: false };
+
+describe("the library in the add form", () => {
+  const options = (html: string) => [...(/<select[^>]*name="templateId"[^>]*>(.*?)<\/select>/.exec(html)?.[1] ?? "").matchAll(/<option[^>]*>(.*?)<\/option>/g)].map((match) => match[1]);
+
+  it("offers Write my own and the active entries only, and only once the library loaded with one", () => {
+    expect(options(draw({ form: NEW_ADD_FORM, templates: [ENTRY, OFF] }))).toEqual(["Write my own", "Made-up survey report"]);
+    expect(draw({ form: NEW_ADD_FORM, templates: [ENTRY] })).toContain("Start from the library");
+    expect(draw({ form: NEW_ADD_FORM, templates: [OFF] })).not.toContain("Start from the library");
+    expect(draw({ form: NEW_ADD_FORM, templates: [] })).not.toContain("Start from the library");
+    expect(draw({ form: NEW_ADD_FORM })).not.toContain("Start from the library");
+  });
+
+  it("fills the title, reason, kind and due day from an entry, keeps the owner, and drops only the entry on Write my own", () => {
+    const typed = { ...NEW_ADD_FORM, draft: { ...NEW_ADD_FORM.draft, ownerId: 4, title: "Typed" } };
+    const picked = pickTemplate(typed, ENTRY, "2026-12-21");
+    expect(picked).toEqual({ ...typed, draft: { title: ENTRY.title, reason: ENTRY.reason, blocking: false, ownerId: 4, dueOn: "2027-01-04" }, templateId: 3, errors: {} });
+    expect(pickTemplate(typed, { ...ENTRY, dueInDays: null }, "2026-12-21").draft.dueOn).toBe("");
+    expect(pickTemplate(picked, undefined, "2026-12-21")).toEqual({ ...picked, templateId: null });
+    const html = draw({ form: picked, templates: [ENTRY] });
+    expect(html).toContain('value="Made-up survey report"');
+    expect(html).toContain('value="2027-01-04"');
+    expect(html).toMatch(/<option value="3" selected="">/);
+  });
+
+  it("sends the entry only while one is picked", () => {
+    const condition = { title: "Made up", reason: "Made up", blocking: true, ownerId: null, dueOn: null };
+    expect(withTemplate(condition, 3)).toEqual({ ...condition, templateId: 3 });
+    expect(withTemplate(condition, null)).toEqual(condition);
+    expect("templateId" in withTemplate(condition, null)).toBe(false);
+  });
+
+  it("keeps what was typed after an entry turned off, says so next to the form, and offers to add without it", () => {
+    const typed = { ...pickTemplate(NEW_ADD_FORM, ENTRY, "2026-12-21"), draft: { ...NEW_ADD_FORM.draft, title: "Changed by hand", reason: "Made up" } };
+    const html = draw({ form: typed, templates: [ENTRY], result: { kind: "template-turned-off" } });
+    expect(html).toContain('value="Changed by hand"');
+    expect(html).toContain(TEMPLATE_TURNED_OFF);
+    expect(buttons(html)).toContain("Add without the library link");
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    // The last active entry went: the choice hides, the draft, the words and the button stay.
+    const none = draw({ form: typed, templates: [{ ...ENTRY, active: false }], result: { kind: "template-turned-off" } });
+    expect(none).not.toContain("Start from the library");
+    expect(none).toContain('value="Changed by hand"');
+    expect(none).toContain(TEMPLATE_TURNED_OFF);
+    expect(buttons(none)).toContain("Add without the library link");
+  });
+
+  it("drops the entry after either refusal and keeps what was typed, so the next plain add sends no hidden entry", () => {
+    const typed = { ...pickTemplate(NEW_ADD_FORM, ENTRY, "2026-12-21"), draft: { ...NEW_ADD_FORM.draft, title: "Changed by hand", reason: "Made up", ownerId: 4, dueOn: "2027-01-04" } };
+    const turnedOff = addFormAfterAnswer(typed, { kind: "template-turned-off" });
+    expect(turnedOff).toEqual({ ...typed, templateId: null });
+    const refused = addFormAfterAnswer(typed, { kind: "library-refused" });
+    expect(refused).toEqual({ ...typed, templateId: null, libraryOff: true });
+    for (const form of [turnedOff, refused]) {
+      expect(withTemplate({ title: "Changed by hand", reason: "Made up", blocking: false, ownerId: 4, dueOn: "2027-01-04" }, form.templateId)).not.toHaveProperty("templateId");
+    }
+    // The choice shows Write my own, with the words and the button still there.
+    const html = draw({ form: turnedOff, templates: [ENTRY], result: { kind: "template-turned-off" } });
+    expect(html).toMatch(/<option value="" selected="">Write my own/);
+    expect(html).toContain('value="Changed by hand"');
+    expect(buttons(html)).toContain("Add without the library link");
+    // Any other answer leaves the form as it was.
+    for (const answer of [{ kind: "unconfirmed" }, { kind: "refused", message: "Made up." }] as const) expect(addFormAfterAnswer(typed, answer)).toBe(typed);
+  });
+
+  it("hides the choice after an API without the library refused the entry, and offers to add without it", () => {
+    const typed = { ...pickTemplate(NEW_ADD_FORM, ENTRY, "2026-12-21"), libraryOff: true };
+    const html = draw({ form: typed, templates: [ENTRY], result: { kind: "library-refused" } });
+    expect(html).not.toContain("Start from the library");
+    expect(html).toContain('value="Made-up survey report"');
+    expect(html).toContain(LIBRARY_REFUSED);
+    expect(buttons(html)).toEqual(["Mark received", "Change owner or due date", "Mark received", "Change owner or due date", "Add without the library link", "Add condition", "Cancel"]);
+    expect(draw({ form: typed, templates: [ENTRY] })).not.toContain("Add without the library link");
   });
 });

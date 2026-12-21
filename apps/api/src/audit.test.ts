@@ -11,9 +11,13 @@ const MIGRATION = readFileSync(new URL("../migrations/0010_audit_log.sql", impor
 const CLAIM_FILE = readFileSync(new URL("../migrations/0011_claim_file.sql", import.meta.url), "utf8");
 const CLAIM_STAGES = readFileSync(new URL("../migrations/0012_claim_stages.sql", import.meta.url), "utf8");
 const CLAIM_CONDITIONS = readFileSync(new URL("../migrations/0013_claim_conditions.sql", import.meta.url), "utf8");
+const CONDITION_LIBRARY = readFileSync(new URL("../migrations/0014_condition_library.sql", import.meta.url), "utf8");
 
 /** The keys of a filing in 0010, before the incident facts. */
 const FILED_IN_0010 = ["policyId", "status", "description", "amountCents", "reportedOn", "channel", "filedById"];
+
+/** The keys of a new condition in 0013, before the library. */
+const ADDED_IN_0013 = ["title", "reason", "blocking", "status", "ownerId", "dueOn"];
 
 /** The keys of the state of a claim in 0010, before the stage. */
 const RECORDED_IN_0010 = ["status", "decisionNote", "decidedOn", "decidedById", "ownerId"];
@@ -57,9 +61,11 @@ describe("the fields of the history", () => {
       "document.recorded": ["fileName", "contentType", "sizeBytes", "uploadedById"],
       "claim.details_changed": ["incidentOn", "incidentPlace", "cause"],
       "claim.stage_changed": ["stage"],
-      "condition.added": ["title", "reason", "blocking", "status", "ownerId", "dueOn"],
+      "condition.added": ["title", "reason", "blocking", "status", "ownerId", "dueOn", "templateId"],
       "condition.status_changed": ["title", "status", "statusNote"],
       "condition.details_changed": ["title", "ownerId", "dueOn"],
+      "template.added": ["title", "reason", "blocking", "dueInDays", "active"],
+      "template.changed": ["title", "reason", "blocking", "dueInDays", "active"],
     });
     expect(Object.keys(AUDIT_FIELDS)).toEqual([...AUDIT_ACTIONS]);
     expect(AUDIT_ACTIONS).toEqual([
@@ -74,8 +80,10 @@ describe("the fields of the history", () => {
       "condition.added",
       "condition.status_changed",
       "condition.details_changed",
+      "template.added",
+      "template.changed",
     ]);
-    expect(ENTITY_TYPES).toEqual(["claim", "document", "condition"]);
+    expect(ENTITY_TYPES).toEqual(["claim", "document", "condition", "template"]);
   });
 
   it("name no email, no name of a person and no key of a file", () => {
@@ -317,7 +325,7 @@ describe("the claim conditions migration", () => {
 
   it("adds a condition with the keys of its history, and a move or a change of owner and due day with theirs", () => {
     const added = callsOf("jsonb_build_object", made.audit_condition_insert ?? "").map((call) => keysOf(call));
-    expect(added).toEqual([[...AUDIT_FIELDS["condition.added"]]]);
+    expect(added).toEqual([ADDED_IN_0013]);
     const updated = callsOf("jsonb_build_object", made.audit_condition_update ?? "").map((call) => keysOf(call));
     expect(updated.slice(0, 2)).toEqual([[...AUDIT_FIELDS["condition.status_changed"]], [...AUDIT_FIELDS["condition.status_changed"]]]);
     const details = updated.slice(2);
@@ -423,5 +431,99 @@ describe("auditedWrite", () => {
     const { said, transaction } = fakeTransaction();
     await auditedWrite(transaction, { kind: "person", personId: 987 }, "made-up-request", "UPDATE made_up SET x = 1", []);
     expect(said.map(({ sql }) => sql).join()).not.toMatch(/987|made-up-request/);
+  });
+});
+
+describe("the condition library migration", () => {
+  const made = functionsOf(CONDITION_LIBRARY);
+  const guard = made.claim_condition_guard ?? "";
+  const version = made.condition_template_version ?? "";
+  const tablesOf = (text: string) => [...text.matchAll(/(?<!DISTINCT )(?:FROM|INTO|JOIN)\s+([\w.]+)/g)].map(([, table]) => table);
+  const replaced = ["audit_condition_insert", "claim_condition_guard"];
+
+  it("makes the version and the two functions of the library's history, and replaces the adding and the guard of a condition", () => {
+    expect(Object.keys(made).toSorted()).toEqual(["audit_condition_insert", "audit_condition_template_insert", "audit_condition_template_update", "claim_condition_guard", "condition_template_version"]);
+    for (const name of replaced) expect(CONDITION_LIBRARY).toContain(`CREATE OR REPLACE FUNCTION public.${name}()`);
+    for (const name of ["condition_template_version", "audit_condition_template_insert", "audit_condition_template_update"]) {
+      expect(CONDITION_LIBRARY).toContain(`CREATE FUNCTION public.${name}()`);
+    }
+  });
+
+  it.each(["audit_condition_template_insert", "audit_condition_template_update", "audit_condition_insert"])(
+    "runs %s as its owner with a fixed search path, schema names and no caller",
+    (name) => {
+      const text = made[name] ?? "";
+      expect(text).toContain("SECURITY DEFINER");
+      expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+      for (const table of tablesOf(text)) expect(table).toMatch(/^public\./);
+      expect(CONDITION_LIBRARY).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+    },
+  );
+
+  it.each(["condition_template_version", "claim_condition_guard"])("runs %s as the caller, with a fixed search path and no caller", (name) => {
+    const text = made[name] ?? "";
+    expect(text).toContain("SET search_path = pg_catalog, pg_temp");
+    expect(text).not.toContain("SECURITY DEFINER");
+    expect(CONDITION_LIBRARY).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.${name}\\(\\) FROM PUBLIC;`));
+  });
+
+  it("writes the keys of the library's history, its title always in a change, for no claim", () => {
+    const added = callsOf("jsonb_build_object", made.audit_condition_template_insert ?? "").map((call) => keysOf(call));
+    expect(added).toEqual([[...AUDIT_FIELDS["template.added"]]]);
+    const changed = callsOf("jsonb_build_object", made.audit_condition_template_update ?? "").map((call) => keysOf(call));
+    expect(changed.slice(0, 2)).toEqual([["title"], ["title"]]);
+    expect(new Set(changed.flat())).toEqual(new Set(AUDIT_FIELDS["template.changed"]));
+    expect(made.audit_condition_template_insert).toContain("'template.added', 'template', NEW.id::text, NULL, NULL,");
+    expect(made.audit_condition_template_update).toContain("'template.changed', 'template', NEW.id::text, NULL, old_data, new_data");
+  });
+
+  it("adds a condition with every key of its history now, the library entry included", () => {
+    const added = callsOf("jsonb_build_object", made.audit_condition_insert ?? "").map((call) => keysOf(call));
+    expect(added).toEqual([[...AUDIT_FIELDS["condition.added"]]]);
+    expect(made.audit_condition_insert).toContain("'templateId', NEW.template_id");
+  });
+
+  it("keeps the guard of 0013, with the library entry among what never changes, and its moves those of CONDITION_MOVES", () => {
+    const before = functionsOf(CLAIM_CONDITIONS).claim_condition_guard ?? "";
+    const body = (text: string) => text.slice(text.indexOf("RETURNS trigger"));
+    expect(body(guard)).toBe(
+      body(before)
+        .replace("NEW.created_by, NEW.created_at)", "NEW.created_by, NEW.created_at, NEW.template_id)")
+        .replace("OLD.created_by, OLD.created_at)", "OLD.created_by, OLD.created_at, OLD.template_id)"),
+    );
+    const fixed = guard.slice(guard.indexOf("IF (NEW.id"), guard.indexOf("claim_conditions_fixed"));
+    expect(fixed).toContain("NEW.template_id");
+    expect(fixed).toContain("OLD.template_id");
+    const list = guard.slice(guard.indexOf("FROM (VALUES"), guard.indexOf(") AS moves"));
+    const moves = [...list.matchAll(/\('(\w+)', '(\w+)'\)/g)].map(([, from, to]) => ({ from, to }));
+    expect(moves).toEqual(CONDITION_MOVES.map(({ from, to }) => ({ from, to })));
+  });
+
+  it("starts an entry at version 1, keeps its id, organisation and moment, and moves the version on a real change only", () => {
+    expect(version).toContain("NEW.version := 1;");
+    expect(version).toContain("(NEW.id, NEW.tenant_id, NEW.created_at) IS DISTINCT FROM (OLD.id, OLD.tenant_id, OLD.created_at)");
+    expect(version).toContain("CONSTRAINT = 'condition_templates_fixed'");
+    expect(version).toContain(
+      "(NEW.title, NEW.reason, NEW.blocking, NEW.due_in_days, NEW.active) IS DISTINCT FROM (OLD.title, OLD.reason, OLD.blocking, OLD.due_in_days, OLD.active)",
+    );
+    expect(version).toContain("NEW.version := OLD.version + 1;");
+    expect(version).toContain("NEW.version := OLD.version;");
+  });
+
+  it("runs the version before every write of an entry, and the history after, one row per changed row", () => {
+    expect(CONDITION_LIBRARY).toContain(
+      'CREATE TRIGGER "condition_templates_version" BEFORE INSERT OR UPDATE ON "condition_templates" FOR EACH ROW EXECUTE FUNCTION public.condition_template_version();',
+    );
+    expect(CONDITION_LIBRARY).toContain(
+      'CREATE TRIGGER "audit_condition_templates_insert" AFTER INSERT ON "condition_templates" FOR EACH ROW EXECUTE FUNCTION public.audit_condition_template_insert();',
+    );
+    expect(CONDITION_LIBRARY).toContain(
+      'CREATE TRIGGER "audit_condition_templates_update" AFTER UPDATE ON "condition_templates" FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION public.audit_condition_template_update();',
+    );
+  });
+
+  it("writes no rows and never builds a whole row", () => {
+    expect(CONDITION_LIBRARY).not.toMatch(/INSERT INTO "?(audit_log|condition_templates)/);
+    expect(CONDITION_LIBRARY).not.toMatch(/to_jsonb\(|row_to_json\(|to_json\(/);
   });
 });

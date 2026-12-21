@@ -9,6 +9,8 @@ import { createAuthRoutes } from "./auth/routes.js";
 import { createTokenChecks } from "./auth/token-checks.js";
 import type { Assignment, Claim, ClaimStore, DetailsChange, Owner } from "./claims.js";
 import type { ConditionStore } from "./condition-store.js";
+import type { ConditionTemplate, NewTemplate, TemplateChange } from "./condition-library.js";
+import type { TemplateStore } from "./condition-library-store.js";
 import type { Condition, ConditionMove } from "./conditions.js";
 import type { AuditRow, HistoryStore } from "./history.js";
 import { endRow, HISTORY_FILE_TIME_LIMIT_MS, type HistoryFile } from "./history-file.js";
@@ -140,6 +142,7 @@ const CONDITION: Condition = {
   createdBy: "Avery Made-up",
   createdOn: "2026-12-20",
   version: 1,
+  templateId: null,
 };
 
 /** Conditions of claim 4 of organisation 1: version 1 of condition 9 changes, any other version changes nothing. */
@@ -161,7 +164,24 @@ function someConditions(): ConditionStore {
   };
 }
 
-function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore) {
+/** Entry 7 of the library of organisation 1, at version 1. */
+const TEMPLATE: ConditionTemplate = { id: 7, title: "Made-up survey report", reason: "A made-up survey of the damage.", blocking: true, dueInDays: 10, active: true, version: 1 };
+
+/** The library of organisation 1: version 1 of entry 7 changes, any other version changes nothing. */
+function someTemplates(): TemplateStore {
+  return {
+    list: vi.fn(async (tenant: number) => (tenant === 1 ? [TEMPLATE] : [])),
+    find: vi.fn(async (tenant: number, id: number) => (tenant === 1 && id === TEMPLATE.id ? TEMPLATE : undefined)),
+    add: vi.fn(async (tenant: number, template: NewTemplate) => (tenant === 1 ? { ...TEMPLATE, ...template, id: 8 } : undefined)),
+    change: vi.fn(async (tenant: number, id: number, change: TemplateChange, version: number) =>
+      tenant === 1 && id === TEMPLATE.id && version === TEMPLATE.version ? { ...TEMPLATE, ...change, version: 2 } : undefined,
+    ),
+    count: vi.fn(async () => 1),
+    titleTaken: vi.fn(async () => false),
+  };
+}
+
+function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, conditions?: ConditionStore, templates?: TemplateStore) {
   const local = createLocalCognito({});
   const auth = createAuthRoutes({
     provider: local.provider,
@@ -171,7 +191,7 @@ function appWith(claims: ClaimStore = oneClaim(), history?: HistoryStore, condit
     findOrganisation,
   });
   const organisations = { find: findOrganisation, loadOverview: async () => ({ companies: [], latestClaims: [] }) };
-  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions });
+  return createApp({ checkDatabase: async () => true, loadOverview: async () => ({ companies: [], latestClaims: [] }), auth, organisations, claims, history, conditions, templates });
 }
 
 /** Signs in, and gives the cookies to send and the CSRF token. */
@@ -861,6 +881,72 @@ describe("the condition routes", () => {
     const app = appWith();
     const { cookie } = await signIn(app, "avery@example.com");
     expect((await request(app).get(CONDITIONS).set("Cookie", cookie)).status).toBe(404);
+  });
+});
+
+describe("the library routes", () => {
+  const LIBRARY = "/api/v1/organisations/1/condition-templates";
+  const ADD = { title: "Made-up survey report", reason: "A made-up survey of the damage.", blocking: true, dueInDays: 10 };
+  const WRITES = [
+    { name: "an add", method: "post", path: LIBRARY, body: ADD, store: "add" },
+    { name: "a change", method: "patch", path: `${LIBRARY}/7`, body: { version: 1, active: false }, store: "change" },
+  ] as const;
+  const send = (app: ReturnType<typeof appWith>, write: (typeof WRITES)[number]) => (write.method === "post" ? request(app).post(write.path) : request(app).patch(write.path));
+
+  it("lists the library of the organisation, never kept", async () => {
+    const templates = someTemplates();
+    const app = appWith(oneClaim(), undefined, undefined, templates);
+    const { cookie } = await signIn(app, "avery@example.com");
+    const res = await request(app).get(LIBRARY).set("Cookie", cookie);
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([200, "no-store", { data: [TEMPLATE] }]);
+    expect(templates.list).toHaveBeenCalledWith(1);
+  });
+
+  it("adds with 201 and changes with 200, each answering the whole entry, never kept", async () => {
+    for (const [write, status, body] of [
+      [WRITES[0], 201, { ...TEMPLATE, ...ADD, id: 8 }],
+      [WRITES[1], 200, { ...TEMPLATE, active: false, version: 2 }],
+    ] as const) {
+      const app = appWith(oneClaim(), undefined, undefined, someTemplates());
+      const { cookie, csrf } = await signIn(app);
+      const res = await send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf).send(write.body);
+      expect([res.status, res.headers["cache-control"], res.body]).toEqual([status, "no-store", body]);
+    }
+  });
+
+  for (const write of WRITES) {
+    it(`refuses ${write.name} without the CSRF token, without a session, and as a form, and writes nothing`, async () => {
+      const templates = someTemplates();
+      const app = appWith(oneClaim(), undefined, undefined, templates);
+      const { cookie, csrf } = await signIn(app);
+      const noToken = await send(app, write).set("Cookie", cookie).send(write.body);
+      expect(noToken.status).toBe(403);
+      expectErrorShape(noToken.body, "csrf_failed");
+      const noSession = await send(app, write).set("Cookie", `rainy_day_csrf=${csrf}`).set("X-CSRF-Token", csrf).send(write.body);
+      expect(noSession.status).toBe(401);
+      expectErrorShape(noSession.body, "not_signed_in");
+      const form = await send(app, write).set("Cookie", cookie).set("X-CSRF-Token", csrf).type("form").send("version=1");
+      expect(form.status).toBe(415);
+      expectErrorShape(form.body, "unsupported_body");
+      expect(templates[write.store]).not.toHaveBeenCalled();
+    });
+  }
+
+  it("answers a change at an old version with 409 template_changed, in exactly the error shape", async () => {
+    const app = appWith(oneClaim(), undefined, undefined, someTemplates());
+    const { cookie, csrf } = await signIn(app);
+    const res = await request(app).patch(`${LIBRARY}/7`).set("Cookie", cookie).set("X-CSRF-Token", csrf).send({ version: 3, active: false });
+    expect([res.status, res.headers["cache-control"], res.body]).toEqual([
+      409,
+      "no-store",
+      { error: { code: "template_changed", message: "Someone changed this library entry first. Reload to see it as it is now." } },
+    ]);
+  });
+
+  it("are not there without a library", async () => {
+    const app = appWith();
+    const { cookie } = await signIn(app, "avery@example.com");
+    expect((await request(app).get(LIBRARY).set("Cookie", cookie)).status).toBe(404);
   });
 });
 

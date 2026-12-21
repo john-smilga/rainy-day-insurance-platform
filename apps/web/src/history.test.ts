@@ -248,6 +248,17 @@ describe("the sentences of conditions, as the file's", () => {
     });
   });
 
+  it("start the detail of an add from the library with its words, and not one typed by hand or from before the library", () => {
+    expect(say({ action: "condition.added", actor: { kind: "person", id: 3 }, before: null, after: { ...added, templateId: 3 } })).toEqual({
+      text: 'Avery Made-up added the condition "Police report".',
+      detail: "From the library. Blocking. Owner: Morgan Made-up. Due: 2026-12-28. Reason: Needed for a theft.",
+    });
+    expect(say({ action: "condition.added", actor: { kind: "person", id: 3 }, before: null, after: { ...added, templateId: null } }).detail).toBe(
+      "Blocking. Owner: Morgan Made-up. Due: 2026-12-28. Reason: Needed for a theft.",
+    );
+    expect(say({ action: "condition.added", actor: { kind: "person", id: 3 }, before: null, after: added }).detail).toBe("Blocking. Owner: Morgan Made-up. Due: 2026-12-28. Reason: Needed for a theft.");
+  });
+
   it("tell each move of the status, both kinds of reopening, and a waiver with its note", () => {
     const moved = (from: string, to: string, statusNote: string | null = null) =>
       say({ action: "condition.status_changed", actor: { kind: "person", id: 4 }, before: { title: "Police report", status: from, statusNote: null }, after: { title: "Police report", status: to, statusNote } });

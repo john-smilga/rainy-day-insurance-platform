@@ -251,6 +251,43 @@ export function assignersOf(people: readonly Person[]): Person[] {
   return people.filter((person) => can(person.role, "claims.assign")).toSorted((first, second) => first.id - second.id);
 }
 
+/** An entry of an organisation's library of standard conditions. */
+export interface Template {
+  id: number;
+  tenantId: number;
+  title: string;
+  reason: string;
+  blocking: boolean;
+  dueInDays: number | null;
+  active: boolean;
+  createdAt: string;
+}
+
+/** The made-up starter library, the same for each organisation with people, in this order. The last one is turned off. */
+export const STARTER_TEMPLATES: readonly Omit<Template, "id" | "tenantId" | "createdAt">[] = [
+  { title: "Police report", reason: "A theft or break-in needs the police report number and the day it was reported.", blocking: true, dueInDays: 14, active: true },
+  { title: "Fire service report", reason: "A fire needs the fire service's report of the call-out.", blocking: true, dueInDays: 14, active: true },
+  { title: "Photos of the damage", reason: "Clear photos of each damaged item or area, taken before repairs start.", blocking: true, dueInDays: 7, active: true },
+  { title: "Repair estimate", reason: "A written estimate from a repairer, with parts and labour listed.", blocking: true, dueInDays: 14, active: true },
+  { title: "Second repair estimate", reason: "A second estimate from another repairer when the amount claimed is above 10,000.", blocking: true, dueInDays: 14, active: true },
+  { title: "Vet or doctor's invoice", reason: "The invoice for the treatment, with the date and what was done.", blocking: true, dueInDays: 14, active: true },
+  { title: "Carrier's confirmation", reason: "The carrier's written confirmation of the delay, the cancellation or the lost bag.", blocking: true, dueInDays: 14, active: true },
+  { title: "Proof of the loss", reason: "Something that shows the loss happened, such as a receipt, a photo or a written statement.", blocking: true, dueInDays: 14, active: true },
+  { title: "Bank details for the payment", reason: "Needed to pay the claim; does not hold up the decision.", blocking: false, dueInDays: 30, active: true },
+  { title: "Proof of ownership", reason: "A receipt or a photo showing the item belonged to the policy holder.", blocking: true, dueInDays: 14, active: false },
+];
+
+/**
+ * The starter library of each organisation with people. Its ids follow the position of the organisation among those
+ * with people, ten each, so filling twice gives the same rows.
+ */
+export function makeTemplates(tenants: readonly Tenant[], people: readonly Person[]): Template[] {
+  const staffed = tenants.filter((tenant) => people.some((person) => person.tenantId === tenant.id));
+  return staffed.flatMap((tenant, position) =>
+    STARTER_TEMPLATES.map((entry, index) => ({ id: position * STARTER_TEMPLATES.length + index + 1, tenantId: tenant.id, ...entry, createdAt: "2025-01-01T08:00:00.000Z" })),
+  );
+}
+
 /** A condition of a claim, as the seed adds it and, for one that moved, as it was moved once. */
 export interface Condition {
   id: number;
@@ -260,7 +297,9 @@ export interface Condition {
   reason: string;
   blocking: boolean;
   ownerId: number | null;
-  dueOn: string;
+  dueOn: string | null;
+  /** The library entry it was added from. */
+  templateId: number;
   status: ConditionStatus;
   statusNote: string | null;
   createdBy: number;
@@ -272,22 +311,22 @@ export interface Condition {
   movedAt: string | null;
 }
 
-/** The blocking condition of each cause, with why it is needed. */
-const NEEDED: Record<Cause, { title: string; reason: string }> = {
-  storm: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
-  flood: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
-  water_leak: { title: "Photos of the damage", reason: "Show the extent of the damage before any repair." },
-  fire: { title: "Fire service report", reason: "Shows the cause and the extent of the fire." },
-  theft: { title: "Police report", reason: "A theft is paid only with the report of the police." },
-  collision: { title: "Repair estimate", reason: "Shows what the repair will cost." },
-  accidental_damage: { title: "Repair estimate", reason: "Shows what the repair will cost." },
-  illness_or_injury: { title: "Vet or doctor's invoice", reason: "Shows the treatment and what it cost." },
-  travel_disruption: { title: "Carrier's confirmation", reason: "Confirms the delay, the cancellation or the lost luggage." },
-  lost_luggage: { title: "Carrier's confirmation", reason: "Confirms the delay, the cancellation or the lost luggage." },
-  other: { title: "Proof of the loss", reason: "Shows what was lost and what it was worth." },
+/** The title of the library entry each cause needs, which holds up the approval. */
+const NEEDED: Record<Cause, string> = {
+  storm: "Photos of the damage",
+  flood: "Photos of the damage",
+  water_leak: "Photos of the damage",
+  fire: "Fire service report",
+  theft: "Police report",
+  collision: "Repair estimate",
+  accidental_damage: "Repair estimate",
+  illness_or_injury: "Vet or doctor's invoice",
+  travel_disruption: "Carrier's confirmation",
+  lost_luggage: "Carrier's confirmation",
+  other: "Proof of the loss",
 };
 
-const BANK_DETAILS = { title: "Bank details for the payment", reason: "Needed to pay the claim; does not hold up the decision." };
+const BANK_DETAILS = "Bank details for the payment";
 
 const WAIVER_NOTE = "Made-up note: the photos from the earlier inspection are enough.";
 
@@ -302,20 +341,27 @@ function conditionStatuses(status: Claim["status"], round: number): [ConditionSt
 
 /**
  * The conditions of one tenant's claims, for a tenant with people: two for every claim in every other block of four,
- * so each claim status shows with and without them. The first holds up the approval and is named by the claim's
- * cause, the second does not. Their statuses fit the claim: on an approved claim the blocking one is cleared or
- * waived. Each is owned by the claim's owner, due a week after the report, and added by its owner or else the first
+ * so each claim status shows with and without them, each added from the tenant's library entry of its title, whose
+ * title, reason and kind it copies. The first holds up the approval and is named by the claim's cause, the second, the
+ * bank details, does not. Their statuses fit the claim: on an approved claim the blocking one is cleared or waived.
+ * Each is owned by the claim's owner, due the entry's days after the report, and added by its owner or else the first
  * person who may manage conditions, at 13:00 UTC of the report day, after the owner was assigned at noon. One that
  * moved did so once, at 13:00 UTC the next day, by its adder, or the first person who may clear or waive.
  */
-export function makeConditions(claims: readonly Claim[], people: readonly Person[]): Condition[] {
+export function makeConditions(claims: readonly Claim[], people: readonly Person[], templates: readonly Template[]): Condition[] {
   const first = (permission: Permission) => people.filter((person) => can(person.role, permission)).toSorted((one, other) => one.id - other.id)[0];
   const manager = first("conditions.manage");
+  const entryOf = (tenantId: number, title: string): Template => {
+    const entry = templates.find((template) => template.tenantId === tenantId && template.title === title);
+    if (entry === undefined) throw new Error(`The made-up library of organisation ${tenantId} has no entry "${title}".`);
+    return entry;
+  };
   return claims.flatMap((claim, position): Condition[] => {
     const creator = claim.ownerId ?? manager?.id;
     if (Math.floor(position / STATUSES.length) % 2 !== 0 || creator === undefined) return [];
     const statuses = conditionStatuses(claim.status, Math.floor(position / (2 * STATUSES.length)));
-    return [NEEDED[claim.cause], BANK_DETAILS].map((needed, index) => {
+    return [NEEDED[claim.cause], BANK_DETAILS].map((title, index) => {
+      const entry = entryOf(claim.tenantId, title);
       const status = statuses[index] ?? "open";
       const permission = MOVED_WITH[status];
       const mover = permission === undefined ? undefined : permission === "conditions.manage" ? creator : first(permission)?.id;
@@ -323,10 +369,12 @@ export function makeConditions(claims: readonly Claim[], people: readonly Person
         id: claim.id * 2 - 1 + index,
         tenantId: claim.tenantId,
         claimId: claim.id,
-        ...needed,
-        blocking: index === 0,
+        title: entry.title,
+        reason: entry.reason,
+        blocking: entry.blocking,
         ownerId: claim.ownerId,
-        dueOn: day(dayNumber(claim.reportedOn) + 7),
+        dueOn: entry.dueInDays === null ? null : day(dayNumber(claim.reportedOn) + entry.dueInDays),
+        templateId: entry.id,
         status,
         statusNote: status === "waived" ? WAIVER_NOTE : null,
         createdBy: creator,
@@ -345,9 +393,10 @@ export interface AuditEntry {
   actorType: "person" | "system";
   actorId: number | null;
   action: AuditAction;
-  entityType: "claim" | "condition";
+  entityType: "claim" | "condition" | "template";
   entityId: string;
-  claimId: number;
+  /** Nothing for a row of the library, which belongs to no claim. */
+  claimId: number | null;
   oldValues: Record<string, unknown> | null;
   newValues: Record<string, unknown>;
   /** Nothing for the moment of the seed itself. */
@@ -363,9 +412,15 @@ function valuesOf(action: AuditAction, values: Record<string, unknown>): Record<
  * The history of one tenant's seeded claims, in a fixed order, so filling twice gives the same rows: each filing by its
  * filer at 9:00 UTC of the day it was reported, then each change of owner by the person who made it, at its moment,
  * then each condition as it was added and, for one that moved, its move, then the state of every claim, by the system,
- * at the moment of the seed. Seeded decisions name nobody, so they have no row of their own.
+ * at the moment of the seed, then each library entry as it was added, by the system at the moment of the seed. Seeded
+ * decisions name nobody, so they have no row of their own.
  */
-export function makeAuditEntries(claims: readonly Claim[], assignments: readonly Assignment[], conditions: readonly Condition[] = []): AuditEntry[] {
+export function makeAuditEntries(
+  claims: readonly Claim[],
+  assignments: readonly Assignment[],
+  conditions: readonly Condition[] = [],
+  templates: readonly Template[] = [],
+): AuditEntry[] {
   const byId = (first: { id: number }, second: { id: number }) => first.id - second.id;
   const ordered = claims.toSorted(byId);
   const about = (claim: { tenantId: number; id: number }) => ({ tenantId: claim.tenantId, entityType: "claim" as const, entityId: String(claim.id), claimId: claim.id });
@@ -415,7 +470,15 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
       actorId: condition.createdBy,
       action: "condition.added",
       oldValues: null,
-      newValues: valuesOf("condition.added", { title, reason: condition.reason, blocking: condition.blocking, status: "open", ownerId: condition.ownerId, dueOn: condition.dueOn }),
+      newValues: valuesOf("condition.added", {
+        title,
+        reason: condition.reason,
+        blocking: condition.blocking,
+        status: "open",
+        ownerId: condition.ownerId,
+        dueOn: condition.dueOn,
+        templateId: condition.templateId,
+      }),
       occurredAt: condition.createdAt,
     };
     if (condition.movedBy === null || condition.movedAt === null) return [{ entry: added, conditionId: condition.id, step: 0 }];
@@ -449,5 +512,19 @@ export function makeAuditEntries(claims: readonly Claim[], assignments: readonly
       occurredAt: null,
     }),
   );
-  return [...filings, ...changes, ...conditionRows, ...states];
+  const library = templates.toSorted(byId).map(
+    (template): AuditEntry => ({
+      tenantId: template.tenantId,
+      actorType: "system",
+      actorId: null,
+      action: "template.added",
+      entityType: "template",
+      entityId: String(template.id),
+      claimId: null,
+      oldValues: null,
+      newValues: valuesOf("template.added", { ...template }),
+      occurredAt: null,
+    }),
+  );
+  return [...filings, ...changes, ...conditionRows, ...states, ...library];
 }

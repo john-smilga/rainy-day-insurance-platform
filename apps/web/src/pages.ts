@@ -1,5 +1,5 @@
 /** The pages of the app. With so few, no router: the address decides. */
-export type Page = { kind: "home" } | { kind: "sign-in" } | { kind: "claims" } | { kind: "new-claim" } | { kind: "claim"; id: number | undefined };
+export type Page = { kind: "home" } | { kind: "sign-in" } | { kind: "claims" } | { kind: "new-claim" } | { kind: "claim"; id: number | undefined } | { kind: "condition-library" };
 
 const LARGEST_ID = 2_147_483_647;
 
@@ -9,6 +9,7 @@ export function pageFor(pathname: string): Page {
   if (path === "/sign-in") return { kind: "sign-in" };
   if (path === "/claims") return { kind: "claims" };
   if (path === "/claims/new") return { kind: "new-claim" };
+  if (path === "/condition-library") return { kind: "condition-library" };
   const claim = /^\/claims\/([^/]+)$/.exec(path);
   if (claim) {
     const text = claim[1] ?? "";

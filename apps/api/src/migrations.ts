@@ -24,7 +24,8 @@ type Write = { privilege: "INSERT" | "UPDATE"; table: string; columns: readonly 
  * incident facts and the deadlines are set by triggers, and the policies and organisations by the seed and the
  * migrations, so none of them is here. A claim starts at the stage of the column's default; a trigger allows only the
  * listed moves of the stage. The status and version of a new condition are the database's: it starts open at version 1,
- * at the moment of the database, and only its status, note, owner and due day change.
+ * at the moment of the database, and only its status, note, owner and due day change. A new library entry is active at
+ * version 1 with the moment of the database; what it holds and whether it is active change.
  */
 export const API_WRITES: readonly Write[] = [
   {
@@ -39,12 +40,18 @@ export const API_WRITES: readonly Write[] = [
   },
   { privilege: "INSERT", table: "documents", columns: ["id", "tenant_id", "claim_id", "file_name", "content_type", "size_bytes", "uploaded_by"] },
   { privilege: "INSERT", table: "claim_assignments", columns: ["tenant_id", "claim_id", "previous_owner_id", "owner_id", "assigned_by"] },
-  { privilege: "INSERT", table: "claim_conditions", columns: ["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by"] },
+  {
+    privilege: "INSERT",
+    table: "claim_conditions",
+    columns: ["tenant_id", "claim_id", "title", "reason", "blocking", "owner_id", "due_on", "created_by", "template_id"],
+  },
   { privilege: "UPDATE", table: "claim_conditions", columns: ["status", "status_note", "owner_id", "due_on"] },
+  { privilege: "INSERT", table: "condition_templates", columns: ["tenant_id", "title", "reason", "blocking", "due_in_days"] },
+  { privilege: "UPDATE", table: "condition_templates", columns: ["title", "reason", "blocking", "due_in_days", "active"] },
 ];
 
 /** The sequences of the identity columns the API's user fills: enough to number a new row, not to move the numbers. */
-export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq"] as const;
+export const API_SEQUENCES = ["claims_id_seq", "claim_assignments_id_seq", "claim_conditions_id_seq", "condition_templates_id_seq"] as const;
 
 const AUDIT_FUNCTIONS = [
   "public.audit_write(integer, text, text, text, integer, jsonb, jsonb)",
@@ -76,6 +83,17 @@ const CONDITION_TRIGGERS = [
  * the claim that orders an approval and a condition written at once, and the rules of the moves would be gone.
  */
 const CONDITION_GUARD = [["claim_conditions", "claim_conditions_guard"]] as const;
+
+/** The functions and triggers of the library's history, held to the same rules, once the table of the library is there. */
+const LIBRARY_FUNCTIONS = ["public.audit_condition_template_insert()", "public.audit_condition_template_update()"] as const;
+
+const LIBRARY_TRIGGERS = [
+  ["condition_templates", "audit_condition_templates_insert"],
+  ["condition_templates", "audit_condition_templates_update"],
+] as const;
+
+/** The version of a library entry is moved by a trigger that runs as the caller, so it is only checked to be on. */
+const LIBRARY_GUARD = [["condition_templates", "condition_templates_version"]] as const;
 
 const SEARCH_PATH = "search_path=pg_catalog, pg_temp";
 
@@ -225,6 +243,22 @@ const CONDITION_SETUP = `
     ${allOn(CONDITION_GUARD)} AS "guardOn"
 `;
 
+const libraryPresence = z.object({ libraryTable: z.boolean(), functions: z.boolean() });
+
+const LIBRARY_PRESENCE = `
+  SELECT
+    to_regclass('public.condition_templates') IS NOT NULL AS "libraryTable",
+    ${allThere(LIBRARY_FUNCTIONS)} AS functions
+`;
+
+const LIBRARY_SETUP = `
+  SELECT
+    ${callsAny(LIBRARY_FUNCTIONS)} AS "callsFunction",
+    ${allSafe(LIBRARY_FUNCTIONS)} AS "functionsSafe",
+    ${allOn(LIBRARY_TRIGGERS)} AS "triggersOn",
+    ${allOn(LIBRARY_GUARD)} AS "guardOn"
+`;
+
 const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean(), functions: z.boolean() });
 
 /**
@@ -233,7 +267,8 @@ const presence = z.object({ ran: z.boolean(), log: z.boolean(), start: z.boolean
  * Whether each must be there comes from the migrations the database ran: once the one that makes the history has run
  * (`auditMigration`, its moment in the journal), anything of the history missing is refused, and once the one of the
  * conditions has run (`conditionMigration`), anything of the conditions too. Before that, nothing more is asked of
- * them. Throws naming the first rule that fails, never a value.
+ * them. Those of the library are asked for once its table is there. Throws naming the first rule that fails, never a
+ * value.
  */
 export async function checkAuditSetup(query: Query, user: string, auditMigration: number | undefined, conditionMigration: number | undefined): Promise<void> {
   if (auditMigration === undefined) return;
@@ -279,6 +314,15 @@ export async function checkAuditSetup(query: Query, user: string, auditMigration
   if (!guarded.functionsSafe) fail("a function of the conditions is not owned by the main user with a fixed search path");
   if (!guarded.triggersOn) fail("a trigger of the conditions is missing or off");
   if (!guarded.guardOn) fail("the guard of the conditions is missing or off");
+  // A database migrated up to a migration before the library has none of these yet.
+  const library = libraryPresence.parse((await query(LIBRARY_PRESENCE)).rows[0]);
+  if (!library.libraryTable) return;
+  if (!library.functions) fail("a function of the library is missing");
+  const kept = conditionAnswers.parse((await query(LIBRARY_SETUP, [user])).rows[0]);
+  if (kept.callsFunction) fail("the API's user can call a function of the library");
+  if (!kept.functionsSafe) fail("a function of the library is not owned by the main user with a fixed search path");
+  if (!kept.triggersOn) fail("a trigger of the library is missing or off");
+  if (!kept.guardOn) fail("the version of the library is missing or off");
 }
 
 const auditEntry = z.object({ tag: z.string(), when: z.int().min(0) });

@@ -259,7 +259,7 @@ jobs:
           # The rows of the seed. The moment of the seed itself is left out: its own history rows and its start.
           rows() {
             {
-              for table in tenants people policies claims claim_assignments claim_conditions; do query "SELECT * FROM $table ORDER BY id"; done
+              for table in tenants people policies claims claim_assignments condition_templates claim_conditions; do query "SELECT * FROM $table ORDER BY id"; done
               query "SELECT id, tenant_id, actor_type, actor_id, action, entity_type, entity_id, claim_id, old_values, new_values, request_id, CASE WHEN actor_type = 'system' THEN NULL ELSE occurred_at END FROM audit_log ORDER BY id"
               query 'SELECT last_claim_before, last_audit_before FROM audit_log_start'
             } | sha256sum
@@ -392,6 +392,37 @@ jobs:
               SELECT count(*) FROM audit_log AS a
               WHERE a.action IN ('condition.status_changed', 'condition.details_changed') AND a.tenant_id = c.tenant_id AND a.claim_id = c.claim_id
                 AND a.entity_type = 'condition' AND a.entity_id = c.id::text
+            )
+            UNION ALL
+            SELECT 'condition whose template differs from its history', count(*) FROM claim_conditions AS c
+            JOIN audit_log AS a ON a.action = 'condition.added' AND a.tenant_id = c.tenant_id AND a.claim_id = c.claim_id AND a.entity_type = 'condition' AND a.entity_id = c.id::text
+            -- A row from before the library holds no entry, and says nothing about it.
+            WHERE a.new_values ? 'templateId' AND (a.new_values ->> 'templateId') IS DISTINCT FROM c.template_id::text
+            UNION ALL
+            -- An entry of the library belongs to no claim: its rows name the organisation and the entry only.
+            SELECT 'template without its adding', count(*) FROM condition_templates AS t
+            WHERE (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action = 'template.added' AND a.tenant_id = t.tenant_id AND a.entity_type = 'template' AND a.entity_id = t.id::text AND a.claim_id IS NULL
+            ) <> 1
+            UNION ALL
+            -- For each of these keys, the newest row of the entry that holds it gives the value of its column.
+            SELECT 'template whose state differs from its history', count(*) FROM condition_templates AS t
+            CROSS JOIN (VALUES ('title'), ('reason'), ('blocking'), ('dueInDays'), ('active')) AS facts (key)
+            JOIN LATERAL (
+              SELECT a.new_values ->> facts.key AS value FROM audit_log AS a
+              WHERE a.tenant_id = t.tenant_id AND a.entity_type = 'template' AND a.entity_id = t.id::text AND a.new_values ? facts.key
+              ORDER BY a.id DESC LIMIT 1
+            ) AS latest ON true
+            WHERE latest.value IS DISTINCT FROM CASE facts.key
+              WHEN 'title' THEN t.title WHEN 'reason' THEN t.reason WHEN 'blocking' THEN t.blocking::text WHEN 'dueInDays' THEN t.due_in_days::text ELSE t.active::text
+            END
+            UNION ALL
+            -- Each entry starts at version 1, and every change of it, which writes exactly one row, moves it by one.
+            SELECT 'template whose version differs from its history', count(*) FROM condition_templates AS t
+            WHERE t.version <> 1 + (
+              SELECT count(*) FROM audit_log AS a
+              WHERE a.action = 'template.changed' AND a.tenant_id = t.tenant_id AND a.entity_type = 'template' AND a.entity_id = t.id::text
             )
             UNION ALL
             SELECT 'approved claim with an open blocking condition', count(*) FROM claims
@@ -531,7 +562,7 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.owner_changed'")" = "$(query 'SELECT count(*) FROM claim_assignments')"
           test "$(query "SELECT count(*) FROM claims WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'claim.recorded' AND a.claim_id = claims.id AND a.tenant_id = claims.tenant_id AND a.actor_type = 'system') <> 1")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'claim.recorded'")" = "$(query 'SELECT count(*) FROM claims')"
-          test "$(query "SELECT count(*) FROM audit_log WHERE action NOT IN ('claim.filed', 'claim.owner_changed', 'claim.recorded', 'condition.added', 'condition.status_changed')")" = 0
+          test "$(query "SELECT count(*) FROM audit_log WHERE action NOT IN ('claim.filed', 'claim.owner_changed', 'claim.recorded', 'condition.added', 'condition.status_changed', 'template.added')")" = 0
           # Each condition has its adding, by who added it, and one that moved has its move, by who moved it.
           test "$(query "SELECT count(*) FROM claim_conditions AS c WHERE (SELECT count(*) FROM audit_log AS a WHERE a.action = 'condition.added' AND a.entity_type = 'condition' AND a.entity_id = c.id::text AND a.claim_id = c.claim_id AND a.actor_type = 'person' AND a.actor_id = c.created_by AND a.occurred_at = c.created_at) <> 1")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE action = 'condition.status_changed'")" = "$(query 'SELECT count(*) FROM claim_conditions WHERE version = 2')"
@@ -542,7 +573,7 @@ jobs:
           test "$(query "SELECT count(*) FROM audit_log WHERE actor_type = 'unknown' OR request_id IS NOT NULL")" = 0
           test "$(query "SELECT count(*) FROM audit_log AS a WHERE ARRAY(SELECT jsonb_object_keys(a.new_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1) OR (a.old_values IS NOT NULL AND ARRAY(SELECT jsonb_object_keys(a.old_values) ORDER BY 1) <> ARRAY(SELECT jsonb_array_elements_text('$AUDIT_FIELDS'::jsonb -> a.action) ORDER BY 1))")" = 0
           test "$(query "SELECT count(*) FROM audit_log WHERE coalesce(old_values::text, '') || new_values::text LIKE '%@%'")" = 0
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           test "$(query 'SELECT last_claim_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM claims')"
           test "$(query 'SELECT last_audit_before FROM audit_log_start')" = "$(query 'SELECT max(id) FROM audit_log')"
 
@@ -557,6 +588,12 @@ jobs:
           test "$(query "SELECT count(*) FROM claims WHERE status IN ('open', 'in review') AND NOT $blocked")" -gt 0
           test "$(query "SELECT count(*) FROM claim_conditions WHERE status = 'waived' AND status_note IS NULL")" = 0
           test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname IN ('claim_conditions_guard', 'claims_approval_guard')")" = 'claim_conditions_guard O,claims_approval_guard O'
+          # The library of the seed: ten entries in each of the first two companies, one turned off in each, none elsewhere,
+          # each added by the system with no claim. Every seeded condition names an entry of its own company with its title.
+          test "$(query "SELECT string_agg(tenant_id || ' ' || n || ' ' || off, ',' ORDER BY tenant_id) FROM (SELECT tenant_id, count(*) AS n, count(*) FILTER (WHERE NOT active) AS off FROM condition_templates GROUP BY tenant_id) AS counted")" = '1 10 1,2 10 1'
+          test "$(query "SELECT count(*) FROM audit_log WHERE action = 'template.added' AND actor_type = 'system' AND claim_id IS NULL")" = 20
+          test "$(query 'SELECT count(*) FROM claim_conditions AS c LEFT JOIN condition_templates AS t ON t.tenant_id = c.tenant_id AND t.id = c.template_id AND t.title = c.title WHERE t.id IS NULL')" = 0
+          test "$(query "SELECT tgname || ' ' || tgenabled::text FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = 'condition_templates_version O'
           # The rules about conditions bite, each undone at once: a condition without its adding, a status changed with its
           # guard and its history both off, and an approved claim whose blocking condition is open again.
           added=$(query "SELECT min(id) FROM audit_log WHERE action = 'condition.added'")
@@ -567,6 +604,11 @@ jobs:
           done_blocker=$(query "SELECT min(c.id) FROM claim_conditions AS c JOIN claims ON claims.tenant_id = c.tenant_id AND claims.id = c.claim_id WHERE claims.status = 'approved' AND c.blocking")
           audit_problems_after "ALTER TABLE claim_conditions DISABLE TRIGGER claim_conditions_guard; UPDATE claim_conditions SET status = 'open', status_note = NULL WHERE id = $done_blocker" |
             grep -Fxq 'approved claim with an open blocking condition: 1'
+          # The rules about the library bite too: an entry without its adding, and a title changed with its history off.
+          entry_added=$(query "SELECT min(id) FROM audit_log WHERE action = 'template.added'")
+          audit_problems_after "DELETE FROM audit_log WHERE id = $entry_added" | grep -Fxq 'template without its adding: 1'
+          audit_problems_after "ALTER TABLE condition_templates DISABLE TRIGGER audit_condition_templates_update; UPDATE condition_templates SET title = 'Made-up renamed entry' WHERE id = (SELECT min(id) FROM condition_templates)" |
+            grep -Fxq 'template whose state differs from its history: 1'
           test -z "$(audit_problems)"
           test "$(rows)" = "$first"
           # The main user is refused too: a claim, owner or adder of another company, an empty title, a waiver without a
@@ -582,6 +624,15 @@ jobs:
           refuses "UPDATE claim_conditions SET status = 'waived', status_note = '   ' WHERE id = $waiting" 23514 claim_conditions_waive_note
           refuses "UPDATE claim_conditions SET status = 'received', owner_id = CASE WHEN owner_id = 3 THEN 4 ELSE 3 END WHERE id = $waiting" 23514 claim_conditions_one_change
           refuses "UPDATE claim_conditions SET id = id + 100000 WHERE id = $waiting" 23514 claim_conditions_fixed
+          # And for the library: a condition naming an entry of another company, an entry with an empty title or a title
+          # the company already has in other letters, an entry moved to another company, and a condition's entry changed.
+          entry_of() { query "SELECT min(id) FROM condition_templates WHERE tenant_id = $1"; }
+          refuses "INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, created_by, template_id) VALUES (1, $undecided_claim, 'Made-up title', 'Made-up reason', 1, $(entry_of 2))" 23503 claim_conditions_template
+          template_row() { echo "INSERT INTO condition_templates (tenant_id, title, reason) VALUES (1, $1, 'Made-up reason')"; }
+          refuses "$(template_row "''")" 23514 condition_templates_title
+          refuses "$(template_row "'police REPORT'")" 23505 condition_templates_tenant_id_title
+          refuses "UPDATE condition_templates SET tenant_id = 2 WHERE id = $(entry_of 1)" 23514 condition_templates_fixed
+          refuses "UPDATE claim_conditions SET template_id = NULL WHERE id = $waiting" 23514 claim_conditions_fixed
           test "$(rows)" = "$first"
           # The public overview counts policies only, and shows no claims.
           docker exec api node -e '
@@ -1117,6 +1168,103 @@ jobs:
           # 13. Gone again.
           rm -rf "$older"
           query "DROP DATABASE $database"
+      - name: The condition-library migration over a filled database
+        run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          database=rainy_day_condition_library_upgrade
+          as_main() { query_in "$database" "$1"; }
+          as_api() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          as_api_verbose() { docker compose exec -T database psql "postgres://rainy_day_api:rainy_day_api@127.0.0.1:5432/$database" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -qtAc "$1" 2>&1; }
+          # Refused for the API's user with this error code.
+          refused() {
+            local answer
+            if answer=$(as_api_verbose "$1"); then echo "Taken: $1" >&2; exit 1; fi
+            printf '%s\n' "$answer" | grep -q "^ERROR:  $2: "
+          }
+          migrate_with() {
+            docker run --rm --read-only --network rainy-day "$@" --env DATABASE_IN_DOCKER=true \
+              --env DATABASE_URL="postgres://rainy_day_api:rainy_day_api@database:5432/$database" \
+              --env MAIN_DATABASE_URL="postgres://rainy_day:rainy_day@database:5432/$database" rainy-day-api:check node dist/migrate.js
+          }
+          # A write of the API naming a person, as the API does inside a request.
+          named() { echo "BEGIN; SELECT set_config('rainy_day.actor_type', 'person', true), set_config('rainy_day.actor_id', '$1', true); $2; COMMIT"; }
+          query "CREATE DATABASE $database"
+
+          # 1. Only the migrations up to 0013, as plan 35's API left the database.
+          older=$(mktemp -d)
+          mkdir "$older/meta"
+          for file in apps/api/migrations/*.sql apps/api/migrations/meta/*_snapshot.json; do
+            number=$(basename "$file" | cut -c1-4)
+            if [ "$((10#$number))" -le 13 ]; then cp "$file" "$older/${file#apps/api/migrations/}"; fi
+          done
+          jq '.entries |= map(select(.idx <= 13))' apps/api/migrations/meta/_journal.json > "$older/meta/_journal.json"
+          test "$(jq '.entries | length' "$older/meta/_journal.json")" = 14
+          chmod -R a+rX "$older"
+          migrate_with --volume "$older:/app/migrations:ro"
+          test "$(as_main "SELECT count(*) FROM information_schema.tables WHERE table_name = 'condition_templates'")" = 0
+
+          # 2. Made-up rows: two companies, three people, a policy, a claim and two conditions, written as plan 35's API
+          # writes them.
+          as_main "INSERT INTO tenants (id, name) VALUES (1, 'Made-up Umbrellas'), (2, 'Made-up Puddles')"
+          as_main "INSERT INTO people (id, tenant_id, email, name, role) VALUES (1, 1, 'jordan@example.com', 'Jordan Example', 'manager'), (2, 2, 'riley@example.com', 'Riley Example', 'manager'), (3, 1, 'avery@example.com', 'Avery Example', 'handler')"
+          as_main "INSERT INTO policies (id, tenant_id, policy_number, product, holder_name, monthly_premium_cents, starts_on) VALUES (1, 1, 'RD-90000001', 'home', 'Ada Rainwater', 2000, '2026-01-01')"
+          claim=$(as_api "$(named 3 "INSERT INTO claims (tenant_id, policy_id, status, description, amount_cents, reported_on, channel, filed_by, incident_on, incident_place, cause) VALUES (1, 1, 'open', 'Made-up claim', 5000, '2026-03-01', 'web', 3, '2026-02-28', 'Made-up Lane 1, Drizzleton', 'theft') RETURNING id")" | tail -n 1)
+          add() { as_api "$(named 3 "INSERT INTO claim_conditions (tenant_id, claim_id, title, reason, blocking, created_by) VALUES (1, $claim, '$1', 'Made-up reason', true, 3) RETURNING id")" | tail -n 1; }
+          add 'Police report' > /dev/null
+          add 'Repair estimate' > /dev/null
+          history_before=$(as_main 'SELECT count(*) FROM audit_log')
+
+          # 3. The image's full migration.
+          migrate_with
+
+          # 4. No history written, no entry, and the old conditions name none.
+          test "$(as_main 'SELECT count(*) FROM audit_log')" = "$history_before"
+          test "$(as_main 'SELECT count(*) FROM condition_templates')" = 0
+          test "$(as_main 'SELECT count(*) FROM claim_conditions WHERE template_id IS NOT NULL')" = 0
+          test -z "$(audit_problems "$database")"
+
+          # 5. The gap of a release: the new table and column are there, but the API's user is not yet granted them. A
+          # condition added as plan 35's API adds it, naming no entry, goes in, and its row says it has none. The migration
+          # then grants them again.
+          as_main 'REVOKE ALL ON condition_templates FROM rainy_day_api'
+          as_main 'REVOKE INSERT (template_id) ON claim_conditions FROM rainy_day_api'
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          in_gap=$(add 'Made-up item in the gap')
+          test "$(as_main "SELECT template_id IS NULL FROM claim_conditions WHERE id = $in_gap")" = t
+          test "$(as_main "SELECT string_agg(action || ' ' || (new_values -> 'templateId')::text, ',') FROM audit_log WHERE id > $last")" = 'condition.added null'
+          migrate_with
+          test "$(as_api 'SELECT count(*) FROM condition_templates')" = 0
+
+          # 6. As the API's user: a new entry is active at version 1 with one row of no claim. It may not name its version
+          # or whether it is active, or delete it. A change of its title moves the version and writes one row with the title
+          # before and after; a change that changes nothing writes none.
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          entry=$(as_api "$(named 1 "INSERT INTO condition_templates (tenant_id, title, reason, blocking, due_in_days) VALUES (1, 'Made-up survey report', 'Made-up reason', true, 10) RETURNING id")" | tail -n 1)
+          test "$(as_main "SELECT active || ' ' || version FROM condition_templates WHERE id = $entry")" = 'true 1'
+          test "$(as_main "SELECT string_agg(action || ' ' || actor_id || ' ' || entity_type || ' ' || entity_id || ' ' || coalesce(claim_id::text, '-'), ',') FROM audit_log WHERE id > $last")" = "template.added 1 template $entry -"
+          refused "INSERT INTO condition_templates (tenant_id, title, reason, version) VALUES (1, 'Made-up', 'Made-up', 9)" 42501
+          refused "INSERT INTO condition_templates (tenant_id, title, reason, active) VALUES (1, 'Made-up', 'Made-up', false)" 42501
+          refused "DELETE FROM condition_templates WHERE id = $entry" 42501
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 1 "UPDATE condition_templates SET title = 'Made-up drone survey' WHERE id = $entry")" > /dev/null
+          test "$(as_main "SELECT version FROM condition_templates WHERE id = $entry")" = 2
+          test "$(as_main "SELECT string_agg(action || ' ' || (old_values ->> 'title') || ' ' || (new_values ->> 'title'), ',') FROM audit_log WHERE id > $last")" = 'template.changed Made-up survey report Made-up drone survey'
+          last=$(as_main 'SELECT max(id) FROM audit_log')
+          as_api "$(named 1 "UPDATE condition_templates SET title = 'Made-up drone survey', active = true WHERE id = $entry")" > /dev/null
+          test "$(as_main "SELECT version FROM condition_templates WHERE id = $entry")" = 2
+          test "$(as_main "SELECT count(*) FROM audit_log WHERE id > $last")" = 0
+          test -z "$(audit_problems "$database")"
+
+          # 7. Running the migration again changes nothing, and its checks of the triggers and their owner still pass.
+          everything() { for table in tenants claims claim_conditions condition_templates audit_log; do as_main "SELECT * FROM $table ORDER BY id"; done | sha256sum; }
+          before=$(everything)
+          migrate_with
+          test "$(everything)" = "$before"
+
+          # 8. Gone again.
+          rm -rf "$older"
+          query "DROP DATABASE $database"
       - name: The migration moves the claim numbers past the claims that are there
         run: |
           # Without a new seed: the sequence goes back to 1, then the statement of the migration itself runs again.
@@ -1466,6 +1614,8 @@ jobs:
           import pg from "pg";
           import { answerDetailsChange } from "/app/dist/claim-details.js";
           import { answerClaim, answerClaimList, answerDecision, answerFiling, answerIncidentFiling, createClaimStore } from "/app/dist/claims.js";
+          import { answerTemplateAdding, answerTemplateChange, answerTemplateList } from "/app/dist/condition-library.js";
+          import { createTemplateStore } from "/app/dist/condition-library-store.js";
           import { createConditionStore } from "/app/dist/condition-store.js";
           import { answerConditionAdding, answerConditionChange, answerConditionList, answerConditionMove } from "/app/dist/conditions.js";
           import { readDatabaseConfig } from "/app/dist/database-config.js";
@@ -1484,6 +1634,7 @@ jobs:
           const parts = { find, store };
           const documentParts = { find, claims: store, documents: createDocumentStore(query, createTransaction(pool)), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const conditionParts = { find, claims: store, conditions: createConditionStore(query, createTransaction(pool)) };
+          const libraryParts = { find, templates: createTemplateStore(query, createTransaction(pool)) };
           const loadOverview = createOrganisationOverview(query);
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
@@ -1591,6 +1742,26 @@ jobs:
               ensure(JSON.stringify([await conditionCount(), await conditionOf(id)]) === JSON.stringify(before), `nothing of ${key}'s attempts is written`);
             }
 
+            // 2e. The condition library: every role reads it; a manager and an admin add an entry and change it; a handler and
+            // an adjuster do neither, and nothing of the attempt is written.
+            const entries = async () => JSON.stringify((await query("SELECT * FROM condition_templates ORDER BY id")).rows);
+            const kept = {};
+            for (const key of ["jordan", "quinn", "riley", "drew"]) {
+              ensure((await answerTemplateList(person[key].email, own(person[key]), libraryParts)).status === 200, `${key} lists the library`);
+              const made = await answerTemplateAdding(person[key].email, own(person[key]), { title: `Made-up entry of ${key}`, reason: "Made-up reason", blocking: true, dueInDays: 7 }, libraryParts);
+              ensure(made.status === 201 && made.body.active === true, `${key} adds an entry`);
+              const changed = await answerTemplateChange(person[key].email, own(person[key]), String(made.body.id), { version: 1, dueInDays: null }, libraryParts);
+              ensure(changed.status === 200 && changed.body.dueInDays === null && changed.body.version === 2, `${key} changes it`);
+              kept[person[key].tenantId] = String(made.body.id);
+            }
+            for (const key of ["avery", "morgan", "taylor", "casey"]) {
+              ensure((await answerTemplateList(person[key].email, own(person[key]), libraryParts)).status === 200, `${key} lists the library`);
+              const before = await entries();
+              ensure(refused(await answerTemplateAdding(person[key].email, own(person[key]), { title: `Made-up entry of ${key}`, reason: "Made-up reason", blocking: true, dueInDays: 7 }, libraryParts), "not_permitted"), `${key} cannot add an entry`);
+              ensure(refused(await answerTemplateChange(person[key].email, own(person[key]), kept[person[key].tenantId], { version: 2, active: false }, libraryParts), "not_permitted"), `${key} cannot change one`);
+              ensure((await entries()) === before, `nothing of ${key}'s attempts on the library is written`);
+            }
+
             // 3. Uploads by an admin are refused before the file is read.
             for (const key of ["quinn", "drew"]) {
               const read = recordingRead();
@@ -1655,6 +1826,9 @@ jobs:
                 await answerConditionAdding(item.email, organisation, claim, condition, conditionParts),
                 await answerConditionChange(item.email, organisation, claim, "1", { version: 1, dueOn: null }, conditionParts),
                 await answerConditionMove(item.email, organisation, claim, "1", { status: "received", currentStatus: "open", version: 1 }, conditionParts),
+                await answerTemplateList(item.email, organisation, libraryParts),
+                await answerTemplateAdding(item.email, organisation, { title: "Made-up entry", reason: "Made-up reason", blocking: true, dueInDays: null }, libraryParts),
+                await answerTemplateChange(item.email, organisation, "1", { version: 1, active: false }, libraryParts),
               ];
               ensure(answers.every(notFound), `${item.email} gets 404 at every route of the other organisation`);
               ensure(!read.called, `the file ${item.email} sent to the other organisation is never read`);
@@ -2912,6 +3086,187 @@ jobs:
           # 13. A new seed leaves nothing of the above.
           seed
           test "$(rows)" = "$SEEDED"
+      - name: "Condition library: manage by role and add conditions from it, for one organisation only, then fill the database again"
+        run: |
+          # The functions of the built API, as the API's own user, against the database the seed filled. Each call runs in a
+          # request of its own.
+          docker exec -i api node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { isDeepStrictEqual } from "node:util";
+          import pg from "pg";
+          import { answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { answerTemplateAdding, answerTemplateChange, answerTemplateList } from "/app/dist/condition-library.js";
+          import { createTemplateStore } from "/app/dist/condition-library-store.js";
+          import { createConditionStore } from "/app/dist/condition-store.js";
+          import { answerConditionAdding } from "/app/dist/conditions.js";
+          import { readDatabaseConfig } from "/app/dist/database-config.js";
+          import { createTransaction, poolSettings } from "/app/dist/database.js";
+          import { answerHistory, createHistoryStore } from "/app/dist/history.js";
+          import { prepareHistoryFile } from "/app/dist/history-file.js";
+          import { duringRequest } from "/app/dist/log.js";
+          import { makePeople, makePolicies, makeTenants } from "/app/dist/made-up-data.js";
+          import { createOrganisationLookup } from "/app/dist/organisations.js";
+          import { rolesWith } from "/app/dist/roles.js";
+
+          const pool = new pg.Pool(poolSettings(readDatabaseConfig(process.env)));
+          const query = (sql, values) => pool.query(sql, values);
+          const transaction = createTransaction(pool);
+          const find = createOrganisationLookup(query);
+          const store = createClaimStore(query, transaction);
+          const templates = createTemplateStore(query, transaction);
+          const libraryParts = { find, templates };
+          const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction), templates };
+          const historyParts = { find, claims: store, history: createHistoryStore(query) };
+          const size = { tenants: 5, policiesPerTenant: 100 };
+          const tenants = makeTenants(size);
+          const failures = [];
+          const ensure = (right, message) => right || failures.push(`Wrong: ${message}.`);
+          const inRequest = (work) => duringRequest(randomUUID(), work);
+          const codeOf = (answer) => answer.body?.error?.code;
+          const fieldOf = (answer) => answer.body?.error?.field;
+          const dayFrom = (days) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+          const addEntry = (person, body, organisation = "1") => inRequest(() => answerTemplateAdding(person.email, organisation, body, libraryParts));
+          const changeEntry = (person, id, body, organisation = "1") => inRequest(() => answerTemplateChange(person.email, organisation, String(id), body, libraryParts));
+          const listEntries = (person, organisation = "1") => inRequest(() => answerTemplateList(person.email, organisation, libraryParts));
+          const addCondition = (person, claim, body) => inRequest(() => answerConditionAdding(person.email, "1", String(claim), body, conditionParts));
+          const historyRows = async () => Number((await query("SELECT count(*) AS n FROM audit_log")).rows[0].n);
+          const entryRows = async () => (await query("SELECT * FROM condition_templates ORDER BY id")).rows;
+          const conditionRows = async () => (await query("SELECT * FROM claim_conditions ORDER BY id")).rows;
+          const entry = (title, extra = {}) => ({ title, reason: `Made-up reason for the ${title.toLowerCase()}`, blocking: true, dueInDays: 10, ...extra });
+          /** A change held open on its own connection, while another waits behind it on its lock. */
+          async function heldOpen(change, waiting, marker) {
+            const held = await pool.connect();
+            try {
+              await held.query("BEGIN");
+              const onHeld = (sql, values) => held.query(sql, values);
+              const made = await change(createTemplateStore(onHeld, (work) => work(onHeld)));
+              const answer = waiting();
+              let waits = false;
+              for (let tries = 0; tries < 40 && !waits; tries += 1) {
+                const { rows } = await query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1", [`%${marker}%`]);
+                waits = rows[0].n > 0;
+                if (!waits) await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+              await held.query("COMMIT");
+              return { made, waits, answer: await answer };
+            } finally {
+              held.release();
+            }
+          }
+          try {
+            const people = makePeople(tenants);
+            const person = Object.fromEntries(people.map((item) => [item.email.split("@")[0], item]));
+            const { avery, jordan, quinn, riley } = person;
+            const { policies } = makePolicies(tenants[0], size);
+
+            // 1. Jordan and Quinn add entries, active at version 1. Avery may not; Riley never finds organisation 1's library.
+            const survey = await addEntry(jordan, entry("Made-up survey report"));
+            ensure(survey.status === 201 && survey.body.active === true && survey.body.version === 1, "jordan adds an entry, active at version 1");
+            const drone = await addEntry(quinn, entry("Made-up drone survey", { blocking: false, dueInDays: null }));
+            ensure(drone.status === 201 && drone.body.dueInDays === null, "quinn adds an entry with no due days");
+            const id = survey.body.id;
+            let before = [await entryRows(), await historyRows()];
+            const byHandler = await addEntry(avery, entry("Made-up by a handler"));
+            ensure(byHandler.status === 403 && codeOf(byHandler) === "not_permitted", "avery may not add an entry");
+            ensure((await addEntry(riley, entry("Made-up by another organisation"))).status === 404, "riley gets 404 under organisation 1");
+            ensure(isDeepStrictEqual([await entryRows(), await historyRows()], before), "nothing of the refused adds is written");
+
+            // 2. A title the organisation has in other letters, and the most entries a library may hold.
+            const taken = await addEntry(jordan, entry("made-up SURVEY report"));
+            ensure(taken.status === 422 && codeOf(taken) === "template_title_taken" && fieldOf(taken) === "title", "the same title in other letters is refused next to the title");
+            const entryCount = async () => Number((await query("SELECT count(*) AS n FROM condition_templates WHERE tenant_id = 1")).rows[0].n);
+            for (let index = await entryCount(); index < 99; index += 1) await addEntry(jordan, entry(`Made-up filler ${index + 1}`));
+            ensure((await entryCount()) === 99, "the library holds 99 entries");
+            // Two adds at once with one place left: the second waits for the first's lock of the library, then counts its
+            // entry, so the library holds the most and no more.
+            const lastPlace = await heldOpen(
+              (held) => held.add(1, entry("Made-up filler 100"), jordan.email, rolesWith("library.manage"), { kind: "person", personId: jordan.id }),
+              () => addEntry(quinn, entry("Made-up filler 101")),
+              "pg_advisory_xact_lock",
+            );
+            ensure(lastPlace.made?.title === "Made-up filler 100" && lastPlace.waits, "the first add takes the last place and the second waits for it");
+            ensure(lastPlace.answer.status === 422 && codeOf(lastPlace.answer) === "too_many_templates", "the second add finds the library full");
+            ensure((await entryCount()) === 100, "the library holds 100 entries, never 101");
+            const full = await addEntry(jordan, entry("Made-up filler 102"));
+            ensure(full.status === 422 && codeOf(full) === "too_many_templates", "a later entry is refused too");
+
+            // 3. Quinn renames Jordan's entry. Jordan, at the version before, is told someone came first; the same values
+            // again at the version after change nothing and write nothing.
+            const renamed = await changeEntry(quinn, id, { version: 1, title: "Made-up site survey" });
+            ensure(renamed.status === 200 && renamed.body.title === "Made-up site survey" && renamed.body.version === 2, "quinn renames the entry");
+            before = [await entryRows(), await historyRows()];
+            const stale = await changeEntry(jordan, id, { version: 1, reason: "Made-up newer reason" });
+            ensure(stale.status === 409 && codeOf(stale) === "template_changed", "a change at an old version is told someone came first");
+            const same = await changeEntry(jordan, id, { version: 2, title: "Made-up site survey" });
+            ensure(same.status === 200 && same.body.version === 2, "the same values again change nothing");
+            ensure(isDeepStrictEqual([await entryRows(), await historyRows()], before), "nothing of the stale or empty change is written");
+
+            // 4. Everyone in the organisation reads the whole library, active entries first; Riley reads only organisation 2's.
+            const listed = await listEntries(avery);
+            const rows = listed.body.data;
+            ensure(listed.status === 200 && rows.length === 100, "avery reads all 100 entries");
+            ensure(rows.findIndex((item) => !item.active) > rows.findLastIndex((item) => item.active), "active entries come first");
+            const theirs = await listEntries(riley, "2");
+            ensure(theirs.status === 200 && theirs.body.data.length === 10 && !theirs.body.data.some((item) => item.title.startsWith("Made-up")), "riley reads only organisation 2's ten entries");
+            ensure((await listEntries(riley)).status === 404, "riley gets 404 for organisation 1's library");
+
+            // 5. Avery adds a condition from the entry with its values. Never from an entry turned off, or of organisation 2.
+            const claim = (await inRequest(() => answerFiling(avery.email, "1", { policyNumber: policies[77].policyNumber, description: "Made-up storm damage", amountCents: 6_400 }, { find, store }))).body.id;
+            const fromEntry = { title: "Made-up site survey", reason: "Made-up reason for the made-up survey report", blocking: true, dueOn: dayFrom(10), templateId: id };
+            const added = await addCondition(avery, claim, fromEntry);
+            ensure(added.status === 201 && added.body.templateId === id, "avery adds a condition from the entry");
+            const [row] = (await query("SELECT new_values FROM audit_log WHERE action = 'condition.added' AND entity_id = $1", [String(added.body.id)])).rows;
+            ensure(row?.new_values.templateId === id, "its adding names the entry");
+            const ownership = (await query("SELECT id FROM condition_templates WHERE tenant_id = 1 AND title = 'Proof of ownership' AND NOT active")).rows[0].id;
+            const elsewhere = (await query("SELECT min(id) AS id FROM condition_templates WHERE tenant_id = 2")).rows[0].id;
+            before = [await conditionRows(), await historyRows()];
+            for (const templateId of [ownership, elsewhere]) {
+              const refused = await addCondition(avery, claim, { ...fromEntry, templateId });
+              ensure(refused.status === 422 && codeOf(refused) === "unknown_template", `an add from entry ${templateId} is refused`);
+            }
+            ensure(isDeepStrictEqual([await conditionRows(), await historyRows()], before), "nothing of the refused adds is written");
+
+            // 6. A change of the entry never changes the condition copied from it.
+            const copied = (await query("SELECT title, reason, blocking, due_on::text AS due FROM claim_conditions WHERE id = $1", [added.body.id])).rows[0];
+            const off = await changeEntry(jordan, id, { version: 2, reason: "Made-up changed reason", active: false });
+            ensure(off.status === 200 && off.body.active === false && off.body.version === 3, "jordan changes the reason and turns the entry off");
+            const after = (await query("SELECT title, reason, blocking, due_on::text AS due FROM claim_conditions WHERE id = $1", [added.body.id])).rows[0];
+            ensure(isDeepStrictEqual(after, copied) && after.due === dayFrom(10), "the condition keeps its title, reason, kind and due day");
+
+            // 7. Two changes of one entry at once: the second waits for the first, then finds it changed.
+            const race = await heldOpen(
+              (held) => held.change(1, drone.body.id, { dueInDays: 5 }, 1, quinn.email, rolesWith("library.manage"), { kind: "person", personId: quinn.id }),
+              () => changeEntry(jordan, drone.body.id, { version: 1, dueInDays: 7 }),
+              "UPDATE condition_templates",
+            );
+            ensure(race.made?.dueInDays === 5 && race.waits, "the first change is made and the second waits for it");
+            ensure(race.answer.status === 409 && codeOf(race.answer) === "template_changed", "of two changes at once only one wins");
+
+            // 8. The claim's history tells the add from the library, in the panel and in the file, and holds nothing of the
+            // library itself, nor does any claim's.
+            const page = await inRequest(() => answerHistory(avery.email, "1", String(claim), {}, historyParts));
+            const adds = page.body.data.filter((item) => item.action === "condition.added");
+            ensure(adds.length === 1 && adds[0].after.templateId === id, "the history shows the add with its entry");
+            ensure(!page.body.data.some((item) => item.action.startsWith("template.")), "no row of the library shows in the claim's history");
+            ensure(Number((await query("SELECT count(*) AS n FROM audit_log WHERE action LIKE 'template.%' AND claim_id IS NOT NULL")).rows[0].n) === 0, "no row of the library names a claim");
+            const file = await inRequest(() => prepareHistoryFile(avery.email, "1", String(claim), historyParts));
+            let text = file.head;
+            for await (const chunk of file.rest) text += chunk;
+            ensure(text.includes(`"${avery.name} added the condition ""Made-up site survey"".","From the library. Blocking.`), "the file says the condition came from the library");
+          } finally {
+            await pool.end();
+          }
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          EOF
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/seeded-rows.sh"
+          test -z "$(audit_problems)"
+          # 9. A new seed leaves nothing of the above.
+          seed
+          test "$(rows)" = "$SEEDED"
       - name: Every change writes exactly one audit row in its own transaction, then fill the database again
         run: |
           # The write functions of the built API, as the API's own user, against the database the seed filled. The main user
@@ -2923,6 +3278,8 @@ jobs:
           import pg from "pg";
           import { answerAssignment, answerTaking } from "/app/dist/assignments.js";
           import { answerDecision, answerFiling, createClaimStore } from "/app/dist/claims.js";
+          import { answerTemplateAdding, answerTemplateChange } from "/app/dist/condition-library.js";
+          import { createTemplateStore } from "/app/dist/condition-library-store.js";
           import { createConditionStore } from "/app/dist/condition-store.js";
           import { answerConditionAdding, answerConditionChange, answerConditionMove } from "/app/dist/conditions.js";
           import { readDatabaseConfig, readMainDatabaseConfig } from "/app/dist/database-config.js";
@@ -2943,6 +3300,7 @@ jobs:
           const parts = { find, store };
           const documentParts = { find, claims: store, documents: createDocumentStore(query, transaction), files: fileStoreFor(chooseFileStore(process.env)), gate: createUploadGate() };
           const conditionParts = { find, claims: store, conditions: createConditionStore(query, transaction) };
+          const libraryParts = { find, templates: createTemplateStore(query, transaction) };
           const size = { tenants: 5, policiesPerTenant: 100 };
           const tenants = makeTenants(size);
           const failures = [];
@@ -3111,6 +3469,32 @@ jobs:
             ensure(afterDecision.every((answer) => answer.status === 409 && codeOf(answer) === "already_decided"), "a decided claim's conditions do not change");
             ensure((await lastId()) === total, "refused changes of a condition write no row");
 
+            // 7b. A library entry added and changed: one row each, by the person, in that request, with no claim. Refused ones
+            // write none: an old version, and a title the library already has.
+            before = await lastId();
+            const entryAdded = await inRequest(() => answerTemplateAdding(jordan.email, "1", { title: "Made-up audit entry", reason: "Made-up reason", blocking: false, dueInDays: 5 }, libraryParts));
+            const entry = entryAdded.answer.body.id;
+            const entryChanged = await inRequest(() => answerTemplateChange(jordan.email, "1", String(entry), { version: 1, active: false }, libraryParts));
+            ensure([entryAdded, entryChanged].map(({ answer }) => answer.status).join() === "201,200", "jordan adds and changes an entry");
+            rows = await rowsAfter(before);
+            ensure(
+              isDeepStrictEqual(
+                rows.map((row) => [row.action, row.entity_type, row.entity_id, row.claim_id, row.actor_id, row.request_id]),
+                [entryAdded, entryChanged].map(({ id }, index) => [["template.added", "template.changed"][index], "template", String(entry), null, jordan.id, id]),
+              ),
+              "each change of an entry writes one row, by jordan, in its request, with no claim",
+            );
+            ensure(
+              isDeepStrictEqual([rows[1]?.old_values, rows[1]?.new_values], [{ title: "Made-up audit entry", active: true }, { title: "Made-up audit entry", active: false }]),
+              "the change keeps the title and only what changed",
+            );
+            total = await lastId();
+            const staleEntry = await answerTemplateChange(jordan.email, "1", String(entry), { version: 1, active: true }, libraryParts);
+            const takenTitle = await answerTemplateAdding(jordan.email, "1", { title: "made-up AUDIT entry", reason: "Made-up reason", blocking: false, dueInDays: null }, libraryParts);
+            ensure(staleEntry.status === 409 && codeOf(staleEntry) === "template_changed", "a change of an entry at an old version is refused");
+            ensure(takenTitle.status === 422 && codeOf(takenTitle) === "template_title_taken", "a title the library has is refused");
+            ensure((await lastId()) === total, "refused changes of the library write no row");
+
             // 8. Riley files in the second organisation.
             before = await lastId();
             const policyOfRiley = makePolicies(tenants[1], size).policies[5];
@@ -3220,7 +3604,7 @@ jobs:
           broken "UPDATE audit_log SET new_values = new_values || '{\"madeUp\": 1}' WHERE id = $filing" 'row with a key outside its action'
 
           # 14. A seed that fails at its very end changes nothing: not the rows, not the history, not the numbers.
-          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
+          numbers() { for sequence in claims_id_seq claim_assignments_id_seq claim_conditions_id_seq condition_templates_id_seq; do query "SELECT last_value, is_called FROM $sequence"; done; }
           numbers_before=$(numbers)
           rows_before=$(rows)
           start_before=$(query 'SELECT started_at FROM audit_log_start')
@@ -3232,8 +3616,9 @@ jobs:
           test "$(query 'SELECT started_at FROM audit_log_start')" = "$start_before"
           query 'DROP TRIGGER made_up_refuse ON audit_log_start'
           query 'DROP FUNCTION made_up_refuse()'
-          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_documents_insert O'
+          test "$(query "SELECT string_agg(tgname || ' ' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'audit%'")" = 'audit_claim_conditions_insert O,audit_claim_conditions_update O,audit_claims_insert O,audit_claims_update O,audit_condition_templates_insert O,audit_condition_templates_update O,audit_documents_insert O'
           test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'claim_conditions_guard'")" = O
+          test "$(query "SELECT tgenabled FROM pg_trigger WHERE tgname = 'condition_templates_version'")" = O
 
           # 15. A new seed leaves nothing of the above.
           seed

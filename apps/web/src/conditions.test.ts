@@ -18,9 +18,11 @@ import {
   isCondition,
   isConditionList,
   isOverdue,
+  LIBRARY_REFUSED,
   loadConditions,
   moveCondition,
   movesFor,
+  TEMPLATE_TURNED_OFF,
   waiveNoteError,
 } from "./conditions";
 
@@ -121,8 +123,17 @@ describe("a condition from the API", () => {
     { dueOn: 20261228 },
     { statusNote: [] },
     { createdOn: null },
+    { templateId: 0 },
+    { templateId: 1.5 },
+    { templateId: "3" },
   ])("is refused with %j", (wrong) => {
     expect(isCondition({ ...CONDITION, ...wrong })).toBe(false);
+  });
+
+  it("is read with its library entry, none, or without the key from an older API", () => {
+    expect(isCondition({ ...CONDITION, templateId: 3 })).toBe(true);
+    expect(isCondition({ ...CONDITION, templateId: null })).toBe(true);
+    expect(isCondition(CONDITION)).toBe(true);
   });
 
   it("comes in a list with the possible owners, both of which must be there", () => {
@@ -214,6 +225,25 @@ describe("the writes", () => {
     expect(await addCondition(2, 7, condition)).toEqual({ kind: "unconfirmed" });
   });
 
+  it("add with the library entry only when one is picked, and read what is said about it only then", async () => {
+    const condition = { title: "Police report", reason: "Needed.", blocking: true, ownerId: null, dueOn: "2027-01-04" };
+    const fetch = answering(async () => Response.json({ ...CONDITION, templateId: 3 }, { status: 201 }));
+    expect(await addCondition(2, 7, { ...condition, templateId: 3 })).toMatchObject({ kind: "changed" });
+    expect(fetch.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ ...condition, templateId: 3 }));
+    const turnedOff = errorOf("unknown_template", "Choose an active condition of your organisation's library.");
+    const strict = errorOf("bad_request", "The request is not valid.");
+    for (const [status, body, withEntry, without] of [
+      [422, turnedOff, { kind: "template-turned-off" }, { kind: "refused", message: "Choose an active condition of your organisation's library." }],
+      [400, strict, { kind: "library-refused" }, { kind: "refused", message: "The request is not valid." }],
+      [400, errorOf("bad_request", "Enter a title.", "title"), { kind: "refused", message: "Enter a title.", field: "title" }, { kind: "refused", message: "Enter a title.", field: "title" }],
+    ] as const) {
+      answering(async () => Response.json(body, { status }));
+      expect(await addCondition(2, 7, { ...condition, templateId: 3 })).toEqual(withEntry);
+      answering(async () => Response.json(body, { status }));
+      expect(await addCondition(2, 7, condition)).toEqual(without);
+    }
+  });
+
   it("change with the version seen and only the changed fields, confirmed by that condition at a newer version", async () => {
     const changed = { ...CONDITION, ownerId: 3, version: 2 };
     const fetch = answering(async () => Response.json(changed));
@@ -273,6 +303,10 @@ describe("what came of a change", () => {
     expect(conditionMessage({ kind: "not-available" })).toBe(CONDITIONS_NOT_AVAILABLE);
     expect(conditionMessage({ kind: "signed-out" })).toBe("Sign in again to change conditions.");
     expect(conditionMessage({ kind: "unconfirmed" })).toBe(CONDITIONS_UNCONFIRMED);
+    expect(conditionMessage({ kind: "template-turned-off" })).toBe(TEMPLATE_TURNED_OFF);
+    expect(TEMPLATE_TURNED_OFF).toBe("This library entry was turned off. Pick another, or add the condition without it.");
+    expect(conditionMessage({ kind: "library-refused" })).toBe(LIBRARY_REFUSED);
+    expect(LIBRARY_REFUSED).toBe("The library is not available right now. You can add this condition without its library link.");
   });
 
   it("keeps who came first after a load, and a passing failure only until a load that started after the answer", () => {
